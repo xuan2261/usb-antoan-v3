@@ -7,17 +7,239 @@ use usbat_core::model::{
 };
 use usbat_core::safety::DriveSafetyVerdict;
 use usbat_core::shield::{ThreatFinding, ThreatKind, ThreatSeverity};
+use usbat_core::validation::generate_data_dir_name;
 use usbat_core::vault::{
-    default_personal_key_dir, CleanReport, QuarantinedItem, RestoreReport, SafeCopyReport,
-    ScanReport, ScanVerdict, SealReport,
+    default_personal_key_dir, CleanReport, OneClickCleanReport, OneClickProtectReport,
+    OneClickSafeCopyReport, QuarantinedItem, RestoreReport, SafeCopyReport, ScanReport,
+    ScanVerdict, SealReport,
 };
 use usbat_core::TOOL_VERSION;
 
+pub const HEADER_TITLE_SIMPLE_VI: &str = "USB An Toàn v3.3 — Đơn giản, An toàn, 1 Chạm";
+pub const HEADER_SUBTITLE_SIMPLE_VI: &str =
+    "Cắm USB -> Chọn ổ -> Bấm 1 nút là xong  •  Tự quét an toàn khi cắm USB";
+pub const HEADER_SUBTITLE_ADVANCED_VI: &str =
+    "Chế độ Nâng cao  •  Kho Cách Ly • NTFS ACL • BitLocker • Ed25519";
+
 pub const SECURITY_BOUNDARY_BANNER_VI: &str =
-    "USB AN TOÀN v3.2.0 (CÁ NHÂN & ĐA HĐH): Auto-Guard tự quét khi cắm USB + Niêm phong Ed25519 + Quét sâu (.lnk/.url/.zip/.svg/PE/Office/PDF) + Kho Cách Ly/Khôi phục + Chép An Toàn CDR. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
+    "USB AN TOÀN v3.3.0 (ĐƠN GIẢN 1-CHẠM & NÂNG CAO): Auto-Guard tự quét khi cắm USB + Bảo vệ chống giả mạo + Kho Cách Ly/Khôi phục + Lấy tài liệu sạch + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
 
 pub fn format_window_title() -> String {
-    format!("USB An Toàn v{TOOL_VERSION} — Bảo vệ USB Cá nhân & Đa hệ điều hành")
+    format!("USB An Toàn v{TOOL_VERSION} — Bảo vệ USB Đơn giản & An toàn")
+}
+
+// ============================================================================
+// v3.3.0 Shared Simple (660x470) & Expanded Advanced (860x740) DIP Layout
+// ============================================================================
+
+pub const SIMPLE_CLIENT_W: i32 = 660;
+pub const SIMPLE_CLIENT_H: i32 = 470;
+pub const ADVANCED_CLIENT_W: i32 = 860;
+pub const ADVANCED_CLIENT_H: i32 = 740;
+
+pub const HEADER_BANNER_H: i32 = 48;
+pub const HEADER_TRIM_H: i32 = 3;
+pub const COMBO_DRIVE_DROP_H: i32 = 240;
+pub const COMBO_PROFILE_DROP_H: i32 = 160;
+pub const COMBO_FORMAT_DROP_H: i32 = 140;
+
+#[inline]
+pub fn scale_dip(px: i32, dpi: u32) -> i32 {
+    (px * dpi as i32 + 48) / 96
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DipRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl DipRect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    #[allow(dead_code)]
+    pub const fn right(self) -> i32 {
+        self.x + self.w
+    }
+
+    #[allow(dead_code)]
+    pub const fn bottom(self) -> i32 {
+        self.y + self.h
+    }
+
+    #[allow(dead_code)]
+    pub fn scaled(self, dpi: u32) -> Self {
+        Self {
+            x: scale_dip(self.x, dpi),
+            y: scale_dip(self.y, dpi),
+            w: scale_dip(self.w, dpi),
+            h: scale_dip(self.h, dpi),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MainLayout {
+    pub client_w: i32,
+    pub client_h: i32,
+
+    // Khu 1: Chọn USB
+    pub grp_usb: DipRect,
+    pub combo_drive: DipRect,
+    pub btn_refresh: DipRect,
+    pub chk_auto_guard: DipRect,
+    pub lbl_auto_guard_hint: DipRect,
+    pub lbl_verdict: DipRect,
+
+    // Khu 2: Thao tác 1 chạm (4 nút lớn)
+    pub grp_actions: DipRect,
+    pub btn_simple_clean: DipRect,
+    pub btn_simple_protect: DipRect,
+    pub btn_simple_safecopy: DipRect,
+    pub btn_simple_format: DipRect,
+
+    // Khu 3: Tiến trình & Kết quả + Thanh chuyển đổi Nâng cao
+    pub grp_result: DipRect,
+    pub progress_bar: DipRect,
+    pub lbl_stage: DipRect,
+    pub edit_log: DipRect,
+    pub lbl_simple_note: DipRect,
+    pub btn_toggle_advanced: DipRect,
+
+    // Khu 4: Tùy chọn nâng cao (chỉ hiện khi advanced_expanded == true)
+    pub grp_advanced: DipRect,
+    pub btn_personal_quarantine: DipRect,
+    pub btn_verify: DipRect,
+    pub btn_provision_adv: DipRect,
+    pub btn_clear_log: DipRect,
+    pub chk_fixed_usb: DipRect,
+
+    pub lbl_label: DipRect,
+    pub edit_label: DipRect,
+    pub lbl_datadir: DipRect,
+    pub edit_datadir: DipRect,
+    pub btn_regen_dir: DipRect,
+
+    pub lbl_profile: DipRect,
+    pub combo_profile: DipRect,
+    pub lbl_format: DipRect,
+    pub combo_format: DipRect,
+
+    pub chk_bitlocker: DipRect,
+    pub lbl_bl_path: DipRect,
+    pub edit_bl_path: DipRect,
+    pub btn_bl_browse: DipRect,
+
+    pub lbl_bl_last4: DipRect,
+    pub edit_bl_last4: DipRect,
+    pub lbl_sign_key: DipRect,
+    pub edit_sign_key: DipRect,
+    pub btn_sign_browse: DipRect,
+
+    pub lbl_verify_key: DipRect,
+    pub edit_verify_key: DipRect,
+    pub btn_verify_browse: DipRect,
+    pub chk_dry_run: DipRect,
+
+    pub security_banner: DipRect,
+}
+
+/// Computes exact zero-overlap DIP coordinates for both Simple Mode (660x470)
+/// and Expanded Advanced Mode (860x740).
+pub const fn compute_main_layout(advanced_expanded: bool) -> MainLayout {
+    let client_w = if advanced_expanded {
+        ADVANCED_CLIENT_W
+    } else {
+        SIMPLE_CLIENT_W
+    };
+    let client_h = if advanced_expanded {
+        ADVANCED_CLIENT_H
+    } else {
+        SIMPLE_CLIENT_H
+    };
+
+    let grp_w = client_w - 32;
+    let inner_w = client_w - 56;
+    let col_gap = 12;
+    let btn_w = (inner_w - col_gap) / 2;
+    let right_col_x = 28 + btn_w + col_gap;
+
+    MainLayout {
+        client_w,
+        client_h,
+
+        // Khu 1: Chọn USB (y: 59..159)
+        grp_usb: DipRect::new(16, 59, grp_w, 100),
+        combo_drive: DipRect::new(28, 78, client_w - 160, 24),
+        btn_refresh: DipRect::new(client_w - 124, 77, 96, 26),
+        chk_auto_guard: DipRect::new(28, 108, 206, 20),
+        lbl_auto_guard_hint: DipRect::new(242, 109, client_w - 270, 18),
+        lbl_verdict: DipRect::new(28, 132, inner_w, 20),
+
+        // Khu 2: Thao tác 1 chạm (y: 167..275)
+        grp_actions: DipRect::new(16, 167, grp_w, 108),
+        btn_simple_clean: DipRect::new(28, 188, btn_w, 36),
+        btn_simple_protect: DipRect::new(right_col_x, 188, btn_w, 36),
+        btn_simple_safecopy: DipRect::new(28, 230, btn_w, 36),
+        btn_simple_format: DipRect::new(right_col_x, 230, btn_w, 36),
+
+        // Khu 3: Tiến trình & Kết quả (y: 283..428) + Footer toggle (y: 434..462)
+        grp_result: DipRect::new(16, 283, grp_w, 145),
+        progress_bar: DipRect::new(28, 303, inner_w, 16),
+        lbl_stage: DipRect::new(28, 323, inner_w, 18),
+        edit_log: DipRect::new(28, 345, inner_w, 75),
+        lbl_simple_note: DipRect::new(16, 439, client_w - 218, 18),
+        btn_toggle_advanced: DipRect::new(client_w - 192, 434, 176, 28),
+
+        // Khu 4: Tùy chọn nâng cao (y: 470..686) + Security Banner (y: 692..732)
+        grp_advanced: DipRect::new(16, 470, ADVANCED_CLIENT_W - 32, 216),
+        btn_personal_quarantine: DipRect::new(28, 490, 176, 28),
+        btn_verify: DipRect::new(212, 490, 164, 28),
+        btn_provision_adv: DipRect::new(384, 490, 186, 28),
+        btn_clear_log: DipRect::new(578, 490, 104, 28),
+        chk_fixed_usb: DipRect::new(692, 493, 140, 22),
+
+        lbl_label: DipRect::new(28, 528, 122, 20),
+        edit_label: DipRect::new(154, 526, 216, 24),
+        lbl_datadir: DipRect::new(384, 528, 112, 20),
+        edit_datadir: DipRect::new(500, 526, 214, 24),
+        btn_regen_dir: DipRect::new(722, 525, 110, 26),
+
+        lbl_profile: DipRect::new(28, 560, 122, 20),
+        combo_profile: DipRect::new(154, 558, 276, 24),
+        lbl_format: DipRect::new(444, 560, 116, 20),
+        combo_format: DipRect::new(564, 558, 268, 24),
+
+        chk_bitlocker: DipRect::new(28, 591, 246, 22),
+        lbl_bl_path: DipRect::new(282, 592, 126, 20),
+        edit_bl_path: DipRect::new(412, 590, 302, 24),
+        btn_bl_browse: DipRect::new(722, 589, 110, 26),
+
+        lbl_bl_last4: DipRect::new(28, 624, 122, 20),
+        edit_bl_last4: DipRect::new(154, 622, 114, 24),
+        lbl_sign_key: DipRect::new(282, 624, 148, 20),
+        edit_sign_key: DipRect::new(434, 622, 280, 24),
+        btn_sign_browse: DipRect::new(722, 621, 110, 26),
+
+        lbl_verify_key: DipRect::new(28, 656, 172, 20),
+        edit_verify_key: DipRect::new(204, 654, 362, 24),
+        btn_verify_browse: DipRect::new(574, 653, 102, 26),
+        chk_dry_run: DipRect::new(688, 655, 144, 22),
+
+        security_banner: DipRect::new(16, 692, ADVANCED_CLIENT_W - 32, 40),
+    }
 }
 
 pub fn format_bytes_human(bytes: u64) -> String {
@@ -560,6 +782,7 @@ pub fn format_safe_copy_report_text(report: &SafeCopyReport) -> String {
 }
 
 /// Builds the safe-copy destination path `%USERPROFILE%\Desktop\USBAnToan_Clean_<YYYYMMDD_HHMMSS>`.
+#[allow(dead_code)]
 pub fn build_safe_copy_dest_dir(user_profile: &Path, timestamp: &str) -> PathBuf {
     user_profile
         .join("Desktop")
@@ -734,6 +957,253 @@ pub fn format_auto_guard_notification(report: &ScanReport) -> (String, String) {
         );
         (title, body)
     }
+}
+
+// ============================================================================
+// v3.3.0 Simple 1-Click Mode Plain-Vietnamese Formatters & Provision Defaults
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimpleProvisionDefaults {
+    pub volume_label: String,
+    pub data_dir_name: String,
+    pub profile: ProvisionProfile,
+    pub format_mode: FormatMode,
+    pub allow_fixed_usb_override: bool,
+    pub bitlocker_enabled: bool,
+    pub dry_run: bool,
+}
+
+/// Returns v2.6-style 1-click NTFS hardening defaults for Simple Mode:
+/// label `"USB_ANTOAN"`, fresh `DATA_*` folder name, `DataOnlyNoExec` + `QuickNtfs`.
+pub fn default_simple_provision_defaults() -> SimpleProvisionDefaults {
+    SimpleProvisionDefaults {
+        volume_label: "USB_ANTOAN".to_string(),
+        data_dir_name: generate_data_dir_name(),
+        profile: ProvisionProfile::DataOnlyNoExec,
+        format_mode: FormatMode::QuickNtfs,
+        allow_fixed_usb_override: false,
+        bitlocker_enabled: false,
+        dry_run: false,
+    }
+}
+
+/// Formats a calm, everyday-Vietnamese drive status line for Compact Simple Mode.
+pub fn format_simple_drive_status(drive: &DriveInfo, verdict: &DriveSafetyVerdict) -> String {
+    let model = if drive.model.trim().is_empty() {
+        "Ổ USB"
+    } else {
+        drive.model.trim()
+    };
+    let size = format_bytes_human(drive.size_bytes);
+    let fs = if drive.current_filesystem.trim().is_empty() {
+        "chưa định dạng"
+    } else {
+        drive.current_filesystem.trim()
+    };
+    match verdict {
+        DriveSafetyVerdict::Allowed { warnings } if warnings.is_empty() => format!(
+            "Sẵn sàng: Ổ {}: ({model}, {size}, {fs}) — Bấm 1 nút bên dưới để thực hiện.",
+            drive.drive_letter
+        ),
+        DriveSafetyVerdict::Allowed { warnings } => format!(
+            "Lưu ý ({} cảnh báo): Ổ {}: ({model}, {size}) — {}",
+            warnings.len(),
+            drive.drive_letter,
+            warnings.join(" • ")
+        ),
+        DriveSafetyVerdict::Blocked { reasons } => {
+            if drive.is_system_or_boot || drive.has_pagefile_or_hiber {
+                format!(
+                    "Đã khóa bảo vệ ổ hệ thống {}: — Không thực hiện thao tác lên ổ này.",
+                    drive.drive_letter
+                )
+            } else {
+                format!(
+                    "Ổ {}: không cho phép định dạng tự động ({}). Vẫn có thể Quét hoặc Lấy tài liệu sạch.",
+                    drive.drive_letter,
+                    reasons.join(" • ")
+                )
+            }
+        }
+    }
+}
+
+/// Formats a `OneClickProtectReport` in plain everyday Vietnamese (no SHA-256 hex or crypto jargon).
+pub fn format_oneclick_protect_simple(report: &OneClickProtectReport) -> String {
+    let badge = match report.status.as_str() {
+        "PROTECTED" => "ĐÃ BẢO VỆ USB AN TOÀN",
+        "CLEANED_AND_PROTECTED" => "ĐÃ LÀM SẠCH & BẢO VỆ USB AN TOÀN",
+        _ => "CẦN LƯU Ý THÊM",
+    };
+
+    let mut lines = Vec::new();
+    lines.push(format!("=== {badge} ({}) ===", report.mount_path));
+    if !report.headline_vi.trim().is_empty() {
+        lines.push(report.headline_vi.trim().to_string());
+    }
+    if !report.detail_vi.trim().is_empty() {
+        lines.push(report.detail_vi.trim().to_string());
+    }
+    lines.push(format!(
+        "  • Số tài liệu đã được bảo vệ : {} tệp",
+        report.files_protected
+    ));
+    if report.threats_cleaned > 0 {
+        lines.push(format!(
+            "  • Tệp độc hại đã gom cách ly : {} mục",
+            report.threats_cleaned
+        ));
+    }
+    if report.unhidden_count > 0 {
+        lines.push(format!(
+            "  • Thư mục/tệp ẩn đã hiện lại : {} mục",
+            report.unhidden_count
+        ));
+    }
+    lines.join("\r\n")
+}
+
+/// Formats a `OneClickCleanReport` in plain everyday Vietnamese (no SHA-256 hex or crypto jargon).
+pub fn format_oneclick_clean_simple(report: &OneClickCleanReport) -> String {
+    const MAX_FRIENDLY_LINES: usize = 12;
+
+    let badge = match report.status.as_str() {
+        "CLEAN" => "USB SẠCH — AN TOÀN ĐỂ SỬ DỤNG",
+        "CLEANED" => "ĐÃ QUÉT & LÀM SẠCH USB XONG",
+        _ => "PHÁT HIỆN MỤC CẦN KIỂM TRA THÊM",
+    };
+
+    let mut lines = Vec::new();
+    lines.push(format!("=== {badge} ({}) ===", report.mount_path));
+    if !report.headline_vi.trim().is_empty() {
+        lines.push(report.headline_vi.trim().to_string());
+    }
+    if !report.detail_vi.trim().is_empty() {
+        lines.push(report.detail_vi.trim().to_string());
+    }
+    if report.threats_found == 0 {
+        lines.push("  • Không phát hiện tệp độc hại hay dấu hiệu bất thường.".to_string());
+    } else {
+        lines.push(format!(
+            "  • Tổng số mục nghi vấn       : {} mục",
+            report.threats_found
+        ));
+        lines.push(format!(
+            "  • Đã gom cách ly an toàn     : {} mục",
+            report.threats_cleaned
+        ));
+        if report.unhidden_count > 0 {
+            lines.push(format!(
+                "  • Thư mục/tệp ẩn đã hiện lại : {} mục",
+                report.unhidden_count
+            ));
+        }
+    }
+    if !report.friendly_findings.is_empty() {
+        lines.push("Chi tiết dễ hiểu:".to_string());
+        for (idx, item) in report
+            .friendly_findings
+            .iter()
+            .take(MAX_FRIENDLY_LINES)
+            .enumerate()
+        {
+            lines.push(format!("  {}. {}", idx + 1, item));
+        }
+        if report.friendly_findings.len() > MAX_FRIENDLY_LINES {
+            lines.push(format!(
+                "  ... và còn {} mục khác.",
+                report.friendly_findings.len() - MAX_FRIENDLY_LINES
+            ));
+        }
+    }
+    lines.join("\r\n")
+}
+
+/// Formats a `OneClickSafeCopyReport` in plain everyday Vietnamese (no SHA-256 hex or crypto jargon).
+pub fn format_oneclick_safe_copy_simple(report: &OneClickSafeCopyReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "=== ĐÃ LẤY TÀI LIỆU SẠCH VỀ MÁY ({}) ===",
+        report.source_mount
+    ));
+    if !report.headline_vi.trim().is_empty() {
+        lines.push(report.headline_vi.trim().to_string());
+    }
+    if !report.detail_vi.trim().is_empty() {
+        lines.push(report.detail_vi.trim().to_string());
+    }
+    lines.push(format!(
+        "  • Thư mục lưu trên máy tính  : {}",
+        report.dest_dir
+    ));
+    lines.push(format!(
+        "  • Tài liệu sạch đã chép      : {} tệp",
+        report.copied_count
+    ));
+    if report.disarmed_count > 0 {
+        lines.push(format!(
+            "  • Tài liệu đã lọc sạch mã lạ : {} tệp",
+            report.disarmed_count
+        ));
+    }
+    if report.blocked_count > 0 {
+        lines.push(format!(
+            "  • Tệp nguy hiểm đã chặn lại  : {} tệp",
+            report.blocked_count
+        ));
+    }
+    if report.folder_opened {
+        lines.push("  • Đã tự động mở thư mục tài liệu sạch cho bạn.".to_string());
+    }
+    lines.join("\r\n")
+}
+
+/// Formats a `ProvisionResult` in plain everyday Vietnamese for Simple Mode (hiding hex hashes/keys).
+pub fn format_provision_result_simple(res: &ProvisionResult) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "=== TẠO MỚI USB AN TOÀN THÀNH CÔNG ({}:) ===",
+        res.drive_letter
+    ));
+    lines.push(format!(
+        "USB [{}:] đã được tạo mới an toàn và sẵn sàng sử dụng ngay.",
+        res.drive_letter
+    ));
+    lines.push(format!("  • Tên ổ USB        : {}", res.volume_label));
+    lines.push(format!(
+        "  • Thư mục lưu tệp  : {}:\\{}",
+        res.drive_letter, res.data_dir_name
+    ));
+    lines.push(format!(
+        "  • Thời gian tạo    : {:.1} giây",
+        res.elapsed_ms as f64 / 1000.0
+    ));
+    lines.push(
+        "  • Gợi ý sử dụng    : Hãy lưu tài liệu của bạn vào bên trong thư mục lưu tệp ở trên."
+            .to_string(),
+    );
+    lines.join("\r\n")
+}
+
+/// Formats a friendly plain-Vietnamese error dialog `(title, body)` for 1-click actions.
+pub fn format_simple_error_dialog(action_vi: &str, err: &CoreError) -> (String, String) {
+    let title = format!("USB An Toàn v{TOOL_VERSION} — Không thể {action_vi}");
+    let mut lines = Vec::new();
+    lines.push(format!("Chưa thể hoàn tất thao tác {action_vi}."));
+    lines.push(format!("Lý do: {}", err.message_vi));
+    if !err.locking_processes.is_empty() {
+        lines.push(String::new());
+        lines.push("Các ứng dụng đang mở tệp trên USB:".to_string());
+        for p in &err.locking_processes {
+            lines.push(format!("  • {} ({})", p.name, p.description));
+        }
+    }
+    if !err.remediation_vi.trim().is_empty() {
+        lines.push(String::new());
+        lines.push(format!("Cách khắc phục:\r\n{}", err.remediation_vi));
+    }
+    (title, lines.join("\r\n"))
 }
 
 #[cfg(test)]
@@ -1054,14 +1524,18 @@ mod tests {
     }
 
     #[test]
-    fn window_title_and_banner_reference_v320() {
-        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.2.0"));
+    fn window_title_and_banner_reference_v330() {
+        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.3.0"));
         assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Auto-Guard"));
         assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Kho Cách Ly"));
+        assert_eq!(
+            HEADER_TITLE_SIMPLE_VI,
+            "USB An Toàn v3.3 — Đơn giản, An toàn, 1 Chạm"
+        );
         let title = format_window_title();
         assert_eq!(
             title,
-            format!("USB An Toàn v{TOOL_VERSION} — Bảo vệ USB Cá nhân & Đa hệ điều hành")
+            format!("USB An Toàn v{TOOL_VERSION} — Bảo vệ USB Đơn giản & An toàn")
         );
     }
 
@@ -1214,5 +1688,363 @@ mod tests {
         assert!(warn_body.contains("Invoice.url"));
         assert!(warn_body.contains("Cách ly mã độc (Clean)"));
     }
+
+    fn assert_no_crypto_jargon_or_hex(text: &str) {
+        let lower = text.to_ascii_lowercase();
+        for forbidden in [
+            "sha-256",
+            "sha256",
+            "ed25519",
+            "manifest",
+            "verifying key",
+            "audit hash",
+            "ooxml",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "Simple summary must not contain crypto jargon '{forbidden}':\n{text}"
+            );
+        }
+        // Reject any 32+ continuous hex run (e.g. SHA-256 / Ed25519 key leak)
+        let mut hex_run = 0usize;
+        for ch in text.chars() {
+            if ch.is_ascii_hexdigit() {
+                hex_run += 1;
+                assert!(
+                    hex_run < 32,
+                    "Simple summary must not leak long hex hashes/keys:\n{text}"
+                );
+            } else {
+                hex_run = 0;
+            }
+        }
+    }
+
+    fn sample_clean_scan(mount: &str) -> ScanReport {
+        ScanReport {
+            mount_path: mount.to_string(),
+            verdict: ScanVerdict::Clean,
+            scanned_at_utc: "2026-12-05T14:00:00Z".to_string(),
+            tool_version: TOOL_VERSION.to_string(),
+            total_files_scanned: 12,
+            manifest_present: true,
+            manifest_signature_valid: Some(true),
+            findings: vec![],
+            summary_vi: "USB sạch và an toàn.".to_string(),
+        }
+    }
+
+    #[test]
+    fn oneclick_protect_simple_formats_plain_vietnamese_without_crypto_jargon() {
+        let report = OneClickProtectReport {
+            mount_path: "E:\\".to_string(),
+            status: "CLEANED_AND_PROTECTED".to_string(),
+            files_protected: 24,
+            threats_cleaned: 2,
+            unhidden_count: 1,
+            headline_vi: "Đã làm sạch và bật bảo vệ cho USB E:\\.".to_string(),
+            detail_vi: "2 tệp đáng ngờ đã được gom riêng, 24 tài liệu của bạn đã được bảo vệ."
+                .to_string(),
+            scan_before: sample_clean_scan("E:\\"),
+            clean: None,
+            seal: Some(SealReport {
+                mount_path: "E:\\".to_string(),
+                files_sealed: 24,
+                total_bytes: 4_194_304,
+                verifying_key_hex: "aa".repeat(32),
+                manifest_sha256: "bb".repeat(32),
+                threats_found: vec![],
+                sealed: true,
+                summary_vi: "Sealed".to_string(),
+            }),
+        };
+
+        let txt = format_oneclick_protect_simple(&report);
+        assert!(txt.contains("ĐÃ LÀM SẠCH & BẢO VỆ USB AN TOÀN (E:\\)"));
+        assert!(txt.contains("24 tệp"));
+        assert!(txt.contains("2 mục"));
+        assert!(txt.contains("1 mục"));
+        assert_no_crypto_jargon_or_hex(&txt);
+    }
+
+    #[test]
+    fn oneclick_clean_simple_formats_clean_cleaned_and_truncates_long_findings() {
+        let clean_report = OneClickCleanReport {
+            mount_path: "F:\\".to_string(),
+            status: "CLEAN".to_string(),
+            threats_found: 0,
+            threats_cleaned: 0,
+            unhidden_count: 0,
+            headline_vi: "USB F:\\ hoàn toàn sạch, bạn cứ yên tâm dùng.".to_string(),
+            detail_vi: "Không phát hiện tệp nguy hiểm nào.".to_string(),
+            friendly_findings: vec![],
+            scan: sample_clean_scan("F:\\"),
+            clean: None,
+        };
+        let clean_txt = format_oneclick_clean_simple(&clean_report);
+        assert!(clean_txt.contains("USB SẠCH — AN TOÀN ĐỂ SỬ DỤNG (F:\\)"));
+        assert!(clean_txt.contains("Không phát hiện tệp độc hại"));
+        assert_no_crypto_jargon_or_hex(&clean_txt);
+
+        let findings: Vec<String> = (1..=15)
+            .map(|i| format!("Lối tắt giả mạo TaiLieu_{i}.lnk đã được gom vào kho cách ly."))
+            .collect();
+        let cleaned_report = OneClickCleanReport {
+            mount_path: "F:\\".to_string(),
+            status: "CLEANED".to_string(),
+            threats_found: 15,
+            threats_cleaned: 15,
+            unhidden_count: 3,
+            headline_vi: "Đã quét và làm sạch 15 tệp nguy hiểm trên USB F:\\.".to_string(),
+            detail_vi: "Các thư mục bị ẩn đã được hiện lại bình thường.".to_string(),
+            friendly_findings: findings,
+            scan: sample_clean_scan("F:\\"),
+            clean: None,
+        };
+        let cleaned_txt = format_oneclick_clean_simple(&cleaned_report);
+        assert!(cleaned_txt.contains("ĐÃ QUÉT & LÀM SẠCH USB XONG (F:\\)"));
+        assert!(cleaned_txt.contains("15 mục"));
+        assert!(cleaned_txt.contains("3 mục"));
+        assert!(cleaned_txt.contains("12. Lối tắt giả mạo TaiLieu_12.lnk"));
+        assert!(cleaned_txt.contains("... và còn 3 mục khác."));
+        assert_no_crypto_jargon_or_hex(&cleaned_txt);
+    }
+
+    #[test]
+    fn oneclick_safe_copy_simple_formats_counts_and_folder_opened() {
+        let report = OneClickSafeCopyReport {
+            source_mount: "E:\\".to_string(),
+            dest_dir: r"C:\Users\User\Desktop\USBAnToan_TaiLieuSach\20261205_150000".to_string(),
+            copied_count: 7,
+            disarmed_count: 2,
+            blocked_count: 1,
+            folder_opened: true,
+            headline_vi: "Đã chép 9 tài liệu sạch về máy tính và chặn 1 tệp nguy hiểm."
+                .to_string(),
+            detail_vi: "Bạn có thể mở tài liệu an toàn trong thư mục vừa tạo.".to_string(),
+            copy: SafeCopyReport {
+                source_mount: "E:\\".to_string(),
+                dest_dir: r"C:\Users\User\Desktop\USBAnToan_TaiLieuSach\20261205_150000"
+                    .to_string(),
+                copied_count: 7,
+                disarmed_count: 2,
+                blocked_count: 1,
+                items: vec![],
+                summary_vi: "Done".to_string(),
+            },
+        };
+
+        let txt = format_oneclick_safe_copy_simple(&report);
+        assert!(txt.contains("ĐÃ LẤY TÀI LIỆU SẠCH VỀ MÁY (E:\\)"));
+        assert!(txt.contains("7 tệp"));
+        assert!(txt.contains("2 tệp"));
+        assert!(txt.contains("1 tệp"));
+        assert!(txt.contains("ĐÃ LẤY TÀI LIỆU SẠCH"));
+        assert!(txt.contains("tự động mở thư mục"));
+        assert_no_crypto_jargon_or_hex(&txt);
+    }
+
+    #[test]
+    fn default_simple_provision_defaults_matches_v26_ntfs_hardening() {
+        let defs = default_simple_provision_defaults();
+        assert_eq!(defs.volume_label, "USB_ANTOAN");
+        assert!(defs.data_dir_name.starts_with("DATA_"));
+        assert!(usbat_core::validation::validate_data_dir_name(&defs.data_dir_name).is_ok());
+        assert_eq!(defs.profile, ProvisionProfile::DataOnlyNoExec);
+        assert_eq!(defs.format_mode, FormatMode::QuickNtfs);
+        assert!(!defs.allow_fixed_usb_override);
+        assert!(!defs.bitlocker_enabled);
+        assert!(!defs.dry_run);
+    }
+
+    #[test]
+    fn format_provision_result_simple_hides_hashes_and_keys() {
+        let res = ProvisionResult {
+            success: true,
+            drive_letter: 'E',
+            volume_label: "USB_ANTOAN".to_string(),
+            data_dir_name: "DATA_AB12CD34".to_string(),
+            profile: ProvisionProfile::DataOnlyNoExec,
+            format_mode: FormatMode::QuickNtfs,
+            dry_run: false,
+            elapsed_ms: 14_200,
+            manifest_sha256: Some("cc".repeat(32)),
+            verifying_key_hex: Some("dd".repeat(32)),
+            recovery_key_hint: None,
+            audit_entry_hash: Some("ee".repeat(32)),
+            verify_report: None,
+        };
+        let txt = format_provision_result_simple(&res);
+        assert!(txt.contains("TẠO MỚI USB AN TOÀN THÀNH CÔNG (E:)"));
+        assert!(txt.contains("USB_ANTOAN"));
+        assert!(txt.contains("E:\\DATA_AB12CD34"));
+        assert!(txt.contains("14.2 giây"));
+        assert_no_crypto_jargon_or_hex(&txt);
+    }
+
+    #[test]
+    fn simple_drive_status_and_error_dialog_format_cleanly() {
+        let mut drive = sample_drive();
+        let ok = format_simple_drive_status(&drive, &DriveSafetyVerdict::Allowed { warnings: vec![] });
+        assert!(ok.contains("Sẵn sàng: Ổ E:"));
+        assert!(ok.contains("SanDisk Ultra USB 3.0"));
+
+        let blocked_non_sys = format_simple_drive_status(
+            &drive,
+            &DriveSafetyVerdict::Blocked {
+                reasons: vec!["Ổ cứng di động Fixed-USB".to_string()],
+            },
+        );
+        assert!(blocked_non_sys.contains("không cho phép định dạng tự động"));
+        assert!(blocked_non_sys.contains("Vẫn có thể Quét"));
+
+        drive.is_system_or_boot = true;
+        let blocked_sys = format_simple_drive_status(
+            &drive,
+            &DriveSafetyVerdict::Blocked {
+                reasons: vec!["System".to_string()],
+            },
+        );
+        assert!(blocked_sys.contains("Đã khóa bảo vệ ổ hệ thống"));
+
+        let err = CoreError {
+            code: ErrorCode::Err07VolumeLockedByProcess,
+            stage: StageId::VolumeLockDismount,
+            message_vi: "Ổ đĩa E: đang được mở bởi chương trình khác.".to_string(),
+            remediation_vi: "Đóng các cửa sổ đang mở tệp trên USB rồi bấm lại.".to_string(),
+            win32_code: Some(5),
+            locking_processes: vec![LockingProcess {
+                pid: 2048,
+                name: "EXCEL.EXE".to_string(),
+                description: "Microsoft Excel".to_string(),
+            }],
+        };
+        let (title, body) = format_simple_error_dialog("quét & làm sạch USB", &err);
+        assert!(title.contains(&format!("USB An Toàn v{TOOL_VERSION}")));
+        assert!(title.contains("quét & làm sạch USB"));
+        assert!(body.contains("EXCEL.EXE"));
+        assert!(body.contains("Cách khắc phục"));
+        assert_no_crypto_jargon_or_hex(&body);
+    }
+
+    #[test]
+    fn win32_layout_simple_and_advanced_have_zero_overlap_across_dpis() {
+        let simple = compute_main_layout(false);
+        assert_eq!(simple.client_w, 660);
+        assert_eq!(simple.client_h, 470);
+
+        let advanced = compute_main_layout(true);
+        assert_eq!(advanced.client_w, 860);
+        assert_eq!(advanced.client_h, 740);
+
+        let check_layout = |layout: &MainLayout, expanded: bool, dpi: u32| {
+            let max_w = scale_dip(layout.client_w, dpi);
+            let max_h = scale_dip(layout.client_h, dpi);
+            let header_bottom = scale_dip(HEADER_BANNER_H + HEADER_TRIM_H, dpi);
+
+            let simple_siblings: Vec<(&str, DipRect)> = vec![
+                ("combo_drive", layout.combo_drive),
+                ("btn_refresh", layout.btn_refresh),
+                ("chk_auto_guard", layout.chk_auto_guard),
+                ("lbl_auto_guard_hint", layout.lbl_auto_guard_hint),
+                ("lbl_verdict", layout.lbl_verdict),
+                ("btn_simple_clean", layout.btn_simple_clean),
+                ("btn_simple_protect", layout.btn_simple_protect),
+                ("btn_simple_safecopy", layout.btn_simple_safecopy),
+                ("btn_simple_format", layout.btn_simple_format),
+                ("progress_bar", layout.progress_bar),
+                ("lbl_stage", layout.lbl_stage),
+                ("edit_log", layout.edit_log),
+                ("lbl_simple_note", layout.lbl_simple_note),
+                ("btn_toggle_advanced", layout.btn_toggle_advanced),
+            ];
+
+            let mut all_siblings = simple_siblings;
+            let mut groupboxes: Vec<(&str, DipRect)> = vec![
+                ("grp_usb", layout.grp_usb),
+                ("grp_actions", layout.grp_actions),
+                ("grp_result", layout.grp_result),
+            ];
+
+            if expanded {
+                groupboxes.push(("grp_advanced", layout.grp_advanced));
+                all_siblings.extend([
+                    ("btn_personal_quarantine", layout.btn_personal_quarantine),
+                    ("btn_verify", layout.btn_verify),
+                    ("btn_provision_adv", layout.btn_provision_adv),
+                    ("btn_clear_log", layout.btn_clear_log),
+                    ("chk_fixed_usb", layout.chk_fixed_usb),
+                    ("lbl_label", layout.lbl_label),
+                    ("edit_label", layout.edit_label),
+                    ("lbl_datadir", layout.lbl_datadir),
+                    ("edit_datadir", layout.edit_datadir),
+                    ("btn_regen_dir", layout.btn_regen_dir),
+                    ("lbl_profile", layout.lbl_profile),
+                    ("combo_profile", layout.combo_profile),
+                    ("lbl_format", layout.lbl_format),
+                    ("combo_format", layout.combo_format),
+                    ("chk_bitlocker", layout.chk_bitlocker),
+                    ("lbl_bl_path", layout.lbl_bl_path),
+                    ("edit_bl_path", layout.edit_bl_path),
+                    ("btn_bl_browse", layout.btn_bl_browse),
+                    ("lbl_bl_last4", layout.lbl_bl_last4),
+                    ("edit_bl_last4", layout.edit_bl_last4),
+                    ("lbl_sign_key", layout.lbl_sign_key),
+                    ("edit_sign_key", layout.edit_sign_key),
+                    ("btn_sign_browse", layout.btn_sign_browse),
+                    ("lbl_verify_key", layout.lbl_verify_key),
+                    ("edit_verify_key", layout.edit_verify_key),
+                    ("btn_verify_browse", layout.btn_verify_browse),
+                    ("chk_dry_run", layout.chk_dry_run),
+                    ("security_banner", layout.security_banner),
+                ]);
+            }
+
+            // 1. Groupboxes never overlap each other and stay inside client bounds below header.
+            for (i, (name_a, raw_a)) in groupboxes.iter().enumerate() {
+                let a = raw_a.scaled(dpi);
+                assert!(
+                    a.x >= 0 && a.y >= header_bottom && a.right() <= max_w && a.bottom() <= max_h,
+                    "GroupBox {name_a} out of bounds at {dpi} DPI (expanded={expanded}): {a:?} vs {max_w}x{max_h}"
+                );
+                for (name_b, raw_b) in &groupboxes[(i + 1)..] {
+                    let b = raw_b.scaled(dpi);
+                    assert!(
+                        !a.overlaps(b),
+                        "GroupBox overlap {name_a} vs {name_b} at {dpi} DPI: {a:?} vs {b:?}"
+                    );
+                }
+                if expanded {
+                    let banner = layout.security_banner.scaled(dpi);
+                    assert!(
+                        !a.overlaps(banner),
+                        "GroupBox {name_a} overlaps painted security_banner at {dpi} DPI"
+                    );
+                }
+            }
+
+            // 2. Every interactive/static sibling stays inside client bounds and has ZERO pairwise overlap.
+            for (i, (name_a, raw_a)) in all_siblings.iter().enumerate() {
+                let a = raw_a.scaled(dpi);
+                assert!(
+                    a.x >= 0 && a.y >= header_bottom && a.right() <= max_w && a.bottom() <= max_h,
+                    "Control {name_a} out of bounds at {dpi} DPI (expanded={expanded}): {a:?} vs {max_w}x{max_h}"
+                );
+                for (name_b, raw_b) in &all_siblings[(i + 1)..] {
+                    let b = raw_b.scaled(dpi);
+                    assert!(
+                        !a.overlaps(b),
+                        "Control overlap {name_a} vs {name_b} at {dpi} DPI (expanded={expanded}): {a:?} vs {b:?}"
+                    );
+                }
+            }
+        };
+
+        for dpi in [96u32, 120, 144, 168, 192] {
+            check_layout(&simple, false, dpi);
+            check_layout(&advanced, true, dpi);
+        }
+    }
 }
+
 

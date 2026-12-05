@@ -1,6 +1,6 @@
 //! Cross-OS Personal USB Vault: Ed25519 Full-Tree Seal, Malware + Tamper Scan,
 //! Non-Executable Quarantine & Safe Restore, Unhide Clean, Safe-Copy CDR,
-//! and Hardware-RO Self-Test for **USB An Toàn v3.2.0**.
+//! and Hardware-RO Self-Test for **USB An Toàn v3.3.0**.
 //!
 //! Works across Windows, Linux, and macOS on any filesystem (`exFAT`, `NTFS`, `FAT32`, `APFS`, `ext4`)
 //! with zero admin privileges required.
@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -173,6 +173,47 @@ pub struct RestoreReport {
     pub quarantine_name: String,
     pub restored_to: String, // Relative path restored on USB
     pub detail_vi: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneClickProtectReport {
+    pub mount_path: String,
+    pub status: String, // "PROTECTED" | "CLEANED_AND_PROTECTED" | "NEEDS_ATTENTION"
+    pub files_protected: usize,
+    pub threats_cleaned: usize,
+    pub unhidden_count: usize,
+    pub headline_vi: String, // Short everyday Vietnamese headline (no crypto jargon)
+    pub detail_vi: String,   // Clear plain-Vietnamese explanation
+    pub scan_before: ScanReport,
+    pub clean: Option<CleanReport>,
+    pub seal: Option<SealReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneClickCleanReport {
+    pub mount_path: String,
+    pub status: String, // "CLEAN" | "CLEANED" | "STILL_NEEDS_ATTENTION"
+    pub threats_found: usize,
+    pub threats_cleaned: usize,
+    pub unhidden_count: usize,
+    pub headline_vi: String,
+    pub detail_vi: String,
+    pub friendly_findings: Vec<String>, // Everyday Vietnamese bullet lines
+    pub scan: ScanReport,
+    pub clean: Option<CleanReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneClickSafeCopyReport {
+    pub source_mount: String,
+    pub dest_dir: String,
+    pub copied_count: usize,
+    pub disarmed_count: usize,
+    pub blocked_count: usize,
+    pub folder_opened: bool,
+    pub headline_vi: String,
+    pub detail_vi: String,
+    pub copy: SafeCopyReport,
 }
 
 /// Maximum directory recursion depth when scanning root `$RECYCLE.BIN` / `RECYCLER` worm traps.
@@ -1932,6 +1973,627 @@ pub fn selftest_hardware_ro(mount_path: &Path) -> HardwareRoTestReport {
             is_hardware_readonly: false,
             detail_vi: format!("Lỗi I/O khi tạo tệp thăm dò chống ghi: {}", err),
         },
+    }
+}
+
+/// Everyday Vietnamese label for a threat kind (no technical enum names or crypto jargon).
+pub fn friendly_threat_label_vi(kind: ThreatKind) -> &'static str {
+    match kind {
+        ThreatKind::ExecutableBinary => "Tệp chương trình đáng ngờ (nguy cơ virus)",
+        ThreatKind::MaliciousShortcutLnk => "Lối tắt giả mạo thư mục (virus ẩn thư mục USB)",
+        ThreatKind::DangerousScript => "Tệp lệnh tự chạy nguy hiểm",
+        ThreatKind::BidiFilenameSpoof => "Tệp giả mạo tên bằng ký tự ẩn",
+        ThreatKind::DoubleExtensionSpoof => "Tệp giả dạng tài liệu bằng hai đuôi tệp",
+        ThreatKind::OfficeMacroOrActive => "Tài liệu Word/Excel có chứa lệnh tự chạy ẩn",
+        ThreatKind::PdfActiveContent => "Tệp PDF có chứa lệnh tự chạy nguy hiểm",
+        ThreatKind::ZipBombOrEncrypted => "Tệp nén bất thường hoặc có mật khẩu ẩn",
+        ThreatKind::HiddenSuspiciousFile => "Tệp hoặc thư mục bị virus làm ẩn đi",
+        ThreatKind::InjectedUnauthorizedFile => "Tệp lạ mới xuất hiện trên USB sau lần bảo vệ trước",
+        ThreatKind::ModifiedOrRansomwareFile => "Tệp đã bị thay đổi nội dung bất thường",
+        ThreatKind::DeletedSealedFile => "Tệp cũ trên USB đã bị xóa hoặc đổi tên",
+        ThreatKind::TamperedVaultManifest => "Dấu bảo vệ của USB đã bị thay đổi hoặc hỏng",
+    }
+}
+
+/// Default clean destination directory on user's Desktop (or Home/Temp fallback):
+/// `<Desktop>/USBAnToan_TaiLieuSach/<YYYYMMDD_HHMMSS>`.
+pub fn default_safe_copy_dest_dir() -> PathBuf {
+    let base = resolve_default_desktop_or_home_dir();
+    let timestamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
+    base.join("USBAnToan_TaiLieuSach").join(timestamp)
+}
+
+/// Safely open a local folder in OS file manager without invoking any shell:
+/// Windows: `explorer.exe <path>`, macOS: `open <path>`, Linux: `xdg-open <path>`.
+/// Returns `Ok(true)` if spawned cleanly, `Ok(false)` if unavailable/headless.
+pub fn open_folder_in_file_manager(dir: &Path) -> Result<bool, CoreError> {
+    if !dir.exists() || !dir.is_dir() {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!(
+                "Thư mục cần mở '{}' không tồn tại hoặc không phải là thư mục hợp lệ.",
+                dir.display()
+            ),
+            "Kiểm tra lại đường dẫn thư mục đích trước khi mở.",
+        ));
+    }
+
+    let canon = fs::canonicalize(dir).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!(
+                "Không thể chuẩn hóa đường dẫn thư mục '{}': {}",
+                dir.display(),
+                e
+            ),
+            "Kiểm tra quyền truy cập thư mục đích rồi thử lại.",
+        )
+    })?;
+
+    #[cfg(windows)]
+    {
+        use std::process::Stdio;
+        let target = strip_windows_verbatim_prefix(&canon);
+        let explorer = std::env::var_os("SystemRoot")
+            .map(|sr| PathBuf::from(sr).join("explorer.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+        match Command::new(explorer)
+            .arg(&target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Stdio;
+        match Command::new("open")
+            .arg(&canon)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Stdio;
+        let has_display = std::env::var_os("DISPLAY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+            || std::env::var_os("WAYLAND_DISPLAY")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+        if !has_display {
+            return Ok(false);
+        }
+        match Command::new("xdg-open")
+            .arg(&canon)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = canon;
+        Ok(false)
+    }
+}
+
+/// 1-Click "Bảo vệ USB này":
+/// 1. Ensures personal keypair silently (zero user prompts).
+/// 2. Scans USB; if threats exist, automatically quarantines & unhides (`clean_usb`).
+/// 3. Seals clean files (`seal_usb` with force=true if residual non-critical warning after clean).
+/// Returns calm everyday Vietnamese summary.
+pub fn oneclick_protect(
+    mount_path: &Path,
+    key_dir: Option<&Path>,
+    label: Option<&str>,
+) -> Result<OneClickProtectReport, CoreError> {
+    ensure_mount_dir(mount_path)
+        .map_err(|msg| map_vault_err(msg, StageId::InputValidation))?;
+
+    let kp = ensure_personal_keypair(key_dir).map_err(|msg| {
+        CoreError::new(
+            ErrorCode::Err12CryptoOrManifestFailed,
+            StageId::SignManifestAndBitLocker,
+            msg,
+            "Kiểm tra quyền ghi vào thư mục lưu khóa cá nhân rồi thử lại.",
+        )
+    })?;
+
+    let scan_before = scan_usb(mount_path, Some(&kp.verifying_key_hex))
+        .map_err(|msg| map_vault_err(msg, StageId::ProvisionStructure))?;
+
+    let clean = if scan_before.verdict != ScanVerdict::Clean {
+        let report = clean_usb(mount_path, Some(&kp.verifying_key_hex))
+            .map_err(|msg| map_vault_err(msg, StageId::ProvisionStructure))?;
+        Some(report)
+    } else {
+        None
+    };
+
+    let threats_cleaned = clean.as_ref().map(|c| c.quarantined_count).unwrap_or(0);
+    let unhidden_count = clean.as_ref().map(|c| c.unhidden_count).unwrap_or(0);
+
+    let effective_label = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("USB_ANTOAN");
+
+    let first_seal = seal_usb(mount_path, &kp.signing_key_hex, effective_label, false)
+        .map_err(|msg| map_vault_err(msg, StageId::SignManifestAndBitLocker))?;
+
+    let final_seal = if first_seal.sealed {
+        first_seal
+    } else {
+        let has_critical_remaining = first_seal
+            .threats_found
+            .iter()
+            .any(|f| f.severity == ThreatSeverity::Critical);
+        if !has_critical_remaining {
+            seal_usb(mount_path, &kp.signing_key_hex, effective_label, true)
+                .map_err(|msg| map_vault_err(msg, StageId::SignManifestAndBitLocker))?
+        } else {
+            first_seal
+        }
+    };
+
+    let mount_str = mount_path.display().to_string();
+    if !final_seal.sealed {
+        let remaining_count = final_seal.threats_found.len();
+        let headline_vi = "USB cần được kiểm tra thêm trước khi bảo vệ".to_string();
+        let detail_vi = format!(
+            "Vẫn còn {} tệp nguy hiểm mức nghiêm trọng chưa thể tự dọn sạch. Hãy kiểm tra lại ổ USB hoặc dùng \"Lấy tài liệu sạch\" để sao chép tài liệu an toàn về máy.",
+            remaining_count
+        );
+        return Ok(OneClickProtectReport {
+            mount_path: mount_str,
+            status: "NEEDS_ATTENTION".to_string(),
+            files_protected: 0,
+            threats_cleaned,
+            unhidden_count,
+            headline_vi,
+            detail_vi,
+            scan_before,
+            clean,
+            seal: Some(final_seal),
+        });
+    }
+
+    let files_protected = final_seal.files_sealed;
+    let residual_warnings = final_seal.threats_found.len();
+    let did_clean = threats_cleaned > 0 || unhidden_count > 0;
+
+    let (status, headline_vi, detail_vi) = if did_clean {
+        let mut parts: Vec<String> = Vec::new();
+        if threats_cleaned > 0 {
+            parts.push(format!("cách ly an toàn {} tệp nguy hiểm", threats_cleaned));
+        }
+        if unhidden_count > 0 {
+            parts.push(format!("hiện lại {} mục bị virus ẩn", unhidden_count));
+        }
+        let mut detail = format!(
+            "Đã {} và bảo vệ xong {} tệp trên USB.",
+            parts.join(", "),
+            files_protected
+        );
+        if residual_warnings > 0 {
+            detail.push_str(&format!(
+                " Lưu ý: có {} tài liệu chứa lệnh tự chạy ẩn — khi mở trên máy tính, hãy dùng \"Lấy tài liệu sạch\" để tự động gỡ bỏ.",
+                residual_warnings
+            ));
+        } else {
+            detail.push_str(
+                " Lần sau cắm vào máy khác, USB An Toàn sẽ tự phát hiện ngay nếu có tệp lạ hoặc virus xâm nhập.",
+            );
+        }
+        (
+            "CLEANED_AND_PROTECTED".to_string(),
+            "Đã dọn sạch mối nguy và bảo vệ USB an toàn!".to_string(),
+            detail,
+        )
+    } else if residual_warnings > 0 {
+        (
+            "PROTECTED".to_string(),
+            "USB đã được bảo vệ (có tài liệu cần lưu ý)".to_string(),
+            format!(
+                "Đã bảo vệ {} tệp trên USB. Có {} tài liệu chứa lệnh tự chạy ẩn — khi chép sang máy tính, hãy bấm \"Lấy tài liệu sạch\" để tự động gỡ bỏ trước khi mở.",
+                files_protected, residual_warnings
+            ),
+        )
+    } else {
+        (
+            "PROTECTED".to_string(),
+            "USB đã được bảo vệ an toàn!".to_string(),
+            format!(
+                "Đã bảo vệ {} tệp trên USB. Lần sau cắm vào máy khác, USB An Toàn sẽ tự phát hiện ngay nếu có virus hoặc tệp lạ xâm nhập.",
+                files_protected
+            ),
+        )
+    };
+
+    Ok(OneClickProtectReport {
+        mount_path: mount_str,
+        status,
+        files_protected,
+        threats_cleaned,
+        unhidden_count,
+        headline_vi,
+        detail_vi,
+        scan_before,
+        clean,
+        seal: Some(final_seal),
+    })
+}
+
+/// 1-Click "Quét & Làm sạch USB":
+/// 1. Scans USB (auto-loading personal verifying key if present).
+/// 2. If Clean -> returns immediately without writing a single byte.
+/// 3. If Suspicious/Infected/Tampered -> automatically calls `clean_usb` to quarantine threats
+///    and unhide hidden folders/files, returning everyday Vietnamese summary.
+pub fn oneclick_scan_and_clean(
+    mount_path: &Path,
+    key_dir: Option<&Path>,
+) -> Result<OneClickCleanReport, CoreError> {
+    ensure_mount_dir(mount_path)
+        .map_err(|msg| map_vault_err(msg, StageId::InputValidation))?;
+
+    let vk_hex = load_existing_personal_verifying_key(key_dir);
+    let scan = scan_usb(mount_path, vk_hex.as_deref())
+        .map_err(|msg| map_vault_err(msg, StageId::ProvisionStructure))?;
+
+    let mount_str = mount_path.display().to_string();
+
+    if scan.verdict == ScanVerdict::Clean {
+        let total_scanned = scan.total_files_scanned;
+        return Ok(OneClickCleanReport {
+            mount_path: mount_str,
+            status: "CLEAN".to_string(),
+            threats_found: 0,
+            threats_cleaned: 0,
+            unhidden_count: 0,
+            headline_vi: "USB hoàn toàn sạch và an toàn!".to_string(),
+            detail_vi: format!(
+                "Đã kiểm tra {} tệp trên USB, không phát hiện virus hay dấu hiệu bất thường nào.",
+                total_scanned
+            ),
+            friendly_findings: Vec::new(),
+            scan,
+            clean: None,
+        });
+    }
+
+    let threats_found = scan.findings.len();
+    let mut friendly_findings: Vec<String> = Vec::with_capacity(threats_found);
+    for finding in &scan.findings {
+        let line = format_friendly_finding_vi(finding);
+        if !friendly_findings.contains(&line) {
+            friendly_findings.push(line);
+        }
+    }
+
+    let clean_report = clean_usb(mount_path, vk_hex.as_deref())
+        .map_err(|msg| map_vault_err(msg, StageId::ProvisionStructure))?;
+
+    let threats_cleaned = clean_report.quarantined_count;
+    let unhidden_count = clean_report.unhidden_count;
+
+    let (status, headline_vi, detail_vi) = if clean_report.post_scan_verdict == ScanVerdict::Clean {
+        let detail = match (threats_cleaned > 0, unhidden_count > 0) {
+            (true, true) => format!(
+                "Đã cách ly an toàn {} tệp nguy hiểm vào vùng an toàn và hiện lại {} tệp/thư mục bị virus ẩn. USB hiện đã sạch.",
+                threats_cleaned, unhidden_count
+            ),
+            (true, false) => format!(
+                "Đã cách ly an toàn {} tệp nguy hiểm vào vùng an toàn (không xóa vĩnh viễn để bạn có thể khôi phục khi cần). USB hiện đã sạch.",
+                threats_cleaned
+            ),
+            (false, true) => format!(
+                "Đã hiện lại {} tệp/thư mục bị virus làm ẩn. USB hiện đã sạch.",
+                unhidden_count
+            ),
+            (false, false) => "Đã xử lý và kiểm tra lại — USB hiện đã sạch.".to_string(),
+        };
+        (
+            "CLEANED".to_string(),
+            "Đã dọn sạch mối nguy trên USB!".to_string(),
+            detail,
+        )
+    } else if threats_cleaned > 0 || unhidden_count > 0 {
+        let mut cleaned_parts: Vec<String> = Vec::new();
+        if threats_cleaned > 0 {
+            cleaned_parts.push(format!("cách ly {} tệp nguy hiểm", threats_cleaned));
+        }
+        if unhidden_count > 0 {
+            cleaned_parts.push(format!("hiện lại {} mục bị ẩn", unhidden_count));
+        }
+        (
+            "STILL_NEEDS_ATTENTION".to_string(),
+            "Đã dọn mối nguy chính, vẫn còn mục cần lưu ý".to_string(),
+            format!(
+                "Đã {}, tuy nhiên trên USB vẫn còn tài liệu chứa lệnh tự chạy hoặc thay đổi so với lần bảo vệ trước. Hãy bấm \"Lấy tài liệu sạch\" để chép tài liệu an toàn về máy, hoặc bấm \"Bảo vệ USB này\" nếu các thay đổi là do bạn tự sửa.",
+                cleaned_parts.join(" và ")
+            ),
+        )
+    } else {
+        (
+            "STILL_NEEDS_ATTENTION".to_string(),
+            "Phát hiện mục cần lưu ý trên USB".to_string(),
+            "Phát hiện tài liệu có lệnh tự chạy ẩn hoặc tệp bị thay đổi so với lần bảo vệ trước (chưa tự xóa để tránh mất dữ liệu của bạn). Hãy bấm \"Lấy tài liệu sạch\" để chép bản sạch về máy, hoặc \"Bảo vệ USB này\" nếu thay đổi là do bạn thực hiện.".to_string(),
+        )
+    };
+
+    Ok(OneClickCleanReport {
+        mount_path: mount_str,
+        status,
+        threats_found,
+        threats_cleaned,
+        unhidden_count,
+        headline_vi,
+        detail_vi,
+        friendly_findings,
+        scan,
+        clean: Some(clean_report),
+    })
+}
+
+/// 1-Click "Lấy tài liệu sạch về máy":
+/// 1. Picks `dest_dir` or `default_safe_copy_dest_dir()`.
+/// 2. Runs `safe_copy_from_usb` with `CdrMode::OfficeStructuralDisarm` + `block_pdf_active = true`.
+/// 3. Optionally spawns OS file manager (`open_folder = true`) so user immediately sees clean files.
+pub fn oneclick_safe_copy(
+    source_mount: &Path,
+    dest_dir: Option<&Path>,
+    key_dir: Option<&Path>,
+    open_folder: bool,
+) -> Result<OneClickSafeCopyReport, CoreError> {
+    ensure_mount_dir(source_mount)
+        .map_err(|msg| map_vault_err(msg, StageId::InputValidation))?;
+
+    let target_dir = dest_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_safe_copy_dest_dir);
+
+    let options = SafeCopyOptions {
+        cdr_mode: CdrMode::OfficeStructuralDisarm,
+        block_pdf_active: true,
+        verifying_key_hex: load_existing_personal_verifying_key(key_dir),
+    };
+
+    let copy = safe_copy_from_usb(source_mount, &target_dir, &options)
+        .map_err(|msg| map_vault_err(msg, StageId::ProvisionStructure))?;
+
+    let folder_opened = if open_folder {
+        open_folder_in_file_manager(&target_dir).unwrap_or(false)
+    } else {
+        false
+    };
+
+    let copied_count = copy.copied_count;
+    let disarmed_count = copy.disarmed_count;
+    let blocked_count = copy.blocked_count;
+    let total_safe = copied_count + disarmed_count;
+
+    let (headline_vi, detail_vi) = if total_safe == 0 && blocked_count == 0 {
+        (
+            "Không có tài liệu nào trên USB để sao chép.".to_string(),
+            format!("Thư mục đích đã chuẩn bị tại: {}.", copy.dest_dir),
+        )
+    } else if total_safe == 0 {
+        (
+            "Đã chặn toàn bộ tệp nguy hiểm trên USB.".to_string(),
+            format!(
+                "Đã chặn {} tệp nguy hiểm để bảo vệ máy tính của bạn; không có tài liệu an toàn nào được sao chép.",
+                blocked_count
+            ),
+        )
+    } else if disarmed_count == 0 && blocked_count == 0 {
+        (
+            format!("Đã lấy xong {} tài liệu sạch về máy!", copied_count),
+            format!(
+                "Tất cả {} tài liệu đều an toàn và đã được lưu tại: {}.",
+                copied_count, copy.dest_dir
+            ),
+        )
+    } else {
+        let mut summary_parts: Vec<String> = Vec::new();
+        if copied_count > 0 {
+            summary_parts.push(format!("sao chép {} tệp sạch", copied_count));
+        }
+        if disarmed_count > 0 {
+            summary_parts.push(format!(
+                "gỡ bỏ lệnh tự chạy ẩn trong {} tài liệu Office",
+                disarmed_count
+            ));
+        }
+        if blocked_count > 0 {
+            summary_parts.push(format!(
+                "chặn {} tệp nguy hiểm không cho vào máy",
+                blocked_count
+            ));
+        }
+        (
+            format!("Đã lấy xong {} tài liệu an toàn về máy!", total_safe),
+            format!(
+                "Đã {}. Tài liệu sạch được lưu tại: {}.",
+                summary_parts.join(", "),
+                copy.dest_dir
+            ),
+        )
+    };
+
+    Ok(OneClickSafeCopyReport {
+        source_mount: copy.source_mount.clone(),
+        dest_dir: copy.dest_dir.clone(),
+        copied_count,
+        disarmed_count,
+        blocked_count,
+        folder_opened,
+        headline_vi,
+        detail_vi,
+        copy,
+    })
+}
+
+fn resolve_default_desktop_or_home_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let home = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            .map(PathBuf::from);
+        if let Some(ref h) = home {
+            let desktop = h.join("Desktop");
+            if desktop.is_dir() {
+                return desktop;
+            }
+        }
+        if let Some(onedrive) = std::env::var_os("OneDrive").filter(|v| !v.is_empty()) {
+            let od_desktop = PathBuf::from(onedrive).join("Desktop");
+            if od_desktop.is_dir() {
+                return od_desktop;
+            }
+        }
+        if let Some(h) = home {
+            if h.is_dir() {
+                return h;
+            }
+        }
+        std::env::temp_dir()
+    }
+
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "linux")]
+        if let Some(xdg) = std::env::var_os("XDG_DESKTOP_DIR").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(xdg);
+            if p.is_dir() {
+                return p;
+            }
+        }
+
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map(PathBuf::from);
+        if let Some(ref h) = home {
+            let desktop = h.join("Desktop");
+            if desktop.is_dir() {
+                return desktop;
+            }
+        }
+        if let Some(h) = home {
+            if h.is_dir() {
+                return h;
+            }
+        }
+        std::env::temp_dir()
+    }
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", rest))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn load_existing_personal_verifying_key(key_dir: Option<&Path>) -> Option<String> {
+    let dir = key_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_personal_key_dir);
+    let pub_path = dir.join("personal.pub");
+    if let Ok(raw) = fs::read_to_string(&pub_path) {
+        let trimmed = raw.trim();
+        if trimmed.len() == 64 && hex::decode(trimmed).is_ok() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let priv_path = dir.join("personal.key");
+    if let Ok(raw) = fs::read_to_string(&priv_path) {
+        if let Ok(sk) = parse_signing_key(raw.trim()) {
+            return Some(hex::encode(sk.verifying_key().to_bytes()));
+        }
+    }
+    None
+}
+
+fn sanitize_display_rel_path(rel_path: &str) -> String {
+    rel_path
+        .chars()
+        .filter(|&c| !is_bidi_control_char(c) && !c.is_control())
+        .collect()
+}
+
+fn format_friendly_finding_vi(finding: &ThreatFinding) -> String {
+    let label = friendly_threat_label_vi(finding.kind);
+    if finding.kind == ThreatKind::TamperedVaultManifest {
+        label.to_string()
+    } else {
+        let safe_path = sanitize_display_rel_path(&finding.relative_path);
+        if safe_path.is_empty() {
+            label.to_string()
+        } else {
+            format!("{}: {}", safe_path, label)
+        }
+    }
+}
+
+fn map_vault_err(msg: String, default_stage: StageId) -> CoreError {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("read-only")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("write protected")
+        || lower.contains("chỉ đọc")
+    {
+        CoreError::new(
+            ErrorCode::Err06MediaWriteProtected,
+            default_stage,
+            msg,
+            "USB đang ở chế độ chỉ đọc hoặc không có quyền ghi. Hãy tắt khóa chống ghi hoặc dùng chức năng \"Lấy tài liệu sạch\".",
+        )
+    } else if lower.contains("không tồn tại")
+        || lower.contains("không phải là thư mục")
+        || lower.contains("nằm trùng hoặc nằm bên trong")
+    {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            msg,
+            "Kiểm tra lại ổ USB đã cắm đúng và đường dẫn thư mục hợp lệ.",
+        )
+    } else {
+        CoreError::new(
+            ErrorCode::Err10ProvisionIoFailed,
+            default_stage,
+            msg,
+            "Kiểm tra kết nối ổ USB và dung lượng trống rồi thử lại.",
+        )
     }
 }
 

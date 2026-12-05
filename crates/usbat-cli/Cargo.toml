@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Cross-OS Personal USB Shield, 1-Click Local Web UI, Auto-Guard CLI provisioner and verifier for USB An Toan v3.2"
+description = "Cross-OS Personal USB Shield, Zero-Arg 1-Click Simple Web UI, Auto-Guard and Autostart CLI for USB An Toan v3.3"
 
 [[bin]]
 name = "usbat-cli"

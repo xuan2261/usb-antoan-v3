@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-    version="3.2.0.0"
+    version="3.3.0.0"
     processorArchitecture="amd64"
     name="USBAnToan.CLI"
     type="win32"
   />
-  <description>USB An Toan v3.2 — Cross-OS Personal Shield, 1-Click Local Web UI, Auto-Guard CLI</description>
+  <description>USB An Toan v3.3 — Cross-OS Personal Shield, 1-Click Local Web UI, Auto-Guard and Autostart CLI</description>
 
-  <!-- Run asInvoker so ui, watch, list-usb, seal, scan, clean, safe-copy, quarantine, restore, selftest-ro, verify, inspect, keygen, and audit-verify work without Admin elevation -->
+  <!-- Run asInvoker so zero-arg ui, autostart, watch, list-usb, seal, scan, clean, safe-copy, quarantine, restore, selftest-ro, verify, inspect, keygen, and audit-verify work without Admin elevation -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

@@ -1,8 +1,8 @@
-//! Hardened Loopback-Only Cross-OS 1-Click Local Web UI Server (`usbat-cli ui`) for **USB An Toàn v3.2**.
+//! Hardened Loopback-Only Cross-OS 1-Click Local Web UI Server (`usbat-cli ui`) for **USB An Toàn v3.3**.
 //!
 //! Pure Rust `std::net::TcpListener` HTTP/1.1 server — zero external web framework crates.
 //!
-//! Security boundary (`ak-security` / `CONTRACT_V32.md` §3.2):
+//! Security boundary (`ak-security` / `CONTRACT_V33.md` §3):
 //! - Strictly bound to `127.0.0.1:<port>` (never `0.0.0.0`).
 //! - Ephemeral 256-bit `OsRng` hex session token verified with constant-time comparison.
 //! - Strict `Host` allowlist (`127.0.0.1:<port>` / `localhost:<port>`) on EVERY request (blocks DNS rebinding).
@@ -31,11 +31,13 @@ use serde_json::{json, Value};
 
 use usbat_core::mount::discover_mounted_usbs;
 use usbat_core::vault::{
-    clean_usb, ensure_personal_keypair, list_quarantine, restore_from_quarantine,
+    clean_usb, default_safe_copy_dest_dir, ensure_personal_keypair, list_quarantine,
+    oneclick_protect, oneclick_safe_copy, oneclick_scan_and_clean, restore_from_quarantine,
     safe_copy_from_usb, scan_usb, seal_usb, selftest_hardware_ro, CdrMode, SafeCopyOptions,
 };
 use usbat_core::TOOL_VERSION;
 
+use crate::autostart;
 use crate::webui_html;
 use crate::{resolve_personal_verifying_key, EXIT_ERROR, EXIT_OK};
 
@@ -46,7 +48,7 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 
 const CSP_HEADER_VALUE: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'";
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct UiArgs {
     /// Cổng TCP cục bộ trên 127.0.0.1 (0 = tự chọn cổng trống an toàn)
     #[arg(long, default_value_t = 0)]
@@ -609,6 +611,34 @@ struct RestoreApiReq {
     dest_rel: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct OneClickProtectApiReq {
+    path: String,
+    label: Option<String>,
+    key_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OneClickCleanApiReq {
+    path: String,
+    key_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OneClickCopyApiReq {
+    #[serde(alias = "source", alias = "usb_path")]
+    path: String,
+    #[serde(alias = "dest")]
+    dest_dir: Option<String>,
+    key_dir: Option<String>,
+    open_folder: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct AutostartApiReq {
+    enabled: bool,
+}
+
 fn dispatch_api(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/health") => HttpResponse::json(
@@ -620,7 +650,7 @@ fn dispatch_api(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
                 "version": TOOL_VERSION,
                 "platform": current_platform_name(),
                 "bind": format!("127.0.0.1:{}", ctx.port),
-                "default_safe_copy_dir": default_safe_copy_dir().to_string_lossy(),
+                "default_safe_copy_dir": default_safe_copy_dest_dir().to_string_lossy(),
                 "timestamp_utc": now_utc_iso(),
             }),
         ),
@@ -637,6 +667,144 @@ fn dispatch_api(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
                     "usbs": usbs,
                 }),
             )
+        }
+        ("GET", "/api/autostart") => {
+            let status = autostart::autostart_status();
+            HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "status": status,
+                }),
+            )
+        }
+        ("POST", "/api/autostart") => {
+            let payload: AutostartApiReq = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            match autostart::set_autostart(payload.enabled) {
+                Ok(status) => HttpResponse::json(
+                    200,
+                    "OK",
+                    &json!({
+                        "ok": true,
+                        "status": status,
+                    }),
+                ),
+                Err(err) => HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    &format!("Không thể thay đổi cài đặt tự chạy khi bật máy: {err}"),
+                ),
+            }
+        }
+        ("POST", "/api/oneclick-protect") => {
+            let payload: OneClickProtectApiReq = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let target = match validate_user_path(&payload.path, false, true) {
+                Ok(p) => p,
+                Err(msg) => return HttpResponse::error(400, "Bad Request", &msg),
+            };
+            let key_dir = payload.key_dir.as_deref().map(PathBuf::from);
+            let label = payload
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match oneclick_protect(&target, key_dir.as_deref(), label) {
+                Ok(report) => HttpResponse::json(
+                    200,
+                    "OK",
+                    &json!({
+                        "ok": true,
+                        "report": report,
+                    }),
+                ),
+                Err(err) => HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    &format!("Bảo vệ USB thất bại: {err}"),
+                ),
+            }
+        }
+        ("POST", "/api/oneclick-clean") => {
+            let payload: OneClickCleanApiReq = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let target = match validate_user_path(&payload.path, false, true) {
+                Ok(p) => p,
+                Err(msg) => return HttpResponse::error(400, "Bad Request", &msg),
+            };
+            let key_dir = payload.key_dir.as_deref().map(PathBuf::from);
+            match oneclick_scan_and_clean(&target, key_dir.as_deref()) {
+                Ok(report) => HttpResponse::json(
+                    200,
+                    "OK",
+                    &json!({
+                        "ok": true,
+                        "report": report,
+                    }),
+                ),
+                Err(err) => HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    &format!("Quét & làm sạch USB thất bại: {err}"),
+                ),
+            }
+        }
+        ("POST", "/api/oneclick-copy") => {
+            let payload: OneClickCopyApiReq = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let source = match validate_user_path(&payload.path, false, false) {
+                Ok(p) => p,
+                Err(msg) => return HttpResponse::error(400, "Bad Request", &msg),
+            };
+            let dest = match payload
+                .dest_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_dest) => {
+                    let parsed = match validate_user_path(raw_dest, true, true) {
+                        Ok(p) => p,
+                        Err(msg) => return HttpResponse::error(400, "Bad Request", &msg),
+                    };
+                    if is_dest_inside_source(&source, &parsed) {
+                        return HttpResponse::error(
+                            400,
+                            "Bad Request",
+                            "Thư mục lưu tài liệu sạch không được nằm bên trong chính ổ USB nguồn.",
+                        );
+                    }
+                    Some(parsed)
+                }
+                None => None,
+            };
+            let key_dir = payload.key_dir.as_deref().map(PathBuf::from);
+            let open_folder = payload.open_folder.unwrap_or(true);
+            match oneclick_safe_copy(&source, dest.as_deref(), key_dir.as_deref(), open_folder) {
+                Ok(report) => HttpResponse::json(
+                    200,
+                    "OK",
+                    &json!({
+                        "ok": true,
+                        "report": report,
+                    }),
+                ),
+                Err(err) => HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    &format!("Lấy tài liệu sạch thất bại: {err}"),
+                ),
+            }
         }
         ("POST", "/api/seal") => {
             let payload: SealApiReq = match parse_json_body(&req.body) {
@@ -1112,27 +1280,6 @@ fn current_platform_name() -> &'static str {
     }
 }
 
-fn default_safe_copy_dir() -> PathBuf {
-    #[cfg(windows)]
-    let home = env::var_os("USERPROFILE")
-        .or_else(|| env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-
-    #[cfg(not(windows))]
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-
-    let downloads = home.join("Downloads");
-    if downloads.is_dir() {
-        downloads.join("USBAnToan_SafeCopy")
-    } else {
-        home.join("USBAnToan_SafeCopy")
-    }
-}
-
 fn now_utc_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
@@ -1492,7 +1639,7 @@ pub fn run_smoke_test_report() -> SmokeTestReport {
         }
     }
 
-    // 7. UI Root GET /?token=<token> returns 200 HTML with CSP & zero DOM-XSS sinks
+    // 7. UI Root GET /?token=<token> returns 200 HTML with CSP, 3 Simple-First buttons, collapsed Advanced drawer & zero DOM-XSS sinks
     {
         let target = format!("/?token={token}");
         let raw = build_http_req("GET", &target, &host, &[], None);
@@ -1501,6 +1648,10 @@ pub fn run_smoke_test_report() -> SmokeTestReport {
                 let ok = r.status == 200
                     && has_all_security_headers(&r)
                     && r.body.contains("USB An Toàn")
+                    && r.body.contains("Bảo vệ USB này")
+                    && r.body.contains("Quét &amp; Làm sạch")
+                    && r.body.contains("Lấy tài liệu sạch")
+                    && r.body.contains("<details id=\"advancedDrawer\" class=\"advanced-drawer\">")
                     && !r.body.contains("innerHTML");
                 record(
                     "ui_dashboard_200",
@@ -1552,7 +1703,37 @@ pub fn run_smoke_test_report() -> SmokeTestReport {
         }
     }
 
-    // 10..17. Full API Round-Trip on Temp Sandbox Dir
+    // 9b. API GET /api/autostart (read-only status check; never mutates real Startup folder)
+    {
+        let raw = build_http_req(
+            "GET",
+            "/api/autostart",
+            &host,
+            &[("X-USBAT-Token", &token), ("Origin", &origin)],
+            None,
+        );
+        match send_raw_http(port, &raw) {
+            Ok(r) => {
+                let v: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+                let ok = r.status == 200
+                    && v["ok"] == true
+                    && v["status"]["platform"].is_string()
+                    && v["status"]["enabled"].is_boolean()
+                    && v["status"]["supported"].is_boolean();
+                record(
+                    "api_autostart_get_200",
+                    ok,
+                    format!(
+                        "HTTP {}, platform={}, enabled={}",
+                        r.status, v["status"]["platform"], v["status"]["enabled"]
+                    ),
+                );
+            }
+            Err(e) => record("api_autostart_get_200", false, e),
+        }
+    }
+
+    // 10..20. Full API Round-Trip on Temp Sandbox Dir (existing + v3.3 One-Click routes)
     match TempSandbox::create() {
         Ok(sandbox) => {
             let usb_dir = sandbox.root.join("usb");
@@ -1560,7 +1741,7 @@ pub fn run_smoke_test_report() -> SmokeTestReport {
             let dest_dir = sandbox.root.join("safe_dest");
             let _ = fs::create_dir_all(&usb_dir);
             let _ = fs::create_dir_all(&key_dir);
-            let _ = fs::write(usb_dir.join("TaiLieu.txt"), b"Noi dung sach kiem thu v3.2");
+            let _ = fs::write(usb_dir.join("TaiLieu.txt"), b"Noi dung sach kiem thu v3.3");
 
             let usb_str = usb_dir.to_string_lossy().into_owned();
             let key_str = key_dir.to_string_lossy().into_owned();
@@ -1826,11 +2007,146 @@ pub fn run_smoke_test_report() -> SmokeTestReport {
                     Err(e) => record("api_selftest_ro_200", false, e),
                 }
             }
+
+            // 18..20. v3.3 One-Click Composite Endpoints on clean sandbox subdir
+            let oneclick_usb = sandbox.root.join("oneclick_usb");
+            let oneclick_dest = sandbox.root.join("oneclick_dest");
+            let _ = fs::create_dir_all(&oneclick_usb);
+            let _ = fs::write(
+                oneclick_usb.join("HoSo.txt"),
+                b"Noi dung tai lieu 1-cham an toan v3.3",
+            );
+            let _ = fs::write(oneclick_usb.join("Trap1Click.lnk"), &fake_lnk);
+
+            let oc_usb_str = oneclick_usb.to_string_lossy().into_owned();
+            let oc_dest_str = oneclick_dest.to_string_lossy().into_owned();
+
+            // 18. POST /api/oneclick-protect (auto-cleans threat and seals)
+            {
+                let body = json!({
+                    "path": oc_usb_str,
+                    "label": "ONECLICK_USB",
+                    "key_dir": key_str
+                })
+                .to_string();
+                let raw = build_http_req(
+                    "POST",
+                    "/api/oneclick-protect",
+                    &host,
+                    &[("X-USBAT-Token", &token), ("Origin", &origin)],
+                    Some(&body),
+                );
+                match send_raw_http(port, &raw) {
+                    Ok(r) => {
+                        let v: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+                        let st = v["report"]["status"].as_str().unwrap_or("");
+                        let files_protected = v["report"]["files_protected"].as_u64().unwrap_or(0);
+                        let threats_cleaned = v["report"]["threats_cleaned"].as_u64().unwrap_or(0);
+                        let headline = v["report"]["headline_vi"].as_str().unwrap_or("");
+                        let ok = r.status == 200
+                            && v["ok"] == true
+                            && (st == "CLEANED_AND_PROTECTED" || st == "PROTECTED")
+                            && files_protected >= 1
+                            && threats_cleaned >= 1
+                            && !headline.is_empty();
+                        record(
+                            "api_oneclick_protect_200",
+                            ok,
+                            format!(
+                                "HTTP {}, status={st}, files={files_protected}, cleaned={threats_cleaned}",
+                                r.status
+                            ),
+                        );
+                    }
+                    Err(e) => record("api_oneclick_protect_200", false, e),
+                }
+            }
+
+            // 19. POST /api/oneclick-clean (drop a new threat and auto-clean it)
+            {
+                let _ = fs::write(oneclick_usb.join("NewWorm.pdf"), b"\x7fELFmalicious");
+                let body = json!({
+                    "path": oc_usb_str,
+                    "key_dir": key_str
+                })
+                .to_string();
+                let raw = build_http_req(
+                    "POST",
+                    "/api/oneclick-clean",
+                    &host,
+                    &[("X-USBAT-Token", &token), ("Origin", &origin)],
+                    Some(&body),
+                );
+                match send_raw_http(port, &raw) {
+                    Ok(r) => {
+                        let v: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+                        let found = v["report"]["threats_found"].as_u64().unwrap_or(0);
+                        let cleaned = v["report"]["threats_cleaned"].as_u64().unwrap_or(0);
+                        let headline = v["report"]["headline_vi"].as_str().unwrap_or("");
+                        let ok = r.status == 200
+                            && v["ok"] == true
+                            && found >= 1
+                            && cleaned >= 1
+                            && !headline.is_empty()
+                            && !oneclick_usb.join("NewWorm.pdf").exists();
+                        record(
+                            "api_oneclick_clean_200",
+                            ok,
+                            format!(
+                                "HTTP {}, status={}, found={found}, cleaned={cleaned}",
+                                r.status, v["report"]["status"]
+                            ),
+                        );
+                    }
+                    Err(e) => record("api_oneclick_clean_200", false, e),
+                }
+            }
+
+            // 20. POST /api/oneclick-copy (open_folder: false so smoke-test never opens GUI windows)
+            {
+                let body = json!({
+                    "path": oc_usb_str,
+                    "dest_dir": oc_dest_str,
+                    "key_dir": key_str,
+                    "open_folder": false
+                })
+                .to_string();
+                let raw = build_http_req(
+                    "POST",
+                    "/api/oneclick-copy",
+                    &host,
+                    &[("X-USBAT-Token", &token), ("Origin", &origin)],
+                    Some(&body),
+                );
+                match send_raw_http(port, &raw) {
+                    Ok(r) => {
+                        let v: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+                        let copied = v["report"]["copied_count"].as_u64().unwrap_or(0);
+                        let folder_opened = v["report"]["folder_opened"].as_bool().unwrap_or(true);
+                        let headline = v["report"]["headline_vi"].as_str().unwrap_or("");
+                        let ok = r.status == 200
+                            && v["ok"] == true
+                            && copied >= 1
+                            && !folder_opened
+                            && !headline.is_empty()
+                            && oneclick_dest.join("HoSo.txt").is_file();
+                        record(
+                            "api_oneclick_copy_200",
+                            ok,
+                            format!(
+                                "HTTP {}, copied={copied}, folder_opened={folder_opened}",
+                                r.status
+                            ),
+                        );
+                    }
+                    Err(e) => record("api_oneclick_copy_200", false, e),
+                }
+            }
         }
         Err(e) => record("sandbox_init", false, e),
     }
 
-    // 18. Clean shutdown via POST /api/shutdown
+    // 21. Clean shutdown via POST /api/shutdown
     {
         let raw = build_http_req(
             "POST",
@@ -1928,6 +2244,11 @@ mod tests {
         assert!(html.contains("document.createElement"));
         assert!(html.contains(".textContent"));
         assert!(html.contains("X-USBAT-Token"));
+        assert!(html.contains("/api/oneclick-protect"));
+        assert!(html.contains("/api/oneclick-clean"));
+        assert!(html.contains("/api/oneclick-copy"));
+        assert!(html.contains("/api/autostart"));
+        assert!(html.contains("<details id=\"advancedDrawer\" class=\"advanced-drawer\">"));
     }
 
     #[test]
@@ -1953,6 +2274,6 @@ mod tests {
             serde_json::to_string_pretty(&report).unwrap_or_default()
         );
         assert_eq!(report.checks_passed, report.checks_total);
-        assert!(report.checks_total >= 17);
+        assert!(report.checks_total >= 21);
     }
 }

@@ -1,3 +1,4 @@
+mod autostart;
 mod watch;
 mod webui;
 mod webui_html;
@@ -44,18 +45,20 @@ pub(crate) const EXIT_VOLUME_LOCKED: u8 = 5;
     name = "usbat-cli",
     version = TOOL_VERSION,
     author = "USBAnToan Project",
-    about = "USB An Toàn v3.2 — Bảo vệ USB Cá nhân Đa hệ điều hành (Web UI 1 chạm, Auto-Guard, Seal/Scan/Clean/Safe-Copy) & Cấp phát/Giám định NTFS ACL",
-    after_help = "MÃ THOÁT CHUẨN (EXIT CODES):\n  0  Thành công / Đạt kiểm định (PASS) / USB sạch (Clean)\n  1  Lỗi hệ thống / tham số / IO\n  2  Không đạt / Nghi ngờ / Nhiễm mã độc (FAIL / Suspicious / Infected / ERR-14)\n  3  Phát hiện giả mạo / xâm phạm toàn vẹn (TAMPERED)\n  4  Bị chặn bởi Safety Guard / thiếu quyền / sai xác nhận (ERR-01..06, ERR-13)\n  5  Ổ đĩa đang bị tiến trình khác khóa (ERR-07)"
+    about = "USB An Toàn v3.3 — Siêu Đơn Giản (Bấm đúp mở giao diện 1 chạm, Bảo vệ/Quét/Lấy tài liệu sạch, Auto-Guard & Autostart) & Cấp phát/Giám định NTFS ACL",
+    after_help = "CHẠY NHANH:\n  Bấm đúp tệp usbat-cli (hoặc chạy không tham số) để mở ngay Giao diện 1 Chạm.\n\nMÃ THOÁT CHUẨN (EXIT CODES):\n  0  Thành công / Đạt kiểm định (PASS) / USB sạch (Clean)\n  1  Lỗi hệ thống / tham số / IO\n  2  Không đạt / Nghi ngờ / Nhiễm mã độc (FAIL / Suspicious / Infected / ERR-14)\n  3  Phát hiện giả mạo / xâm phạm toàn vẹn (TAMPERED)\n  4  Bị chặn bởi Safety Guard / thiếu quyền / sai xác nhận (ERR-01..06, ERR-13)\n  5  Ổ đĩa đang bị tiến trình khác khóa (ERR-07)"
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Khởi chạy Bảng điều khiển Web 1 chạm cục bộ (127.0.0.1, Windows/macOS/Linux, không cần quyền Admin)
     Ui(webui::UiArgs),
+    /// Bật/tắt hoặc kiểm tra tự khởi động Auto-Guard khi mở máy (không cần quyền Admin/root)
+    Autostart(AutostartArgs),
     /// Giám sát & tự động quét chỉ đọc khi cắm USB mới (Auto-Guard thời gian thực đa hệ điều hành)
     Watch(watch::WatchArgs),
     /// Liệt kê các ổ USB rời tự động nhận diện (không cần quyền Admin)
@@ -274,6 +277,27 @@ struct AuditVerifyArgs {
     json: bool,
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum AutostartAction {
+    /// Kiểm tra trạng thái tự chạy Auto-Guard khi bật máy
+    Status,
+    /// Bật tự chạy Auto-Guard khi đăng nhập (không cần quyền Admin/root)
+    Enable,
+    /// Tắt tự chạy Auto-Guard khi bật máy
+    Disable,
+}
+
+#[derive(Args, Debug)]
+struct AutostartArgs {
+    /// Hành động cần thực hiện: status, enable hoặc disable
+    #[arg(value_enum)]
+    action: AutostartAction,
+
+    /// Xuất kết quả dạng JSON chuẩn máy đọc
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Args, Debug)]
 struct ListUsbArgs {
     /// Xuất kết quả dạng JSON chuẩn máy đọc
@@ -422,6 +446,15 @@ struct SelftestRoArgs {
 }
 
 #[derive(Serialize)]
+struct AutostartCliOutput {
+    ok: bool,
+    tool_version: String,
+    action: &'static str,
+    #[serde(flatten)]
+    status: autostart::AutostartStatus,
+}
+
+#[derive(Serialize)]
 struct ListUsbOutput {
     tool_version: String,
     publisher: String,
@@ -480,23 +513,72 @@ struct SimpleErrorOutput {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let code = match cli.command {
-        Commands::Ui(args) => webui::run_ui(args),
-        Commands::Watch(args) => watch::run_watch(args),
-        Commands::ListUsb(args) => run_list_usb(args),
-        Commands::Seal(args) => run_seal(args),
-        Commands::Scan(args) => run_scan(args),
-        Commands::Clean(args) => run_clean(args),
-        Commands::SafeCopy(args) => run_safe_copy(args),
-        Commands::Quarantine(args) => run_quarantine(args),
-        Commands::Restore(args) => run_restore(args),
-        Commands::SelftestRo(args) => run_selftest_ro(args),
-        Commands::Inspect(args) => run_inspect(args),
-        Commands::Provision(args) => run_provision(args),
-        Commands::Verify(args) => run_verify(args),
-        Commands::Keygen(args) => run_keygen(args),
-        Commands::AuditVerify(args) => run_audit_verify(args),
+        None => webui::run_ui(webui::UiArgs::default()),
+        Some(Commands::Ui(args)) => webui::run_ui(args),
+        Some(Commands::Autostart(args)) => run_autostart(args),
+        Some(Commands::Watch(args)) => watch::run_watch(args),
+        Some(Commands::ListUsb(args)) => run_list_usb(args),
+        Some(Commands::Seal(args)) => run_seal(args),
+        Some(Commands::Scan(args)) => run_scan(args),
+        Some(Commands::Clean(args)) => run_clean(args),
+        Some(Commands::SafeCopy(args)) => run_safe_copy(args),
+        Some(Commands::Quarantine(args)) => run_quarantine(args),
+        Some(Commands::Restore(args)) => run_restore(args),
+        Some(Commands::SelftestRo(args)) => run_selftest_ro(args),
+        Some(Commands::Inspect(args)) => run_inspect(args),
+        Some(Commands::Provision(args)) => run_provision(args),
+        Some(Commands::Verify(args)) => run_verify(args),
+        Some(Commands::Keygen(args)) => run_keygen(args),
+        Some(Commands::AuditVerify(args)) => run_audit_verify(args),
     };
     ExitCode::from(code)
+}
+
+fn run_autostart(args: AutostartArgs) -> u8 {
+    let (action_str, result) = match args.action {
+        AutostartAction::Status => ("status", Ok(autostart::autostart_status())),
+        AutostartAction::Enable => ("enable", autostart::set_autostart(true)),
+        AutostartAction::Disable => ("disable", autostart::set_autostart(false)),
+    };
+
+    match result {
+        Ok(status) => {
+            if args.json {
+                let out = AutostartCliOutput {
+                    ok: true,
+                    tool_version: TOOL_VERSION.to_string(),
+                    action: action_str,
+                    status,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).expect("serialize AutostartCliOutput JSON")
+                );
+            } else {
+                println!(
+                    "=== USB An Toàn v{TOOL_VERSION} — Tự khởi động Auto-Guard (Zero-Admin) ==="
+                );
+                println!("  Hệ điều hành : {}", status.platform);
+                println!(
+                    "  Trạng thái   : {}",
+                    if status.enabled {
+                        "[ĐANG BẬT - ENABLED]"
+                    } else {
+                        "[ĐANG TẮT - DISABLED]"
+                    }
+                );
+                if let Some(ref p) = status.entry_path {
+                    println!("  Tệp cấu hình : {p}");
+                }
+                println!("  Chi tiết     : {}", status.detail_vi);
+            }
+            EXIT_OK
+        }
+        Err(err) => {
+            emit_simple_error(args.json, &err);
+            EXIT_ERROR
+        }
+    }
 }
 
 fn parse_drive_letter(raw: &str) -> Result<char, String> {
@@ -1795,15 +1877,25 @@ mod tests {
     }
 
     #[test]
+    fn clap_zero_args_defaults_to_none_for_double_click_ui() {
+        let cli = Cli::try_parse_from(["usbat-cli"]).expect("zero-arg double-click parse");
+        assert!(cli.command.is_none());
+        let default_ui = webui::UiArgs::default();
+        assert_eq!(default_ui.port, 0);
+        assert!(!default_ui.no_open);
+        assert!(!default_ui.smoke_test);
+    }
+
+    #[test]
     fn clap_parses_all_subcommands_cleanly() {
         let cli = Cli::try_parse_from(["usbat-cli", "inspect", "--json", "--allow-fixed-usb"])
             .expect("inspect parse");
         assert!(matches!(
             cli.command,
-            Commands::Inspect(InspectArgs {
+            Some(Commands::Inspect(InspectArgs {
                 json: true,
                 allow_fixed_usb: true
-            })
+            }))
         ));
 
         let cli = Cli::try_parse_from([
@@ -1829,7 +1921,7 @@ mod tests {
         ])
         .expect("provision parse");
         match cli.command {
-            Commands::Provision(p) => {
+            Some(Commands::Provision(p)) => {
                 assert_eq!(p.drive, 'E');
                 assert_eq!(p.confirm_drive, 'E');
                 assert_eq!(p.label, "USB_AT_01");
@@ -1853,7 +1945,14 @@ mod tests {
             "--json",
         ])
         .expect("verify parse");
-        assert!(matches!(cli.command, Commands::Verify(VerifyArgs { drive: 'F', json: true, .. })));
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Verify(VerifyArgs {
+                drive: 'F',
+                json: true,
+                ..
+            }))
+        ));
 
         let cli = Cli::try_parse_from([
             "usbat-cli",
@@ -1864,7 +1963,7 @@ mod tests {
             "unit.pub",
         ])
         .expect("keygen parse");
-        assert!(matches!(cli.command, Commands::Keygen(_)));
+        assert!(matches!(cli.command, Some(Commands::Keygen(_))));
 
         let cli = Cli::try_parse_from([
             "usbat-cli",
@@ -1874,7 +1973,7 @@ mod tests {
             "--json",
         ])
         .expect("audit-verify parse");
-        assert!(matches!(cli.command, Commands::AuditVerify(_)));
+        assert!(matches!(cli.command, Some(Commands::AuditVerify(_))));
     }
 
     #[test]
@@ -1893,7 +1992,7 @@ mod tests {
         ])
         .expect("seal parse");
         match cli.command {
-            Commands::Seal(s) => {
+            Some(Commands::Seal(s)) => {
                 assert_eq!(s.path, Some(PathBuf::from("/mnt/usb")));
                 assert_eq!(s.label, "MY_USB");
                 assert_eq!(s.key_dir, Some(PathBuf::from("/tmp/keys")));
@@ -1906,7 +2005,7 @@ mod tests {
         // seal default label + omitted optional path
         let cli = Cli::try_parse_from(["usbat-cli", "seal"]).expect("seal omitted path");
         match cli.command {
-            Commands::Seal(s) => {
+            Some(Commands::Seal(s)) => {
                 assert!(s.path.is_none());
                 assert_eq!(s.label, "USB_ANTOAN");
                 assert!(!s.force);
@@ -1930,7 +2029,7 @@ mod tests {
         ])
         .expect("scan parse");
         match cli.command {
-            Commands::Scan(s) => {
+            Some(Commands::Scan(s)) => {
                 assert_eq!(s.path, Some(PathBuf::from("/Volumes/USB")));
                 assert_eq!(s.key_dir, Some(PathBuf::from("/tmp/k")));
                 assert_eq!(s.verifying_key_hex.as_deref(), Some(pub_hex.as_str()));
@@ -1940,7 +2039,7 @@ mod tests {
         }
         let cli = Cli::try_parse_from(["usbat-cli", "scan", "--json"]).expect("scan omitted path");
         match cli.command {
-            Commands::Scan(s) => {
+            Some(Commands::Scan(s)) => {
                 assert!(s.path.is_none());
                 assert!(s.json);
             }
@@ -1960,7 +2059,7 @@ mod tests {
         ])
         .expect("clean parse");
         match cli.command {
-            Commands::Clean(c) => {
+            Some(Commands::Clean(c)) => {
                 assert_eq!(c.path, Some(PathBuf::from("/media/user/USB")));
                 assert_eq!(c.key_dir, Some(PathBuf::from("/tmp/k")));
                 assert_eq!(c.verifying_key_hex.as_deref(), Some(pub_hex.as_str()));
@@ -1969,13 +2068,16 @@ mod tests {
             _ => panic!("expected clean"),
         }
         let cli = Cli::try_parse_from(["usbat-cli", "clean"]).expect("clean omitted path");
-        assert!(matches!(cli.command, Commands::Clean(CleanArgs { path: None, .. })));
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Clean(CleanArgs { path: None, .. }))
+        ));
 
         // 4. safe-copy (defaults + explicit options)
         let cli = Cli::try_parse_from(["usbat-cli", "safe-copy", "/mnt/usb", "/tmp/clean_out"])
             .expect("safe-copy defaults");
         match cli.command {
-            Commands::SafeCopy(sc) => {
+            Some(Commands::SafeCopy(sc)) => {
                 assert_eq!(sc.usb_path, PathBuf::from("/mnt/usb"));
                 assert_eq!(sc.dest_dir, PathBuf::from("/tmp/clean_out"));
                 assert_eq!(sc.cdr, CliCdrMode::Office);
@@ -2001,7 +2103,7 @@ mod tests {
         ])
         .expect("safe-copy custom");
         match cli.command {
-            Commands::SafeCopy(sc) => {
+            Some(Commands::SafeCopy(sc)) => {
                 assert_eq!(sc.cdr, CliCdrMode::Dangerzone);
                 assert_eq!(CdrMode::from(sc.cdr), CdrMode::DangerzoneSubprocess);
                 assert!(sc.allow_pdf_active);
@@ -2021,7 +2123,7 @@ mod tests {
         ])
         .expect("safe-copy none");
         match cli.command {
-            Commands::SafeCopy(sc) => {
+            Some(Commands::SafeCopy(sc)) => {
                 assert_eq!(CdrMode::from(sc.cdr), CdrMode::None);
             }
             _ => panic!("expected safe-copy"),
@@ -2031,7 +2133,7 @@ mod tests {
         let cli = Cli::try_parse_from(["usbat-cli", "selftest-ro", "/mnt/usb", "--json"])
             .expect("selftest-ro parse");
         match cli.command {
-            Commands::SelftestRo(ro) => {
+            Some(Commands::SelftestRo(ro)) => {
                 assert_eq!(ro.path, Some(PathBuf::from("/mnt/usb")));
                 assert!(ro.json);
             }
@@ -2040,14 +2142,14 @@ mod tests {
         let cli = Cli::try_parse_from(["usbat-cli", "selftest-ro"]).expect("selftest-ro omitted");
         assert!(matches!(
             cli.command,
-            Commands::SelftestRo(SelftestRoArgs { path: None, .. })
+            Some(Commands::SelftestRo(SelftestRoArgs { path: None, .. }))
         ));
 
         // 6. list-usb
         let cli = Cli::try_parse_from(["usbat-cli", "list-usb", "--json"]).expect("list-usb parse");
         assert!(matches!(
             cli.command,
-            Commands::ListUsb(ListUsbArgs { json: true })
+            Some(Commands::ListUsb(ListUsbArgs { json: true }))
         ));
 
         // 7. watch
@@ -2062,7 +2164,7 @@ mod tests {
         ])
         .expect("watch parse");
         match cli.command {
-            Commands::Watch(w) => {
+            Some(Commands::Watch(w)) => {
                 assert_eq!(w.interval_ms, 2000);
                 assert!(w.once);
                 assert!(w.auto_clean);
@@ -2075,7 +2177,7 @@ mod tests {
         let cli = Cli::try_parse_from(["usbat-cli", "quarantine", "/mnt/usb", "--json"])
             .expect("quarantine parse");
         match cli.command {
-            Commands::Quarantine(q) => {
+            Some(Commands::Quarantine(q)) => {
                 assert_eq!(q.path, Some(PathBuf::from("/mnt/usb")));
                 assert!(q.json);
             }
@@ -2084,7 +2186,10 @@ mod tests {
         let cli = Cli::try_parse_from(["usbat-cli", "quarantine"]).expect("quarantine omitted");
         assert!(matches!(
             cli.command,
-            Commands::Quarantine(QuarantineArgs { path: None, json: false })
+            Some(Commands::Quarantine(QuarantineArgs {
+                path: None,
+                json: false
+            }))
         ));
 
         // 9. restore
@@ -2099,7 +2204,7 @@ mod tests {
         ])
         .expect("restore parse");
         match cli.command {
-            Commands::Restore(r) => {
+            Some(Commands::Restore(r)) => {
                 assert_eq!(r.quarantine_name, "Doc.pdf.quarantined");
                 assert_eq!(r.path, Some(PathBuf::from("/mnt/usb")));
                 assert_eq!(r.dest.as_deref(), Some("Recovered/Doc.pdf"));
@@ -2119,13 +2224,49 @@ mod tests {
         ])
         .expect("ui parse");
         match cli.command {
-            Commands::Ui(u) => {
+            Some(Commands::Ui(u)) => {
                 assert_eq!(u.port, 8765);
                 assert!(u.no_open);
                 assert!(u.smoke_test);
             }
             _ => panic!("expected ui"),
         }
+
+        // 11. autostart (status | enable | disable)
+        let cli = Cli::try_parse_from(["usbat-cli", "autostart", "status", "--json"])
+            .expect("autostart status parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Autostart(AutostartArgs {
+                action: AutostartAction::Status,
+                json: true
+            }))
+        ));
+        let cli = Cli::try_parse_from(["usbat-cli", "autostart", "enable"])
+            .expect("autostart enable parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Autostart(AutostartArgs {
+                action: AutostartAction::Enable,
+                json: false
+            }))
+        ));
+        let cli = Cli::try_parse_from(["usbat-cli", "autostart", "disable", "--json"])
+            .expect("autostart disable parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Autostart(AutostartArgs {
+                action: AutostartAction::Disable,
+                json: true
+            }))
+        ));
+        assert_eq!(
+            run_autostart(AutostartArgs {
+                action: AutostartAction::Status,
+                json: true
+            }),
+            EXIT_OK
+        );
     }
 
     #[test]
@@ -2227,7 +2368,7 @@ mod tests {
         ])
         .expect("provision default parse");
         match cli.command {
-            Commands::Provision(p) => {
+            Some(Commands::Provision(p)) => {
                 assert_eq!(p.label, "USB_ANTOAN");
                 assert_eq!(p.unit_id, "ORG-DEFAULT");
             }
@@ -2237,7 +2378,7 @@ mod tests {
 
     #[test]
     fn verify_and_scan_exit_codes_match_contract() {
-        assert_eq!(TOOL_VERSION, "3.2.0");
+        assert_eq!(TOOL_VERSION, "3.3.0");
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Pass), 0);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Fail), 2);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Tampered), 3);
