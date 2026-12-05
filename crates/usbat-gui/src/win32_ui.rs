@@ -44,12 +44,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW,
     CS_VREDRAW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, ES_AUTOHSCROLL,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, ES_UPPERCASE, GWLP_USERDATA, HICON, HMENU,
-    IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
-    SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DEVICECHANGE, WM_DPICHANGED, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    IDC_ARROW, IDYES, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_DEFBUTTON1, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_PAINT, WM_SETFONT,
+    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
+    WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 use usbat_core::backend::default_backend;
@@ -63,12 +64,19 @@ use usbat_core::validation::{
     generate_data_dir_name, validate_confirmation_drive, validate_data_dir_name,
     validate_volume_label,
 };
+use usbat_core::vault::{
+    clean_usb, ensure_personal_keypair, safe_copy_from_usb, scan_usb, seal_usb, CdrMode,
+    CleanReport, PersonalKeyPaths, SafeCopyOptions, SafeCopyReport, ScanReport, ScanVerdict,
+    SealReport,
+};
 use usbat_core::TOOL_VERSION;
 
 use crate::formatters::{
-    format_confirmation_summary, format_core_error_dialog, format_drive_dropdown_item,
-    format_drive_verdict_banner, format_provision_result_text, format_verify_report_text,
-    parse_typed_drive_letter, resolve_optional_hex_key, stage_name_vi,
+    build_safe_copy_dest_dir, format_clean_report_text, format_confirmation_summary,
+    format_core_error_dialog, format_drive_dropdown_item, format_drive_verdict_banner,
+    format_provision_result_text, format_safe_copy_report_text, format_scan_report_text,
+    format_seal_report_text, format_verify_report_text, parse_typed_drive_letter,
+    resolve_optional_hex_key, resolve_personal_verifying_key, stage_name_vi,
     SECURITY_BOUNDARY_BANNER_VI,
 };
 
@@ -76,12 +84,21 @@ use crate::formatters::{
 const WM_APP_PROGRESS: u32 = WM_APP + 1;
 const WM_APP_PROVISION_DONE: u32 = WM_APP + 2;
 const WM_APP_VERIFY_DONE: u32 = WM_APP + 3;
+const WM_APP_SEAL_DONE: u32 = WM_APP + 4;
+const WM_APP_SCAN_DONE: u32 = WM_APP + 5;
+const WM_APP_CLEAN_DONE: u32 = WM_APP + 6;
+const WM_APP_SAFECOPY_DONE: u32 = WM_APP + 7;
 
 // Main window control identifiers.
 const ID_COMBO_DRIVE: u16 = 1001;
 const ID_BTN_REFRESH: u16 = 1002;
 const ID_CHK_FIXED_USB: u16 = 1003;
 const ID_LBL_VERDICT: u16 = 1004;
+
+const ID_BTN_PERSONAL_SEAL: u16 = 1401;
+const ID_BTN_PERSONAL_SCAN: u16 = 1402;
+const ID_BTN_PERSONAL_CLEAN: u16 = 1403;
+const ID_BTN_PERSONAL_SAFECOPY: u16 = 1404;
 
 const ID_EDIT_LABEL: u16 = 1101;
 const ID_EDIT_DATADIR: u16 = 1102;
@@ -128,9 +145,9 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-// Logical DIP window dimensions.
-const CLIENT_W: i32 = 840;
-const CLIENT_H: i32 = 716;
+// Logical DIP window dimensions (fits 1366x768+ laptops and scales via PerMonitorV2).
+const CLIENT_W: i32 = 860;
+const CLIENT_H: i32 = 720;
 
 // Cohesive enterprise-security color palette (COLORREF = 0x00BBGGRR).
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -177,6 +194,7 @@ struct AppState {
     dpi: u32,
     busy: bool,
     verdict_tone: VerdictTone,
+    stage_tone: VerdictTone,
     drives: Vec<(DriveInfo, DriveSafetyVerdict)>,
 
     // GDI resources owned by main window
@@ -196,6 +214,11 @@ struct AppState {
     btn_refresh: HWND,
     chk_fixed_usb: HWND,
     lbl_verdict: HWND,
+
+    btn_personal_seal: HWND,
+    btn_personal_scan: HWND,
+    btn_personal_clean: HWND,
+    btn_personal_safecopy: HWND,
 
     edit_label: HWND,
     edit_datadir: HWND,
@@ -332,6 +355,22 @@ unsafe fn show_msg(parent: HWND, title: &str, body: &str, flags: u32) {
     MessageBoxW(parent, b.as_ptr(), t.as_ptr(), flags);
 }
 
+unsafe fn ask_yes_no(parent: HWND, title: &str, body: &str, flags: u32) -> bool {
+    let t = to_wide(title);
+    let b = to_wide(body);
+    MessageBoxW(parent, b.as_ptr(), t.as_ptr(), MB_YESNO | flags) == IDYES
+}
+
+fn drive_root_path(drive_letter: char) -> PathBuf {
+    PathBuf::from(format!("{}:\\", drive_letter.to_ascii_uppercase()))
+}
+
+unsafe fn set_stage_status(state: &mut AppState, text: &str, tone: VerdictTone) {
+    state.stage_tone = tone;
+    set_text(state.lbl_stage, text);
+    InvalidateRect(state.lbl_stage, null(), TRUE);
+}
+
 unsafe fn append_log(state: &AppState, line: &str) {
     let ts = Local::now().format("%H:%M:%S");
     let formatted = format!("[{ts}] {line}\r\n");
@@ -423,7 +462,7 @@ pub fn run() {
 
         let hinstance = GetModuleHandleW(null());
         let title = to_wide(&format!(
-            "USB An Toàn v{TOOL_VERSION} — Cấp phát & Giám định"
+            "USB An Toàn v{TOOL_VERSION} — Bảo vệ USB Cá nhân & Đa hệ điều hành"
         ));
 
         let app_icon = LoadImageW(
@@ -536,7 +575,7 @@ unsafe fn init_main_window(hwnd: HWND) {
     let hinstance = GetModuleHandleW(null());
     let dpi = GetDpiForWindow(hwnd).max(96);
 
-    let font_title = create_font("Segoe UI", 18, FW_BOLD, dpi);
+    let font_title = create_font("Segoe UI", 17, FW_BOLD, dpi);
     let font_subtitle = create_font("Segoe UI", 12, FW_NORMAL, dpi);
     let font_bold = create_font("Segoe UI", 13, FW_SEMIBOLD, dpi);
     let font_ui = create_font("Segoe UI", 13, FW_NORMAL, dpi);
@@ -548,16 +587,16 @@ unsafe fn init_main_window(hwnd: HWND) {
     let brush_banner_bg = CreateSolidBrush(CLR_BANNER_BG);
     let brush_banner_border = CreateSolidBrush(CLR_BANNER_BORDER);
 
-    // Section 1: USB Target Device & Safety Guard (y: 118..214)
+    // Section 1: USB Target Device & Safety Guard (y: 106..196)
     make_control(
         0,
         "BUTTON",
-        " 1. Thiết bị USB mục tiêu (Pre-Flight Drive Safety Guard) ",
+        " 1. Thiết bị USB mục tiêu (Hỗ trợ cả exFAT & NTFS — Pre-Flight Drive Safety Guard) ",
         WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32,
         16,
-        118,
-        808,
-        96,
+        106,
+        828,
+        90,
         hwnd,
         0,
         hinstance,
@@ -571,8 +610,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         30,
-        142,
-        556,
+        128,
+        574,
         240,
         hwnd,
         ID_COMBO_DRIVE,
@@ -586,8 +625,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "BUTTON",
         "Làm mới",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-        596,
-        141,
+        614,
+        127,
         92,
         26,
         hwnd,
@@ -602,8 +641,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "BUTTON",
         "Cho phép Fixed-USB",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        696,
-        144,
+        714,
+        130,
         120,
         22,
         hwnd,
@@ -619,9 +658,9 @@ unsafe fn init_main_window(hwnd: HWND) {
         "Đang quét danh sách ổ đĩa USB...",
         WS_CHILD | WS_VISIBLE,
         30,
-        176,
-        782,
-        30,
+        160,
+        800,
+        28,
         hwnd,
         ID_LBL_VERDICT,
         hinstance,
@@ -629,16 +668,97 @@ unsafe fn init_main_window(hwnd: HWND) {
         font_bold,
     );
 
-    // Section 2: Provisioning & Verification Configuration (y: 222..416)
+    // Section 2: Personal 1-Click Cross-OS Protection (y: 202..268)
     make_control(
         0,
         "BUTTON",
-        " 2. Cấu hình Cấp phát, Cứng hóa & Khóa kiểm định ",
+        " 2. Bảo vệ Cá nhân 1-Chạm (Hoạt động trên mọi USB exFAT / NTFS — Đa hệ điều hành) ",
         WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32,
         16,
+        202,
+        828,
+        66,
+        hwnd,
+        0,
+        hinstance,
+        dpi,
+        font_bold,
+    );
+
+    let btn_personal_seal = make_control(
+        0,
+        "BUTTON",
+        "Niêm phong (Seal)",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+        30,
         222,
-        808,
-        194,
+        185,
+        34,
+        hwnd,
+        ID_BTN_PERSONAL_SEAL,
+        hinstance,
+        dpi,
+        font_bold,
+    );
+
+    let btn_personal_scan = make_control(
+        0,
+        "BUTTON",
+        "Quét & Diệt Virus",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+        225,
+        222,
+        185,
+        34,
+        hwnd,
+        ID_BTN_PERSONAL_SCAN,
+        hinstance,
+        dpi,
+        font_bold,
+    );
+
+    let btn_personal_clean = make_control(
+        0,
+        "BUTTON",
+        "Cách ly mã độc (Clean)",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+        420,
+        222,
+        200,
+        34,
+        hwnd,
+        ID_BTN_PERSONAL_CLEAN,
+        hinstance,
+        dpi,
+        font_bold,
+    );
+
+    let btn_personal_safecopy = make_control(
+        0,
+        "BUTTON",
+        "Chép An Toàn về máy",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+        630,
+        222,
+        200,
+        34,
+        hwnd,
+        ID_BTN_PERSONAL_SAFECOPY,
+        hinstance,
+        dpi,
+        font_bold,
+    );
+
+    // Section 3: Provisioning & Verification Configuration (y: 274..456)
+    make_control(
+        0,
+        "BUTTON",
+        " 3. Cấu hình Cấp phát NTFS ACL, BitLocker & Khóa kiểm định ",
+        WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32,
+        16,
+        274,
+        828,
+        182,
         hwnd,
         0,
         hinstance,
@@ -653,7 +773,7 @@ unsafe fn init_main_window(hwnd: HWND) {
         "Nhãn volume NTFS:",
         WS_CHILD | WS_VISIBLE,
         30,
-        248,
+        299,
         126,
         20,
         hwnd,
@@ -668,8 +788,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "USB_ANTOAN",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         160,
-        245,
-        206,
+        296,
+        216,
         24,
         hwnd,
         ID_EDIT_LABEL,
@@ -684,8 +804,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "STATIC",
         "Thư mục dữ liệu:",
         WS_CHILD | WS_VISIBLE,
-        384,
-        248,
+        392,
+        299,
         112,
         20,
         hwnd,
@@ -700,9 +820,9 @@ unsafe fn init_main_window(hwnd: HWND) {
         "EDIT",
         &initial_data_dir,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-        500,
-        245,
-        198,
+        508,
+        296,
+        208,
         24,
         hwnd,
         ID_EDIT_DATADIR,
@@ -715,8 +835,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "BUTTON",
         "Tạo ngẫu nhiên",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-        706,
-        244,
+        724,
+        295,
         106,
         26,
         hwnd,
@@ -733,7 +853,7 @@ unsafe fn init_main_window(hwnd: HWND) {
         "Hồ sơ bảo vệ ACL:",
         WS_CHILD | WS_VISIBLE,
         30,
-        282,
+        330,
         126,
         20,
         hwnd,
@@ -748,8 +868,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32,
         160,
-        279,
-        262,
+        327,
+        270,
         160,
         hwnd,
         ID_COMBO_PROFILE,
@@ -767,8 +887,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "STATIC",
         "Chế độ định dạng:",
         WS_CHILD | WS_VISIBLE,
-        438,
-        282,
+        446,
+        330,
         118,
         20,
         hwnd,
@@ -782,9 +902,9 @@ unsafe fn init_main_window(hwnd: HWND) {
         "COMBOBOX",
         "",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32,
-        560,
-        279,
-        252,
+        568,
+        327,
+        262,
         140,
         hwnd,
         ID_COMBO_FORMAT,
@@ -803,7 +923,7 @@ unsafe fn init_main_window(hwnd: HWND) {
         "Bật BitLocker To Go (XTS-AES-256)",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         30,
-        316,
+        360,
         244,
         22,
         hwnd,
@@ -818,7 +938,7 @@ unsafe fn init_main_window(hwnd: HWND) {
         "Lưu phiếu Recovery:",
         WS_CHILD | WS_VISIBLE,
         286,
-        317,
+        361,
         126,
         20,
         hwnd,
@@ -833,8 +953,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         416,
-        314,
-        282,
+        358,
+        300,
         24,
         hwnd,
         ID_EDIT_BL_PATH,
@@ -847,8 +967,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "BUTTON",
         "Chọn nơi lưu...",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-        706,
-        313,
+        724,
+        357,
         106,
         26,
         hwnd,
@@ -867,7 +987,7 @@ unsafe fn init_main_window(hwnd: HWND) {
         "Xác nhận 4 số cuối:",
         WS_CHILD | WS_VISIBLE,
         30,
-        350,
+        392,
         126,
         20,
         hwnd,
@@ -882,7 +1002,7 @@ unsafe fn init_main_window(hwnd: HWND) {
         "",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         160,
-        347,
+        389,
         108,
         24,
         hwnd,
@@ -900,7 +1020,7 @@ unsafe fn init_main_window(hwnd: HWND) {
         "Khóa ký Ed25519 (.key):",
         WS_CHILD | WS_VISIBLE,
         286,
-        350,
+        392,
         144,
         20,
         hwnd,
@@ -915,8 +1035,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         434,
-        347,
-        264,
+        389,
+        282,
         24,
         hwnd,
         ID_EDIT_SIGN_KEY,
@@ -929,8 +1049,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "BUTTON",
         "Chọn tệp...",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-        706,
-        346,
+        724,
+        388,
         106,
         26,
         hwnd,
@@ -947,7 +1067,7 @@ unsafe fn init_main_window(hwnd: HWND) {
         "Khóa kiểm định (.pub / hex):",
         WS_CHILD | WS_VISIBLE,
         30,
-        384,
+        423,
         172,
         20,
         hwnd,
@@ -962,8 +1082,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         206,
-        381,
-        340,
+        420,
+        358,
         24,
         hwnd,
         ID_EDIT_VERIFY_KEY,
@@ -976,8 +1096,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "BUTTON",
         "Chọn khóa...",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-        554,
-        380,
+        572,
+        419,
         96,
         26,
         hwnd,
@@ -991,8 +1111,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "BUTTON",
         "Giả lập (Dry-Run)",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        664,
-        383,
+        682,
+        422,
         148,
         22,
         hwnd,
@@ -1002,16 +1122,16 @@ unsafe fn init_main_window(hwnd: HWND) {
         font_ui,
     );
 
-    // Action Buttons Row (y: 424..460)
+    // Action Buttons Row (y: 462..496)
     let btn_provision = make_control(
         0,
         "BUTTON",
         "Cấp phát USB An Toàn",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
         16,
-        424,
-        226,
-        36,
+        462,
+        230,
+        34,
         hwnd,
         ID_BTN_PROVISION,
         hinstance,
@@ -1024,10 +1144,10 @@ unsafe fn init_main_window(hwnd: HWND) {
         "BUTTON",
         "Kiểm tra USB (Verify)",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-        254,
-        424,
-        214,
-        36,
+        258,
+        462,
+        220,
+        34,
         hwnd,
         ID_BTN_VERIFY,
         hinstance,
@@ -1040,8 +1160,8 @@ unsafe fn init_main_window(hwnd: HWND) {
         "BUTTON",
         "Xóa nhật ký",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-        712,
-        427,
+        732,
+        464,
         112,
         30,
         hwnd,
@@ -1051,16 +1171,16 @@ unsafe fn init_main_window(hwnd: HWND) {
         font_ui,
     );
 
-    // Section 3: Progress & Live Log Panel (y: 468..702)
+    // Section 4: Progress & Live Log Panel (y: 502..712)
     make_control(
         0,
         "BUTTON",
-        " 3. Tiến trình thực thi & Nhật ký giám định ",
+        " 4. Tiến trình thực thi & Nhật ký bảo vệ / giám định ",
         WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32,
         16,
-        468,
-        808,
-        234,
+        502,
+        828,
+        210,
         hwnd,
         0,
         hinstance,
@@ -1074,9 +1194,9 @@ unsafe fn init_main_window(hwnd: HWND) {
         null(),
         WS_CHILD | WS_VISIBLE,
         scale(30, dpi),
-        scale(492, dpi),
-        scale(782, dpi),
-        scale(20, dpi),
+        scale(522, dpi),
+        scale(800, dpi),
+        scale(18, dpi),
         hwnd,
         ID_PROGRESS as usize as HMENU,
         hinstance,
@@ -1088,12 +1208,12 @@ unsafe fn init_main_window(hwnd: HWND) {
     let lbl_stage = make_control(
         0,
         "STATIC",
-        "Sẵn sàng — Chọn thiết bị USB để cấp phát hoặc nhấn \"Kiểm tra USB (Verify)\".",
+        "Sẵn sàng — Chọn USB để Niêm phong / Quét & Diệt Virus / Chép An Toàn hoặc Cấp phát NTFS ACL.",
         WS_CHILD | WS_VISIBLE,
         30,
-        518,
-        782,
-        20,
+        546,
+        800,
+        18,
         hwnd,
         ID_LBL_STAGE,
         hinstance,
@@ -1113,9 +1233,9 @@ unsafe fn init_main_window(hwnd: HWND) {
             | ES_READONLY as u32
             | ES_AUTOVSCROLL as u32,
         30,
-        542,
-        782,
-        148,
+        570,
+        800,
+        132,
         hwnd,
         ID_EDIT_LOG,
         hinstance,
@@ -1128,6 +1248,7 @@ unsafe fn init_main_window(hwnd: HWND) {
         dpi,
         busy: false,
         verdict_tone: VerdictTone::Neutral,
+        stage_tone: VerdictTone::Neutral,
         drives: Vec::new(),
         font_title,
         font_subtitle,
@@ -1143,6 +1264,10 @@ unsafe fn init_main_window(hwnd: HWND) {
         btn_refresh,
         chk_fixed_usb,
         lbl_verdict,
+        btn_personal_seal,
+        btn_personal_scan,
+        btn_personal_clean,
+        btn_personal_safecopy,
         edit_label,
         edit_datadir,
         btn_regen_dir,
@@ -1172,7 +1297,7 @@ unsafe fn init_main_window(hwnd: HWND) {
     append_log(
         st,
         &format!(
-            "Khởi chạy USB An Toàn v{TOOL_VERSION} (Native Win32 Unicode, PerMonitorV2)."
+            "Khởi chạy USB An Toàn v{TOOL_VERSION} — Bảo vệ USB Cá nhân & Đa hệ điều hành (Native Win32 Unicode, PerMonitorV2)."
         ),
     );
     refresh_drives(hwnd, st);
@@ -1185,6 +1310,10 @@ unsafe fn set_controls_busy(state: &mut AppState, busy: bool) {
         state.combo_drive,
         state.btn_refresh,
         state.chk_fixed_usb,
+        state.btn_personal_seal,
+        state.btn_personal_scan,
+        state.btn_personal_clean,
+        state.btn_personal_safecopy,
         state.edit_label,
         state.edit_datadir,
         state.btn_regen_dir,
@@ -1285,6 +1414,10 @@ unsafe fn update_selected_drive_status(state: &mut AppState) {
         state.verdict_tone = VerdictTone::Neutral;
         EnableWindow(state.btn_provision, FALSE);
         EnableWindow(state.btn_verify, FALSE);
+        EnableWindow(state.btn_personal_seal, FALSE);
+        EnableWindow(state.btn_personal_scan, FALSE);
+        EnableWindow(state.btn_personal_clean, FALSE);
+        EnableWindow(state.btn_personal_safecopy, FALSE);
         InvalidateRect(state.lbl_verdict, null(), TRUE);
         return;
     };
@@ -1310,6 +1443,16 @@ unsafe fn update_selected_drive_status(state: &mut AppState) {
             EnableWindow(state.btn_provision, FALSE);
         }
     }
+
+    // Personal 1-click protection works on ANY non-system USB (NTFS, exFAT, FAT32, hardware RO).
+    let allow_personal =
+        !state.busy && !drive.is_system_or_boot && !drive.has_pagefile_or_hiber;
+    let personal_en = if allow_personal { TRUE } else { FALSE };
+    EnableWindow(state.btn_personal_seal, personal_en);
+    EnableWindow(state.btn_personal_scan, personal_en);
+    EnableWindow(state.btn_personal_clean, personal_en);
+    EnableWindow(state.btn_personal_safecopy, personal_en);
+
     EnableWindow(state.btn_verify, if state.busy { FALSE } else { TRUE });
     InvalidateRect(state.lbl_verdict, null(), TRUE);
 }
@@ -1636,6 +1779,250 @@ unsafe fn start_verify_flow(hwnd: HWND, state: &mut AppState) {
         let boxed = Box::into_raw(Box::new(report));
         unsafe {
             PostMessageW(target_hwnd.as_hwnd(), WM_APP_VERIFY_DONE, 0, boxed as LPARAM);
+        }
+    });
+}
+
+// ============================================================================
+// v3.1.0 Personal 1-Click Cross-OS Protection Flows (exFAT / NTFS / FAT32)
+// ============================================================================
+
+unsafe fn selected_personal_usb(hwnd: HWND, state: &AppState) -> Option<DriveInfo> {
+    let Some(idx) = combo_index(state.combo_drive) else {
+        show_msg(
+            hwnd,
+            "Chưa chọn thiết bị USB",
+            "Vui lòng cắm và chọn thiết bị USB mục tiêu trước khi thực hiện thao tác.",
+            MB_OK | MB_ICONWARNING,
+        );
+        return None;
+    };
+
+    let drive = state.drives[idx].0.clone();
+    if drive.is_system_or_boot || drive.has_pagefile_or_hiber {
+        show_msg(
+            hwnd,
+            "Chặn thao tác trên ổ đĩa hệ thống",
+            &format!(
+                "Ổ đĩa [{}:] là ổ hệ thống/khởi động. Tính năng Bảo vệ Cá nhân chỉ áp dụng cho thiết bị USB ngoài (exFAT/NTFS/FAT32).",
+                drive.drive_letter
+            ),
+            MB_OK | MB_ICONERROR,
+        );
+        return None;
+    }
+    Some(drive)
+}
+
+unsafe fn start_personal_seal_flow(hwnd: HWND, state: &mut AppState) {
+    if state.busy {
+        return;
+    }
+    let Some(drive) = selected_personal_usb(hwnd, state) else {
+        return;
+    };
+
+    let raw_label = get_text(state.edit_label);
+    let label = if raw_label.trim().is_empty() {
+        "USB_ANTOAN".to_string()
+    } else {
+        raw_label.trim().to_string()
+    };
+
+    set_controls_busy(state, true);
+    SendMessageW(state.progress_bar, PBM_SETSTATE, PBST_NORMAL as WPARAM, 0);
+    SendMessageW(state.progress_bar, PBM_SETPOS, 30, 0);
+    set_stage_status(
+        state,
+        &format!(
+            "Đang niêm phong toàn bộ tệp trên USB [{}:] ({}) bằng Ed25519...",
+            drive.drive_letter, drive.current_filesystem
+        ),
+        VerdictTone::Neutral,
+    );
+    append_log(
+        state,
+        &format!(
+            "Bắt đầu Niêm phong (Personal Seal) ổ đĩa {} — nhãn '{}'...",
+            drive.display_summary(),
+            label
+        ),
+    );
+
+    let target_hwnd = SendHwnd::from_hwnd(hwnd);
+    let mount_path = drive_root_path(drive.drive_letter);
+
+    thread::spawn(move || {
+        let outcome: Result<(PersonalKeyPaths, SealReport), String> = (|| {
+            let keys = ensure_personal_keypair(None)?;
+            let report = seal_usb(&mount_path, &keys.signing_key_hex, &label, false)?;
+            Ok((keys, report))
+        })();
+        let boxed = Box::into_raw(Box::new(outcome));
+        unsafe {
+            PostMessageW(target_hwnd.as_hwnd(), WM_APP_SEAL_DONE, 0, boxed as LPARAM);
+        }
+    });
+}
+
+unsafe fn start_personal_scan_flow(hwnd: HWND, state: &mut AppState) {
+    if state.busy {
+        return;
+    }
+    let Some(drive) = selected_personal_usb(hwnd, state) else {
+        return;
+    };
+
+    let key_input = get_text(state.edit_verify_key);
+    let verifying_key = match resolve_personal_verifying_key(&key_input, None) {
+        Ok(k) => k,
+        Err(err) => {
+            show_msg(hwnd, "Lỗi khóa kiểm định", &err, MB_OK | MB_ICONERROR);
+            return;
+        }
+    };
+
+    set_controls_busy(state, true);
+    SendMessageW(state.progress_bar, PBM_SETSTATE, PBST_NORMAL as WPARAM, 0);
+    SendMessageW(state.progress_bar, PBM_SETPOS, 35, 0);
+    set_stage_status(
+        state,
+        &format!(
+            "Đang quét virus (PE/ELF/Mach-O, .lnk, BiDi, Office Macro, PDF JS) & kiểm tra niêm phong USB [{}:]...",
+            drive.drive_letter
+        ),
+        VerdictTone::Neutral,
+    );
+    append_log(
+        state,
+        &format!(
+            "Bắt đầu Quét & Diệt Virus (Personal Scan) trên thiết bị {}...",
+            drive.display_summary()
+        ),
+    );
+
+    let target_hwnd = SendHwnd::from_hwnd(hwnd);
+    let mount_path = drive_root_path(drive.drive_letter);
+
+    thread::spawn(move || {
+        let outcome = scan_usb(&mount_path, verifying_key.as_deref());
+        let boxed = Box::into_raw(Box::new(outcome));
+        unsafe {
+            PostMessageW(target_hwnd.as_hwnd(), WM_APP_SCAN_DONE, 0, boxed as LPARAM);
+        }
+    });
+}
+
+unsafe fn start_personal_clean_flow(hwnd: HWND, state: &mut AppState) {
+    if state.busy {
+        return;
+    }
+    let Some(drive) = selected_personal_usb(hwnd, state) else {
+        return;
+    };
+
+    let key_input = get_text(state.edit_verify_key);
+    let verifying_key = match resolve_personal_verifying_key(&key_input, None) {
+        Ok(k) => k,
+        Err(err) => {
+            show_msg(hwnd, "Lỗi khóa kiểm định", &err, MB_OK | MB_ICONERROR);
+            return;
+        }
+    };
+
+    set_controls_busy(state, true);
+    SendMessageW(state.progress_bar, PBM_SETSTATE, PBST_NORMAL as WPARAM, 0);
+    SendMessageW(state.progress_bar, PBM_SETPOS, 45, 0);
+    set_stage_status(
+        state,
+        &format!(
+            "Đang cách ly mã độc vào .usbat_quarantine & khôi phục thư mục bị ẩn trên USB [{}:]...",
+            drive.drive_letter
+        ),
+        VerdictTone::Warning,
+    );
+    append_log(
+        state,
+        &format!(
+            "Bắt đầu Cách ly mã độc (Clean) trên thiết bị {}...",
+            drive.display_summary()
+        ),
+    );
+
+    let target_hwnd = SendHwnd::from_hwnd(hwnd);
+    let mount_path = drive_root_path(drive.drive_letter);
+
+    thread::spawn(move || {
+        let outcome = clean_usb(&mount_path, verifying_key.as_deref());
+        let boxed = Box::into_raw(Box::new(outcome));
+        unsafe {
+            PostMessageW(target_hwnd.as_hwnd(), WM_APP_CLEAN_DONE, 0, boxed as LPARAM);
+        }
+    });
+}
+
+unsafe fn start_personal_safecopy_flow(hwnd: HWND, state: &mut AppState) {
+    if state.busy {
+        return;
+    }
+    let Some(drive) = selected_personal_usb(hwnd, state) else {
+        return;
+    };
+
+    let key_input = get_text(state.edit_verify_key);
+    let verifying_key = match resolve_personal_verifying_key(&key_input, None) {
+        Ok(k) => k,
+        Err(err) => {
+            show_msg(hwnd, "Lỗi khóa kiểm định", &err, MB_OK | MB_ICONERROR);
+            return;
+        }
+    };
+
+    let user_profile = env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let dest_dir = build_safe_copy_dest_dir(&user_profile, &ts);
+
+    let options = SafeCopyOptions {
+        cdr_mode: CdrMode::OfficeStructuralDisarm,
+        block_pdf_active: true,
+        verifying_key_hex: verifying_key,
+    };
+
+    set_controls_busy(state, true);
+    SendMessageW(state.progress_bar, PBM_SETSTATE, PBST_NORMAL as WPARAM, 0);
+    SendMessageW(state.progress_bar, PBM_SETPOS, 40, 0);
+    set_stage_status(
+        state,
+        &format!(
+            "Đang chép tệp sạch & tước bỏ Office Macro/OLE (CDR) từ USB [{}:] về Desktop...",
+            drive.drive_letter
+        ),
+        VerdictTone::Neutral,
+    );
+    append_log(
+        state,
+        &format!(
+            "Bắt đầu Chép An Toàn về máy (Safe-Copy CDR) từ {} -> {}",
+            drive.display_summary(),
+            dest_dir.display()
+        ),
+    );
+
+    let target_hwnd = SendHwnd::from_hwnd(hwnd);
+    let mount_path = drive_root_path(drive.drive_letter);
+
+    thread::spawn(move || {
+        let outcome = safe_copy_from_usb(&mount_path, &dest_dir, &options);
+        let boxed = Box::into_raw(Box::new(outcome));
+        unsafe {
+            PostMessageW(
+                target_hwnd.as_hwnd(),
+                WM_APP_SAFECOPY_DONE,
+                0,
+                boxed as LPARAM,
+            );
         }
     });
 }
@@ -2008,6 +2395,14 @@ unsafe extern "system" fn main_wnd_proc(
                         VerdictTone::Neutral => CLR_TEXT_PRIMARY,
                     };
                     SetTextColor(hdc, color);
+                } else if ctrl == state.lbl_stage {
+                    let color = match state.stage_tone {
+                        VerdictTone::Safe => CLR_TEXT_OK,
+                        VerdictTone::Warning => CLR_TEXT_WARN,
+                        VerdictTone::Blocked => CLR_TEXT_DANGER,
+                        VerdictTone::Neutral => CLR_TEXT_PRIMARY,
+                    };
+                    SetTextColor(hdc, color);
                 } else {
                     SetTextColor(hdc, CLR_TEXT_PRIMARY);
                 }
@@ -2073,7 +2468,7 @@ unsafe extern "system" fn main_wnd_proc(
                     stage_name_vi(progress.stage),
                     progress.message_vi
                 );
-                set_text(state.lbl_stage, &line);
+                set_stage_status(state, &line, VerdictTone::Neutral);
                 append_log(state, &line);
             }
             0
@@ -2087,13 +2482,14 @@ unsafe extern "system" fn main_wnd_proc(
                         SendMessageW(state.progress_bar, PBM_SETSTATE, PBST_NORMAL as WPARAM, 0);
                         SendMessageW(state.progress_bar, PBM_SETPOS, 100, 0);
                         let summary_text = format_provision_result_text(&res);
-                        set_text(
-                            state.lbl_stage,
+                        set_stage_status(
+                            state,
                             if res.dry_run {
                                 "Hoàn tất kiểm tra giả lập (Dry-Run) — ĐẠT."
                             } else {
                                 "HOÀN TẤT — Cấp phát & Tự kiểm định USB An Toàn thành công!"
                             },
+                            VerdictTone::Safe,
                         );
                         append_log(state, &summary_text);
                         show_msg(
@@ -2107,13 +2503,14 @@ unsafe extern "system" fn main_wnd_proc(
                     Err(err) => {
                         SendMessageW(state.progress_bar, PBM_SETSTATE, PBST_ERROR as WPARAM, 0);
                         let (title, body) = format_core_error_dialog(&err);
-                        set_text(
-                            state.lbl_stage,
+                        set_stage_status(
+                            state,
                             &format!(
                                 "THẤT BẠI [{}]: {}",
                                 err.code.as_str(),
                                 err.message_vi
                             ),
+                            VerdictTone::Blocked,
                         );
                         append_log(state, &format!("=== LỖI CẤP PHÁT ===\r\n{body}"));
                         let icon = if err.code == ErrorCode::Err07VolumeLockedByProcess {
@@ -2135,9 +2532,10 @@ unsafe extern "system" fn main_wnd_proc(
                 let text = format_verify_report_text(&report);
                 append_log(state, &text);
 
-                let (bar_state, icon, status_line, title) = match report.status {
+                let (bar_state, tone, icon, status_line, title) = match report.status {
                     VerifyStatus::Pass => (
                         PBST_NORMAL,
+                        VerdictTone::Safe,
                         MB_ICONINFORMATION,
                         format!(
                             "GIÁM ĐỊNH ĐẠT (PASS) — Ổ đĩa [{}:] toàn vẹn hợp lệ.",
@@ -2147,6 +2545,7 @@ unsafe extern "system" fn main_wnd_proc(
                     ),
                     VerifyStatus::Fail => (
                         PBST_ERROR,
+                        VerdictTone::Warning,
                         MB_ICONWARNING,
                         format!(
                             "GIÁM ĐỊNH KHÔNG ĐẠT (FAIL) — Ổ đĩa [{}:] không đáp ứng đủ tiêu chí.",
@@ -2159,6 +2558,7 @@ unsafe extern "system" fn main_wnd_proc(
                     ),
                     VerifyStatus::Tampered => (
                         PBST_ERROR,
+                        VerdictTone::Blocked,
                         MB_ICONERROR,
                         format!(
                             "CẢNH BÁO GIẢ MẠO (TAMPERED) — Ổ đĩa [{}:] có dấu hiệu bị sửa đổi!",
@@ -2172,8 +2572,277 @@ unsafe extern "system" fn main_wnd_proc(
                 };
 
                 SendMessageW(state.progress_bar, PBM_SETSTATE, bar_state as WPARAM, 0);
-                set_text(state.lbl_stage, &status_line);
+                set_stage_status(state, &status_line, tone);
                 show_msg(hwnd, &title, &text, MB_OK | icon);
+            }
+            0
+        }
+        WM_APP_SEAL_DONE => {
+            let outcome =
+                Box::from_raw(lparam as *mut Result<(PersonalKeyPaths, SealReport), String>);
+            if let Some(state) = get_state_mut(hwnd) {
+                set_controls_busy(state, false);
+                SendMessageW(state.progress_bar, PBM_SETPOS, 100, 0);
+                match *outcome {
+                    Ok((keys, report)) => {
+                        if keys.newly_created {
+                            append_log(
+                                state,
+                                &format!(
+                                    "[MỚI] Đã tự động tạo khóa cá nhân Ed25519 tại {}",
+                                    keys.public_key_path.display()
+                                ),
+                            );
+                        }
+                        let text = format_seal_report_text(&report);
+                        append_log(state, &text);
+                        if report.sealed {
+                            SendMessageW(
+                                state.progress_bar,
+                                PBM_SETSTATE,
+                                PBST_NORMAL as WPARAM,
+                                0,
+                            );
+                            set_stage_status(
+                                state,
+                                &format!(
+                                    "NIÊM PHONG THÀNH CÔNG — {} tệp trên {} đã được ký số Ed25519.",
+                                    report.files_sealed, report.mount_path
+                                ),
+                                VerdictTone::Safe,
+                            );
+                            show_msg(
+                                hwnd,
+                                &format!("USB An Toàn v{TOOL_VERSION} — Niêm phong thành công"),
+                                &text,
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        } else {
+                            SendMessageW(
+                                state.progress_bar,
+                                PBM_SETSTATE,
+                                PBST_ERROR as WPARAM,
+                                0,
+                            );
+                            set_stage_status(
+                                state,
+                                &format!(
+                                    "TỪ CHỐI NIÊM PHONG — Phát hiện {} mối đe dọa trên {}!",
+                                    report.threats_found.len(),
+                                    report.mount_path
+                                ),
+                                VerdictTone::Blocked,
+                            );
+                            let prompt = format!(
+                                "{text}\r\n\r\nKhông thể niêm phong USB khi đang chứa mã độc.\r\nBạn có muốn nhấn YES để \"Cách ly mã độc (Clean)\" ngay bây giờ không?"
+                            );
+                            if ask_yes_no(
+                                hwnd,
+                                &format!(
+                                    "USB An Toàn v{TOOL_VERSION} — Phát hiện mã độc chặn niêm phong"
+                                ),
+                                &prompt,
+                                MB_ICONWARNING | MB_DEFBUTTON1,
+                            ) {
+                                start_personal_clean_flow(hwnd, state);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        SendMessageW(state.progress_bar, PBM_SETSTATE, PBST_ERROR as WPARAM, 0);
+                        set_stage_status(
+                            state,
+                            &format!("LỖI NIÊM PHONG: {err}"),
+                            VerdictTone::Blocked,
+                        );
+                        append_log(state, &format!("[LỖI SEAL] {err}"));
+                        show_msg(
+                            hwnd,
+                            &format!("USB An Toàn v{TOOL_VERSION} — Lỗi niêm phong"),
+                            &err,
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
+            }
+            0
+        }
+        WM_APP_SCAN_DONE => {
+            let outcome = Box::from_raw(lparam as *mut Result<ScanReport, String>);
+            if let Some(state) = get_state_mut(hwnd) {
+                set_controls_busy(state, false);
+                SendMessageW(state.progress_bar, PBM_SETPOS, 100, 0);
+                match *outcome {
+                    Ok(report) => {
+                        let text = format_scan_report_text(&report);
+                        append_log(state, &text);
+                        if report.verdict == ScanVerdict::Clean {
+                            SendMessageW(
+                                state.progress_bar,
+                                PBM_SETSTATE,
+                                PBST_NORMAL as WPARAM,
+                                0,
+                            );
+                            set_stage_status(
+                                state,
+                                &format!(
+                                    "USB SẠCH (CLEAN) — Đã quét {} tệp trên {}, không phát hiện mã độc hoặc giả mạo!",
+                                    report.total_files_scanned, report.mount_path
+                                ),
+                                VerdictTone::Safe,
+                            );
+                            show_msg(
+                                hwnd,
+                                &format!("USB An Toàn v{TOOL_VERSION} — USB Sạch (CLEAN)"),
+                                &text,
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        } else {
+                            SendMessageW(
+                                state.progress_bar,
+                                PBM_SETSTATE,
+                                PBST_ERROR as WPARAM,
+                                0,
+                            );
+                            let tone = if report.verdict == ScanVerdict::Suspicious {
+                                VerdictTone::Warning
+                            } else {
+                                VerdictTone::Blocked
+                            };
+                            set_stage_status(
+                                state,
+                                &format!(
+                                    "CẢNH BÁO — Phát hiện {} mối đe dọa / bất thường trên {}!",
+                                    report.findings.len(),
+                                    report.mount_path
+                                ),
+                                tone,
+                            );
+                            let prompt = format!(
+                                "{text}\r\n\r\nBạn có muốn nhấn YES để thực hiện \"Cách ly mã độc (Clean)\" ngay bây giờ không?\r\n(Mã độc sẽ được chuyển vào .usbat_quarantine vô hiệu hóa thực thi và các thư mục bị ẩn sẽ được khôi phục.)"
+                            );
+                            if ask_yes_no(
+                                hwnd,
+                                &format!(
+                                    "USB An Toàn v{TOOL_VERSION} — CẢNH BÁO PHÁT HIỆN MỐI ĐE DỌA"
+                                ),
+                                &prompt,
+                                MB_ICONWARNING | MB_DEFBUTTON1,
+                            ) {
+                                start_personal_clean_flow(hwnd, state);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        SendMessageW(state.progress_bar, PBM_SETSTATE, PBST_ERROR as WPARAM, 0);
+                        set_stage_status(
+                            state,
+                            &format!("LỖI QUÉT MÃ ĐỘC: {err}"),
+                            VerdictTone::Blocked,
+                        );
+                        append_log(state, &format!("[LỖI SCAN] {err}"));
+                        show_msg(
+                            hwnd,
+                            &format!("USB An Toàn v{TOOL_VERSION} — Lỗi quét virus"),
+                            &err,
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
+            }
+            0
+        }
+        WM_APP_CLEAN_DONE => {
+            let outcome = Box::from_raw(lparam as *mut Result<CleanReport, String>);
+            if let Some(state) = get_state_mut(hwnd) {
+                set_controls_busy(state, false);
+                SendMessageW(state.progress_bar, PBM_SETPOS, 100, 0);
+                match *outcome {
+                    Ok(report) => {
+                        let text = format_clean_report_text(&report);
+                        append_log(state, &text);
+                        let is_clean = report.post_scan_verdict == ScanVerdict::Clean;
+                        let (bar_state, tone, icon) = if is_clean {
+                            (PBST_NORMAL, VerdictTone::Safe, MB_ICONINFORMATION)
+                        } else {
+                            (PBST_ERROR, VerdictTone::Warning, MB_ICONWARNING)
+                        };
+                        SendMessageW(state.progress_bar, PBM_SETSTATE, bar_state as WPARAM, 0);
+                        set_stage_status(
+                            state,
+                            &format!(
+                                "CÁCH LY HOÀN TẤT — Đã cách ly: {} mục | Khôi phục ẩn: {} mục.",
+                                report.quarantined_count, report.unhidden_count
+                            ),
+                            tone,
+                        );
+                        show_msg(
+                            hwnd,
+                            &format!("USB An Toàn v{TOOL_VERSION} — Kết quả Cách ly mã độc"),
+                            &text,
+                            MB_OK | icon,
+                        );
+                    }
+                    Err(err) => {
+                        SendMessageW(state.progress_bar, PBM_SETSTATE, PBST_ERROR as WPARAM, 0);
+                        set_stage_status(
+                            state,
+                            &format!("LỖI CÁCH LY MÃ ĐỘC: {err}"),
+                            VerdictTone::Blocked,
+                        );
+                        append_log(state, &format!("[LỖI CLEAN] {err}"));
+                        show_msg(
+                            hwnd,
+                            &format!("USB An Toàn v{TOOL_VERSION} — Lỗi cách ly mã độc"),
+                            &err,
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
+            }
+            0
+        }
+        WM_APP_SAFECOPY_DONE => {
+            let outcome = Box::from_raw(lparam as *mut Result<SafeCopyReport, String>);
+            if let Some(state) = get_state_mut(hwnd) {
+                set_controls_busy(state, false);
+                SendMessageW(state.progress_bar, PBM_SETPOS, 100, 0);
+                match *outcome {
+                    Ok(report) => {
+                        let text = format_safe_copy_report_text(&report);
+                        append_log(state, &text);
+                        SendMessageW(state.progress_bar, PBM_SETSTATE, PBST_NORMAL as WPARAM, 0);
+                        set_stage_status(
+                            state,
+                            &format!(
+                                "CHÉP AN TOÀN HOÀN TẤT — Chép sạch: {} | Tước mã độc Office: {} | Đã chặn: {}",
+                                report.copied_count, report.disarmed_count, report.blocked_count
+                            ),
+                            VerdictTone::Safe,
+                        );
+                        show_msg(
+                            hwnd,
+                            &format!("USB An Toàn v{TOOL_VERSION} — Chép An Toàn về máy hoàn tất"),
+                            &text,
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                    }
+                    Err(err) => {
+                        SendMessageW(state.progress_bar, PBM_SETSTATE, PBST_ERROR as WPARAM, 0);
+                        set_stage_status(
+                            state,
+                            &format!("LỖI CHÉP AN TOÀN: {err}"),
+                            VerdictTone::Blocked,
+                        );
+                        append_log(state, &format!("[LỖI SAFE-COPY] {err}"));
+                        show_msg(
+                            hwnd,
+                            &format!("USB An Toàn v{TOOL_VERSION} — Lỗi chép an toàn"),
+                            &err,
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
             }
             0
         }
@@ -2183,7 +2852,7 @@ unsafe extern "system" fn main_wnd_proc(
                     show_msg(
                         hwnd,
                         "Đang thực thi tác vụ USB",
-                        "Hệ thống đang định dạng/áp đặt ACL hoặc kiểm định USB. Vui lòng đợi hoàn tất trước khi đóng ứng dụng để tránh hỏng phân vùng.",
+                        "Hệ thống đang xử lý tác vụ bảo vệ, định dạng hoặc kiểm định USB. Vui lòng đợi hoàn tất trước khi đóng ứng dụng.",
                         MB_OK | MB_ICONWARNING,
                     );
                     return 0;
@@ -2211,20 +2880,20 @@ unsafe fn paint_banners(hwnd: HWND, hdc: HDC, state: &AppState) {
     GetClientRect(hwnd, &mut client);
     let dpi = state.dpi;
 
-    // 1. Deep Navy Header Banner (y: 0..54) + Gold Trim (y: 54..57)
+    // 1. Deep Navy Header Banner (y: 0..50) + Gold Trim (y: 50..53)
     let header_rc = RECT {
         left: 0,
         top: 0,
         right: client.right,
-        bottom: scale(54, dpi),
+        bottom: scale(50, dpi),
     };
     FillRect(hdc, &header_rc, state.brush_navy);
 
     let trim_rc = RECT {
         left: 0,
-        top: scale(54, dpi),
+        top: scale(50, dpi),
         right: client.right,
-        bottom: scale(57, dpi),
+        bottom: scale(53, dpi),
     };
     FillRect(hdc, &trim_rc, state.brush_gold);
 
@@ -2233,12 +2902,12 @@ unsafe fn paint_banners(hwnd: HWND, hdc: HDC, state: &AppState) {
     SelectObject(hdc, state.font_title);
     let mut title_rc = RECT {
         left: scale(18, dpi),
-        top: scale(7, dpi),
+        top: scale(6, dpi),
         right: client.right - scale(18, dpi),
-        bottom: scale(31, dpi),
+        bottom: scale(28, dpi),
     };
     let header_title = to_wide(&format!(
-        "USB An Toàn v{TOOL_VERSION} — Cấp phát & Giám định Toàn vẹn"
+        "USB An Toàn v{TOOL_VERSION} — Bảo vệ USB Cá nhân & Đa hệ điều hành"
     ));
     DrawTextW(
         hdc,
@@ -2252,12 +2921,12 @@ unsafe fn paint_banners(hwnd: HWND, hdc: HDC, state: &AppState) {
     SelectObject(hdc, state.font_subtitle);
     let mut sub_rc = RECT {
         left: scale(18, dpi),
-        top: scale(32, dpi),
+        top: scale(29, dpi),
         right: client.right - scale(18, dpi),
-        bottom: scale(50, dpi),
+        bottom: scale(47, dpi),
     };
     let header_sub = to_wide(
-        "Native NTFS ACL (Well-Known SIDs)  •  Ed25519 Signed Manifest  •  Auto-Verify  •  Zero Runtime",
+        "1-Chạm Cá nhân (Seal • Quét/Cách ly • Safe-Copy CDR)  •  exFAT/NTFS Đa HĐH  •  Ed25519  •  Zero Runtime",
     );
     DrawTextW(
         hdc,
@@ -2267,20 +2936,20 @@ unsafe fn paint_banners(hwnd: HWND, hdc: HDC, state: &AppState) {
         DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
     );
 
-    // 2. Tier-2 Security Boundary Callout Banner (y: 65..110)
+    // 2. Security Boundary Callout Banner (y: 60..100)
     let banner_rc = RECT {
         left: scale(16, dpi),
-        top: scale(65, dpi),
+        top: scale(60, dpi),
         right: client.right - scale(16, dpi),
-        bottom: scale(110, dpi),
+        bottom: scale(100, dpi),
     };
     FillRect(hdc, &banner_rc, state.brush_banner_bg);
 
     let stripe_rc = RECT {
         left: scale(16, dpi),
-        top: scale(65, dpi),
+        top: scale(60, dpi),
         right: scale(21, dpi),
-        bottom: scale(110, dpi),
+        bottom: scale(100, dpi),
     };
     FillRect(hdc, &stripe_rc, state.brush_banner_border);
 
@@ -2288,9 +2957,9 @@ unsafe fn paint_banners(hwnd: HWND, hdc: HDC, state: &AppState) {
     SelectObject(hdc, state.font_subtitle);
     let mut btext_rc = RECT {
         left: scale(28, dpi),
-        top: scale(69, dpi),
+        top: scale(63, dpi),
         right: client.right - scale(24, dpi),
-        bottom: scale(108, dpi),
+        bottom: scale(99, dpi),
     };
     let banner_w = to_wide(SECURITY_BOUNDARY_BANNER_VI);
     DrawTextW(
@@ -2316,6 +2985,18 @@ unsafe fn handle_command(hwnd: HWND, state: &mut AppState, id: u16, notif: u32) 
             if !state.busy {
                 refresh_drives(hwnd, state);
             }
+        }
+        ID_BTN_PERSONAL_SEAL if notif == BN_CLICKED => {
+            start_personal_seal_flow(hwnd, state);
+        }
+        ID_BTN_PERSONAL_SCAN if notif == BN_CLICKED => {
+            start_personal_scan_flow(hwnd, state);
+        }
+        ID_BTN_PERSONAL_CLEAN if notif == BN_CLICKED => {
+            start_personal_clean_flow(hwnd, state);
+        }
+        ID_BTN_PERSONAL_SAFECOPY if notif == BN_CLICKED => {
+            start_personal_safecopy_flow(hwnd, state);
         }
         ID_BTN_REGEN_DIR if notif == BN_CLICKED => {
             if !state.busy {
@@ -2371,6 +3052,11 @@ unsafe fn handle_command(hwnd: HWND, state: &mut AppState, id: u16, notif: u32) 
             set_text(state.edit_log, "");
             SendMessageW(state.progress_bar, PBM_SETPOS, 0, 0);
             SendMessageW(state.progress_bar, PBM_SETSTATE, PBST_NORMAL as WPARAM, 0);
+            set_stage_status(
+                state,
+                "Sẵn sàng — Chọn USB để Niêm phong / Quét & Diệt Virus / Chép An Toàn hoặc Cấp phát NTFS ACL.",
+                VerdictTone::Neutral,
+            );
         }
         _ => {}
     }

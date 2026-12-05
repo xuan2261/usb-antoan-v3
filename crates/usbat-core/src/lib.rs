@@ -1,10 +1,14 @@
 //! `usbat-core` — Core provisioning, safety guard, NTFS ACL policy, Ed25519 manifest,
-//! verification, and hash-chained audit engine for **USB An Toàn v3.0**.
+//! cross-OS personal anti-virus shield & vault, verification, and hash-chained audit engine
+//! for **USB An Toàn v3.1.0**.
 
-pub const TOOL_VERSION: &str = "3.0.0";
+pub const TOOL_VERSION: &str = "3.1.0";
 pub const PUBLISHER: &str = "USBAnToan";
 pub const MANIFEST_FILENAME: &str = "usbat-manifest.json";
 pub const MANIFEST_SIG_FILENAME: &str = "usbat-manifest.sig";
+pub const VAULT_MANIFEST_FILENAME: &str = "usbat-vault.json";
+pub const VAULT_SIG_FILENAME: &str = "usbat-vault.sig";
+pub const QUARANTINE_DIR_NAME: &str = ".usbat_quarantine";
 
 pub mod acl;
 pub mod audit;
@@ -13,4 +17,6 @@ pub mod manifest;
 pub mod model;
 pub mod pipeline;
 pub mod safety;
+pub mod shield;
 pub mod validation;
+pub mod vault;

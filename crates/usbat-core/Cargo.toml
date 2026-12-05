@@ -15,6 +15,7 @@ rand.workspace = true
 hex.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

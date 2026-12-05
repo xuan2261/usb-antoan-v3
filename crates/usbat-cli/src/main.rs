@@ -16,7 +16,13 @@ use usbat_core::model::{
 };
 use usbat_core::pipeline::{ProvisionPipeline, VerifyEngine};
 use usbat_core::safety::{filter_safe_drives, DriveSafetyVerdict, SafetyPolicy};
+use usbat_core::shield::{ThreatFinding, ThreatKind, ThreatSeverity};
 use usbat_core::validation::generate_data_dir_name;
+use usbat_core::vault::{
+    clean_usb, default_personal_key_dir, ensure_personal_keypair, safe_copy_from_usb, scan_usb,
+    seal_usb, selftest_hardware_ro, CdrMode, CleanReport, HardwareRoTestReport, SafeCopyOptions,
+    SafeCopyReport, ScanReport, ScanVerdict, SealReport,
+};
 use usbat_core::{PUBLISHER, TOOL_VERSION};
 
 // Standardized process exit codes for automation & SIEM/PowerShell scripts.
@@ -32,8 +38,8 @@ const EXIT_VOLUME_LOCKED: u8 = 5;
     name = "usbat-cli",
     version = TOOL_VERSION,
     author = "USBAnToan Project",
-    about = "USB An Toàn v3.0 — Công cụ dòng lệnh cấp phát, cứng hóa NTFS ACL và giám định toàn vẹn USB",
-    after_help = "MÃ THOÁT CHUẨN (EXIT CODES):\n  0  Thành công / Đạt kiểm định (PASS)\n  1  Lỗi hệ thống / tham số / IO\n  2  Giám định KHÔNG ĐẠT (FAIL / ERR-14)\n  3  Phát hiện giả mạo / xâm phạm toàn vẹn (TAMPERED)\n  4  Bị chặn bởi Safety Guard / thiếu quyền / sai xác nhận (ERR-01..06, ERR-13)\n  5  Ổ đĩa đang bị tiến trình khác khóa (ERR-07)"
+    about = "USB An Toàn v3.1 — Bảo vệ USB Cá nhân Đa hệ điều hành (Seal/Scan/Clean/Safe-Copy) & Cấp phát/Giám định NTFS ACL",
+    after_help = "MÃ THOÁT CHUẨN (EXIT CODES):\n  0  Thành công / Đạt kiểm định (PASS) / USB sạch (Clean)\n  1  Lỗi hệ thống / tham số / IO\n  2  Không đạt / Nghi ngờ / Nhiễm mã độc (FAIL / Suspicious / Infected / ERR-14)\n  3  Phát hiện giả mạo / xâm phạm toàn vẹn (TAMPERED)\n  4  Bị chặn bởi Safety Guard / thiếu quyền / sai xác nhận (ERR-01..06, ERR-13)\n  5  Ổ đĩa đang bị tiến trình khác khóa (ERR-07)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -42,6 +48,16 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Niêm phong toàn bộ tệp trên USB cá nhân (exFAT/NTFS/FAT32, Win/Linux/macOS) bằng chữ ký Ed25519
+    Seal(SealArgs),
+    /// Quét mã độc (PE/ELF/Mach-O, .lnk, BiDi, Office Macro, PDF JS, Zip Bomb) và kiểm tra niêm phong USB
+    Scan(ScanArgs),
+    /// Cách ly mã độc vào .usbat_quarantine (vô hiệu hóa thực thi) và khôi phục tệp/thư mục bị ẩn
+    Clean(CleanArgs),
+    /// Chép an toàn tài liệu từ USB về máy, chặn mã độc và tự động tước bỏ Office Macro/OLE (CDR)
+    SafeCopy(SafeCopyArgs),
+    /// Kiểm thử phần cứng/HĐH của USB có thực sự cưỡng chế chống ghi (Read-Only) hay không
+    SelftestRo(SelftestRoArgs),
     /// Liệt kê các thiết bị lưu trữ và đánh giá Pre-Flight Drive Safety Guard
     Inspect(InspectArgs),
     /// Cấp phát và cứng hóa USB An Toàn theo quy trình 9 giai đoạn fail-closed
@@ -242,6 +258,119 @@ struct AuditVerifyArgs {
     json: bool,
 }
 
+#[derive(Args, Debug)]
+struct SealArgs {
+    /// Đường dẫn thư mục gốc ổ đĩa USB (ví dụ: E:\, /media/user/USB, /Volumes/USB)
+    path: PathBuf,
+
+    /// Nhãn nhận diện lưu trong hồ sơ niêm phong usbat-vault.json
+    #[arg(long, default_value = "USB_ANTOAN")]
+    label: String,
+
+    /// Thư mục chứa khóa cá nhân Ed25519 (mặc định: ~/.usbat hoặc %USERPROFILE%\.usbat)
+    #[arg(long)]
+    key_dir: Option<PathBuf>,
+
+    /// Bắt buộc niêm phong kể cả khi phát hiện cảnh báo/mối đe dọa (KHÔNG khuyến nghị)
+    #[arg(long)]
+    force: bool,
+
+    /// Xuất kết quả dạng JSON chuẩn máy đọc
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ScanArgs {
+    /// Đường dẫn thư mục gốc ổ đĩa USB cần quét virus và kiểm tra niêm phong
+    path: PathBuf,
+
+    /// Thư mục chứa khóa cá nhân Ed25519 (mặc định tự nạp personal.pub nếu có)
+    #[arg(long)]
+    key_dir: Option<PathBuf>,
+
+    /// Khóa công khai Ed25519 dạng hex (64 ký tự) để kiểm chứng chữ ký usbat-vault.sig
+    #[arg(long)]
+    verifying_key_hex: Option<String>,
+
+    /// Xuất kết quả dạng JSON chuẩn máy đọc
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct CleanArgs {
+    /// Đường dẫn thư mục gốc ổ đĩa USB cần cách ly mã độc và khôi phục tệp bị ẩn
+    path: PathBuf,
+
+    /// Thư mục chứa khóa cá nhân Ed25519 (mặc định tự nạp personal.pub nếu có)
+    #[arg(long)]
+    key_dir: Option<PathBuf>,
+
+    /// Khóa công khai Ed25519 dạng hex (64 ký tự) để phát hiện tệp chèn trái phép ngoài niêm phong
+    #[arg(long)]
+    verifying_key_hex: Option<String>,
+
+    /// Xuất kết quả dạng JSON chuẩn máy đọc
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum CliCdrMode {
+    #[value(name = "office")]
+    Office,
+    #[value(name = "dangerzone")]
+    Dangerzone,
+    #[value(name = "none")]
+    None,
+}
+
+impl From<CliCdrMode> for CdrMode {
+    fn from(value: CliCdrMode) -> Self {
+        match value {
+            CliCdrMode::Office => CdrMode::OfficeStructuralDisarm,
+            CliCdrMode::Dangerzone => CdrMode::DangerzoneSubprocess,
+            CliCdrMode::None => CdrMode::None,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+struct SafeCopyArgs {
+    /// Đường dẫn thư mục gốc ổ đĩa USB nguồn
+    usb_path: PathBuf,
+
+    /// Thư mục đích sạch trên máy tính cá nhân
+    dest_dir: PathBuf,
+
+    /// Chế độ giải giáp tài liệu CDR (mặc định: office — tự tước VBA/ActiveX/OLE/External Link)
+    #[arg(long, value_enum, default_value_t = CliCdrMode::Office)]
+    cdr: CliCdrMode,
+
+    /// Cho phép sao chép PDF có nội dung chủ động (/JavaScript, /Launch, /OpenAction) — KHÔNG khuyến nghị
+    #[arg(long)]
+    allow_pdf_active: bool,
+
+    /// Thư mục chứa khóa cá nhân Ed25519 để đối chiếu niêm phong trước khi chép
+    #[arg(long)]
+    key_dir: Option<PathBuf>,
+
+    /// Xuất kết quả dạng JSON chuẩn máy đọc
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct SelftestRoArgs {
+    /// Đường dẫn thư mục gốc ổ đĩa USB cần kiểm thử chống ghi phần cứng/HĐH (Read-Only)
+    path: PathBuf,
+
+    /// Xuất kết quả dạng JSON chuẩn máy đọc
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Serialize)]
 struct InspectOutput {
     tool_version: String,
@@ -286,6 +415,11 @@ struct SimpleErrorOutput {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let code = match cli.command {
+        Commands::Seal(args) => run_seal(args),
+        Commands::Scan(args) => run_scan(args),
+        Commands::Clean(args) => run_clean(args),
+        Commands::SafeCopy(args) => run_safe_copy(args),
+        Commands::SelftestRo(args) => run_selftest_ro(args),
         Commands::Inspect(args) => run_inspect(args),
         Commands::Provision(args) => run_provision(args),
         Commands::Verify(args) => run_verify(args),
@@ -1024,6 +1158,373 @@ fn run_audit_verify(args: AuditVerifyArgs) -> u8 {
     }
 }
 
+fn exit_code_for_scan_verdict(verdict: ScanVerdict) -> u8 {
+    match verdict {
+        ScanVerdict::Clean => EXIT_OK,
+        ScanVerdict::Suspicious | ScanVerdict::Infected => EXIT_VERIFY_FAIL,
+        ScanVerdict::Tampered => EXIT_TAMPERED,
+    }
+}
+
+fn resolve_personal_verifying_key(
+    explicit_hex: Option<&str>,
+    key_dir: Option<&Path>,
+) -> Result<Option<String>, String> {
+    if let Some(hex_str) = explicit_hex {
+        return validate_and_normalize_hex_key(hex_str, "Khóa công khai Ed25519").map(Some);
+    }
+    let dir = key_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(default_personal_key_dir);
+    let pub_path = dir.join("personal.pub");
+    if pub_path.is_file() {
+        return read_hex_key_file(&pub_path, "Khóa công khai cá nhân Ed25519").map(Some);
+    }
+    Ok(None)
+}
+
+fn threat_severity_badge(sev: ThreatSeverity) -> &'static str {
+    match sev {
+        ThreatSeverity::Critical => "CRITICAL",
+        ThreatSeverity::High => "HIGH",
+        ThreatSeverity::Medium => "MEDIUM",
+    }
+}
+
+fn threat_kind_label(kind: ThreatKind) -> &'static str {
+    match kind {
+        ThreatKind::ExecutableBinary => "Tệp thực thi (PE/ELF/Mach-O)",
+        ThreatKind::MaliciousShortcutLnk => "Shortcut độc hại (.lnk)",
+        ThreatKind::DangerousScript => "Kịch bản thực thi nguy hiểm",
+        ThreatKind::BidiFilenameSpoof => "Giả mạo tên tệp Unicode BiDi (RLO)",
+        ThreatKind::DoubleExtensionSpoof => "Giả mạo phần mở rộng kép",
+        ThreatKind::OfficeMacroOrActive => "Office chứa Macro/VBA/OLE/External Link",
+        ThreatKind::PdfActiveContent => "PDF chứa nội dung chủ động (/JS /Launch)",
+        ThreatKind::ZipBombOrEncrypted => "Zip Bomb hoặc tệp nén đặt mật khẩu",
+        ThreatKind::HiddenSuspiciousFile => "Tệp/thư mục bị ẩn đáng ngờ",
+        ThreatKind::InjectedUnauthorizedFile => "Tệp lạ chèn ngoài hồ sơ niêm phong",
+        ThreatKind::ModifiedOrRansomwareFile => "Tệp bị sửa đổi sai lệch SHA-256",
+        ThreatKind::DeletedSealedFile => "Tệp đã niêm phong bị xóa mất",
+        ThreatKind::TamperedVaultManifest => "Hồ sơ/chữ ký niêm phong bị giả mạo",
+    }
+}
+
+fn scan_verdict_badge(verdict: ScanVerdict) -> &'static str {
+    match verdict {
+        ScanVerdict::Clean => "SẠCH (CLEAN)",
+        ScanVerdict::Suspicious => "NGHI NGỜ (SUSPICIOUS)",
+        ScanVerdict::Infected => "NHIỄM MÃ ĐỘC (INFECTED)",
+        ScanVerdict::Tampered => "BỊ XÂM PHẠM / GIẢ MẠO (TAMPERED)",
+    }
+}
+
+fn print_threat_findings(findings: &[ThreatFinding]) {
+    if findings.is_empty() {
+        return;
+    }
+    println!("  Danh sách phát hiện ({} mục):", findings.len());
+    for (idx, f) in findings.iter().enumerate() {
+        let magic = f
+            .detected_magic
+            .as_deref()
+            .map(|m| format!(" [Magic: {m}]"))
+            .unwrap_or_default();
+        let flags = match (f.quarantine_recommended, f.disarmable_ooxml) {
+            (true, true) => " [Cách ly / Tước Macro CDR]",
+            (true, false) => " [Đề xuất cách ly]",
+            (false, true) => " [Có thể tước Macro khi safe-copy]",
+            (false, false) => "",
+        };
+        println!(
+            "    {:>2}. [{}] {} — {}{}{}",
+            idx + 1,
+            threat_severity_badge(f.severity),
+            threat_kind_label(f.kind),
+            f.relative_path,
+            magic,
+            flags
+        );
+        println!("        Chi tiết: {}", f.detail_vi);
+    }
+}
+
+fn print_seal_human(report: &SealReport, newly_created: bool, pub_key_path: &Path) {
+    println!("=== USB An Toàn v{TOOL_VERSION} — Niêm phong USB Cá nhân (Personal Seal) ===");
+    if newly_created {
+        println!(
+            "  [MỚI] Đã tự động tạo khóa cá nhân Ed25519 (khóa công khai: {}).",
+            pub_key_path.display()
+        );
+    }
+    println!("  Đường dẫn USB  : {}", report.mount_path);
+    println!(
+        "  Kết quả        : {}",
+        if report.sealed {
+            "[ĐÃ NIÊM PHONG - SEALED]"
+        } else {
+            "[TỪ CHỐI NIÊM PHONG - PHÁT HIỆN MỐI ĐE DỌA]"
+        }
+    );
+    println!("  Số tệp niêm phong: {}", report.files_sealed);
+    println!("  Tổng dung lượng: {}", format_bytes_human(report.total_bytes));
+    println!("  Verifying Key  : {}", report.verifying_key_hex);
+    if !report.manifest_sha256.is_empty() {
+        println!("  Manifest SHA256: {}", report.manifest_sha256);
+    }
+    print_threat_findings(&report.threats_found);
+    println!("  Tóm tắt        : {}", report.summary_vi);
+}
+
+fn run_seal(args: SealArgs) -> u8 {
+    let keypaths = match ensure_personal_keypair(args.key_dir.as_deref()) {
+        Ok(k) => k,
+        Err(err) => {
+            emit_simple_error(
+                args.json,
+                &format!("Không thể tạo hoặc nạp khóa cá nhân Ed25519: {err}"),
+            );
+            return EXIT_ERROR;
+        }
+    };
+
+    let report = match seal_usb(&args.path, &keypaths.signing_key_hex, &args.label, args.force) {
+        Ok(r) => r,
+        Err(err) => {
+            emit_simple_error(args.json, &format!("Niêm phong USB thất bại: {err}"));
+            return EXIT_ERROR;
+        }
+    };
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialize SealReport JSON")
+        );
+    } else {
+        print_seal_human(&report, keypaths.newly_created, &keypaths.public_key_path);
+    }
+
+    if report.sealed {
+        EXIT_OK
+    } else {
+        EXIT_VERIFY_FAIL
+    }
+}
+
+fn print_scan_human(report: &ScanReport) {
+    println!("=== USB An Toàn v{TOOL_VERSION} — Quét Mã độc & Kiểm tra Niêm phong (Personal Scan) ===");
+    println!("  Kết luận       : [{}]", scan_verdict_badge(report.verdict));
+    println!("  Đường dẫn USB  : {}", report.mount_path);
+    println!("  Thời điểm UTC  : {} | Phiên bản: {}", report.scanned_at_utc, report.tool_version);
+    println!("  Tổng tệp đã quét: {}", report.total_files_scanned);
+    println!(
+        "  Hồ sơ niêm phong: {} | Chữ ký Ed25519: {}",
+        if report.manifest_present { "Có (usbat-vault.json)" } else { "Không có" },
+        match report.manifest_signature_valid {
+            Some(true) => "HỢP LỆ (Verified)",
+            Some(false) => "KHÔNG HỢP LỆ / GIẢ MẠO",
+            None => "Chưa đối chiếu khóa công khai",
+        }
+    );
+    print_threat_findings(&report.findings);
+    println!("  Tóm tắt        : {}", report.summary_vi);
+}
+
+fn run_scan(args: ScanArgs) -> u8 {
+    let verifying_key = match resolve_personal_verifying_key(
+        args.verifying_key_hex.as_deref(),
+        args.key_dir.as_deref(),
+    ) {
+        Ok(k) => k,
+        Err(err) => {
+            emit_simple_error(args.json, &err);
+            return EXIT_POLICY_OR_PREFLIGHT;
+        }
+    };
+
+    let report = match scan_usb(&args.path, verifying_key.as_deref()) {
+        Ok(r) => r,
+        Err(err) => {
+            emit_simple_error(args.json, &format!("Quét USB thất bại: {err}"));
+            return EXIT_ERROR;
+        }
+    };
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialize ScanReport JSON")
+        );
+    } else {
+        print_scan_human(&report);
+    }
+
+    exit_code_for_scan_verdict(report.verdict)
+}
+
+fn print_clean_human(report: &CleanReport) {
+    println!("=== USB An Toàn v{TOOL_VERSION} — Cách ly Mã độc & Khôi phục Tệp bị ẩn (Clean) ===");
+    println!("  Đường dẫn USB     : {}", report.mount_path);
+    println!("  Đã cách ly mã độc : {} mục", report.quarantined_count);
+    println!("  Đã khôi phục ẩn   : {} mục", report.unhidden_count);
+    println!(
+        "  Trạng thái sau dọn: [{}]",
+        scan_verdict_badge(report.post_scan_verdict)
+    );
+    if !report.actions.is_empty() {
+        println!("  Chi tiết hành động ({} mục):", report.actions.len());
+        for (idx, act) in report.actions.iter().enumerate() {
+            let dest = act
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default();
+            println!(
+                "    {:>2}. [{}] {}{}",
+                idx + 1,
+                act.action,
+                act.original_path,
+                dest
+            );
+            println!("        {}", act.detail_vi);
+        }
+    }
+    println!("  Tóm tắt           : {}", report.summary_vi);
+}
+
+fn run_clean(args: CleanArgs) -> u8 {
+    let verifying_key = match resolve_personal_verifying_key(
+        args.verifying_key_hex.as_deref(),
+        args.key_dir.as_deref(),
+    ) {
+        Ok(k) => k,
+        Err(err) => {
+            emit_simple_error(args.json, &err);
+            return EXIT_POLICY_OR_PREFLIGHT;
+        }
+    };
+
+    let report = match clean_usb(&args.path, verifying_key.as_deref()) {
+        Ok(r) => r,
+        Err(err) => {
+            emit_simple_error(args.json, &format!("Cách ly mã độc thất bại: {err}"));
+            return EXIT_ERROR;
+        }
+    };
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialize CleanReport JSON")
+        );
+    } else {
+        print_clean_human(&report);
+    }
+
+    EXIT_OK
+}
+
+fn print_safe_copy_human(report: &SafeCopyReport) {
+    println!("=== USB An Toàn v{TOOL_VERSION} — Chép An Toàn về máy (Safe-Copy CDR) ===");
+    println!("  USB nguồn        : {}", report.source_mount);
+    println!("  Thư mục đích sạch: {}", report.dest_dir);
+    println!(
+        "  Kết quả          : Chép sạch: {} | Tước mã độc Office/CDR: {} | Đã chặn: {}",
+        report.copied_count, report.disarmed_count, report.blocked_count
+    );
+    if !report.items.is_empty() {
+        println!("  Chi tiết tệp ({} mục):", report.items.len());
+        for (idx, item) in report.items.iter().enumerate() {
+            let dest = item
+                .dest_rel
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default();
+            println!(
+                "    {:>2}. [{}] {}{}",
+                idx + 1,
+                item.status,
+                item.source_rel,
+                dest
+            );
+            println!("        {}", item.detail_vi);
+        }
+    }
+    println!("  Tóm tắt          : {}", report.summary_vi);
+}
+
+fn run_safe_copy(args: SafeCopyArgs) -> u8 {
+    let verifying_key = match resolve_personal_verifying_key(None, args.key_dir.as_deref()) {
+        Ok(k) => k,
+        Err(err) => {
+            emit_simple_error(args.json, &err);
+            return EXIT_POLICY_OR_PREFLIGHT;
+        }
+    };
+
+    let options = SafeCopyOptions {
+        cdr_mode: args.cdr.into(),
+        block_pdf_active: !args.allow_pdf_active,
+        verifying_key_hex: verifying_key,
+    };
+
+    let report = match safe_copy_from_usb(&args.usb_path, &args.dest_dir, &options) {
+        Ok(r) => r,
+        Err(err) => {
+            emit_simple_error(args.json, &format!("Chép an toàn từ USB thất bại: {err}"));
+            return EXIT_ERROR;
+        }
+    };
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialize SafeCopyReport JSON")
+        );
+    } else {
+        print_safe_copy_human(&report);
+    }
+
+    EXIT_OK
+}
+
+fn print_selftest_ro_human(report: &HardwareRoTestReport) {
+    println!("=== USB An Toàn v{TOOL_VERSION} — Kiểm thử Chống ghi Phần cứng/HĐH (Read-Only Self-Test) ===");
+    println!("  Đường dẫn USB  : {}", report.mount_path);
+    println!(
+        "  Trạng thái RO  : {}",
+        if report.is_hardware_readonly {
+            "[BẢO VỆ READ-ONLY THỰC SỰ — KHÔNG THỂ GHI]"
+        } else {
+            "[CHO PHÉP GHI (WRITABLE) — KHÔNG CÓ KHÓA CỨNG READ-ONLY]"
+        }
+    );
+    println!("  Chi tiết       : {}", report.detail_vi);
+}
+
+fn run_selftest_ro(args: SelftestRoArgs) -> u8 {
+    if !args.path.exists() {
+        emit_simple_error(
+            args.json,
+            &format!("Đường dẫn '{}' không tồn tại.", args.path.display()),
+        );
+        return EXIT_ERROR;
+    }
+
+    let report = selftest_hardware_ro(&args.path);
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialize HardwareRoTestReport JSON")
+        );
+    } else {
+        print_selftest_ro_human(&report);
+    }
+
+    EXIT_OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,6 +1623,157 @@ mod tests {
         ])
         .expect("audit-verify parse");
         assert!(matches!(cli.command, Commands::AuditVerify(_)));
+    }
+
+    #[test]
+    fn clap_parses_all_v31_personal_subcommands_cleanly() {
+        // 1. seal
+        let cli = Cli::try_parse_from([
+            "usbat-cli",
+            "seal",
+            "/mnt/usb",
+            "--label",
+            "MY_USB",
+            "--key-dir",
+            "/tmp/keys",
+            "--force",
+            "--json",
+        ])
+        .expect("seal parse");
+        match cli.command {
+            Commands::Seal(s) => {
+                assert_eq!(s.path, PathBuf::from("/mnt/usb"));
+                assert_eq!(s.label, "MY_USB");
+                assert_eq!(s.key_dir, Some(PathBuf::from("/tmp/keys")));
+                assert!(s.force);
+                assert!(s.json);
+            }
+            _ => panic!("expected seal"),
+        }
+
+        // seal default label
+        let cli = Cli::try_parse_from(["usbat-cli", "seal", "E:\\"]).expect("seal defaults");
+        match cli.command {
+            Commands::Seal(s) => {
+                assert_eq!(s.label, "USB_ANTOAN");
+                assert!(!s.force);
+                assert!(!s.json);
+                assert!(s.key_dir.is_none());
+            }
+            _ => panic!("expected seal"),
+        }
+
+        // 2. scan
+        let pub_hex = "bb".repeat(32);
+        let cli = Cli::try_parse_from([
+            "usbat-cli",
+            "scan",
+            "/Volumes/USB",
+            "--key-dir",
+            "/tmp/k",
+            "--verifying-key-hex",
+            &pub_hex,
+            "--json",
+        ])
+        .expect("scan parse");
+        match cli.command {
+            Commands::Scan(s) => {
+                assert_eq!(s.path, PathBuf::from("/Volumes/USB"));
+                assert_eq!(s.key_dir, Some(PathBuf::from("/tmp/k")));
+                assert_eq!(s.verifying_key_hex.as_deref(), Some(pub_hex.as_str()));
+                assert!(s.json);
+            }
+            _ => panic!("expected scan"),
+        }
+
+        // 3. clean
+        let cli = Cli::try_parse_from([
+            "usbat-cli",
+            "clean",
+            "/media/user/USB",
+            "--key-dir",
+            "/tmp/k",
+            "--verifying-key-hex",
+            &pub_hex,
+            "--json",
+        ])
+        .expect("clean parse");
+        match cli.command {
+            Commands::Clean(c) => {
+                assert_eq!(c.path, PathBuf::from("/media/user/USB"));
+                assert_eq!(c.key_dir, Some(PathBuf::from("/tmp/k")));
+                assert_eq!(c.verifying_key_hex.as_deref(), Some(pub_hex.as_str()));
+                assert!(c.json);
+            }
+            _ => panic!("expected clean"),
+        }
+
+        // 4. safe-copy (defaults + explicit options)
+        let cli = Cli::try_parse_from(["usbat-cli", "safe-copy", "/mnt/usb", "/tmp/clean_out"])
+            .expect("safe-copy defaults");
+        match cli.command {
+            Commands::SafeCopy(sc) => {
+                assert_eq!(sc.usb_path, PathBuf::from("/mnt/usb"));
+                assert_eq!(sc.dest_dir, PathBuf::from("/tmp/clean_out"));
+                assert_eq!(sc.cdr, CliCdrMode::Office);
+                assert_eq!(CdrMode::from(sc.cdr), CdrMode::OfficeStructuralDisarm);
+                assert!(!sc.allow_pdf_active);
+                assert!(sc.key_dir.is_none());
+                assert!(!sc.json);
+            }
+            _ => panic!("expected safe-copy"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "usbat-cli",
+            "safe-copy",
+            "E:\\",
+            "C:\\Clean",
+            "--cdr",
+            "dangerzone",
+            "--allow-pdf-active",
+            "--key-dir",
+            "C:\\keys",
+            "--json",
+        ])
+        .expect("safe-copy custom");
+        match cli.command {
+            Commands::SafeCopy(sc) => {
+                assert_eq!(sc.cdr, CliCdrMode::Dangerzone);
+                assert_eq!(CdrMode::from(sc.cdr), CdrMode::DangerzoneSubprocess);
+                assert!(sc.allow_pdf_active);
+                assert_eq!(sc.key_dir, Some(PathBuf::from("C:\\keys")));
+                assert!(sc.json);
+            }
+            _ => panic!("expected safe-copy"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "usbat-cli",
+            "safe-copy",
+            "/mnt/usb",
+            "/tmp/out",
+            "--cdr",
+            "none",
+        ])
+        .expect("safe-copy none");
+        match cli.command {
+            Commands::SafeCopy(sc) => {
+                assert_eq!(CdrMode::from(sc.cdr), CdrMode::None);
+            }
+            _ => panic!("expected safe-copy"),
+        }
+
+        // 5. selftest-ro
+        let cli = Cli::try_parse_from(["usbat-cli", "selftest-ro", "/mnt/usb", "--json"])
+            .expect("selftest-ro parse");
+        match cli.command {
+            Commands::SelftestRo(ro) => {
+                assert_eq!(ro.path, PathBuf::from("/mnt/usb"));
+                assert!(ro.json);
+            }
+            _ => panic!("expected selftest-ro"),
+        }
     }
 
     #[test]
@@ -1232,11 +1884,98 @@ mod tests {
     }
 
     #[test]
-    fn verify_status_exit_codes_match_contract() {
+    fn verify_and_scan_exit_codes_match_contract() {
+        assert_eq!(TOOL_VERSION, "3.1.0");
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Pass), 0);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Fail), 2);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Tampered), 3);
+        assert_eq!(exit_code_for_scan_verdict(ScanVerdict::Clean), 0);
+        assert_eq!(exit_code_for_scan_verdict(ScanVerdict::Suspicious), 2);
+        assert_eq!(exit_code_for_scan_verdict(ScanVerdict::Infected), 2);
+        assert_eq!(exit_code_for_scan_verdict(ScanVerdict::Tampered), 3);
         assert_eq!(exit_code_for_core_error(ErrorCode::Err07VolumeLockedByProcess), 5);
         assert_eq!(exit_code_for_core_error(ErrorCode::Err03UnsafeDriveBlocked), 4);
     }
+
+    #[test]
+    fn personal_cli_lifecycle_seal_scan_clean_safecopy_selftest() {
+        let usb_dir = tempdir().expect("usb tempdir");
+        let key_dir = tempdir().expect("key tempdir");
+        let dest_dir = tempdir().expect("dest tempdir");
+
+        fs::write(usb_dir.path().join("BaoCao.txt"), b"Noi dung tai lieu sach")
+            .expect("write clean file");
+
+        // 1. Seal clean USB
+        let seal_code = run_seal(SealArgs {
+            path: usb_dir.path().to_path_buf(),
+            label: "USB_PERSONAL".to_string(),
+            key_dir: Some(key_dir.path().to_path_buf()),
+            force: false,
+            json: true,
+        });
+        assert_eq!(seal_code, EXIT_OK);
+
+        // 2. Scan clean sealed USB -> 0
+        let scan_clean = run_scan(ScanArgs {
+            path: usb_dir.path().to_path_buf(),
+            key_dir: Some(key_dir.path().to_path_buf()),
+            verifying_key_hex: None,
+            json: true,
+        });
+        assert_eq!(scan_clean, EXIT_OK);
+
+        // 3. Drop malicious shortcut + fake executable disguised as PDF
+        let mut fake_lnk = vec![
+            0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+        ];
+        fake_lnk.extend_from_slice(b"cmd.exe /c powershell -enc AAAA");
+        fs::write(usb_dir.path().join("Documents.lnk"), &fake_lnk).expect("write lnk");
+        fs::write(usb_dir.path().join("FakeDoc.pdf"), b"\x7fELFmalicious")
+            .expect("write fake elf");
+
+        // 4. Scan detects infection/tampering (exit 2 or 3)
+        let scan_bad = run_scan(ScanArgs {
+            path: usb_dir.path().to_path_buf(),
+            key_dir: Some(key_dir.path().to_path_buf()),
+            verifying_key_hex: None,
+            json: true,
+        });
+        assert!(scan_bad == EXIT_VERIFY_FAIL || scan_bad == EXIT_TAMPERED);
+
+        // 5. Safe-copy blocks malware and copies only clean file
+        let copy_code = run_safe_copy(SafeCopyArgs {
+            usb_path: usb_dir.path().to_path_buf(),
+            dest_dir: dest_dir.path().to_path_buf(),
+            cdr: CliCdrMode::Office,
+            allow_pdf_active: false,
+            key_dir: Some(key_dir.path().to_path_buf()),
+            json: true,
+        });
+        assert_eq!(copy_code, EXIT_OK);
+        assert!(dest_dir.path().join("BaoCao.txt").is_file());
+        assert!(!dest_dir.path().join("Documents.lnk").exists());
+        assert!(!dest_dir.path().join("FakeDoc.pdf").exists());
+
+        // 6. Clean quarantines threats
+        let clean_code = run_clean(CleanArgs {
+            path: usb_dir.path().to_path_buf(),
+            key_dir: Some(key_dir.path().to_path_buf()),
+            verifying_key_hex: None,
+            json: true,
+        });
+        assert_eq!(clean_code, EXIT_OK);
+        assert!(!usb_dir.path().join("Documents.lnk").exists());
+        assert!(!usb_dir.path().join("FakeDoc.pdf").exists());
+        assert!(usb_dir.path().join("BaoCao.txt").is_file());
+
+        // 7. Selftest-RO runs cleanly on writable dir
+        let ro_code = run_selftest_ro(SelftestRoArgs {
+            path: usb_dir.path().to_path_buf(),
+            json: true,
+        });
+        assert_eq!(ro_code, EXIT_OK);
+    }
 }
+

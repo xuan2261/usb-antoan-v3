@@ -936,10 +936,13 @@ fn err12_invalid_signing_key_and_err14_post_flight_auto_verify_gate() {
 
 #[test]
 fn contract_error_codes_and_root_constants_conformance() {
-    assert_eq!(usbat_core::TOOL_VERSION, "3.0.0");
+    assert_eq!(usbat_core::TOOL_VERSION, "3.1.0");
     assert_eq!(usbat_core::PUBLISHER, "USBAnToan");
     assert_eq!(usbat_core::MANIFEST_FILENAME, "usbat-manifest.json");
     assert_eq!(usbat_core::MANIFEST_SIG_FILENAME, "usbat-manifest.sig");
+    assert_eq!(usbat_core::VAULT_MANIFEST_FILENAME, "usbat-vault.json");
+    assert_eq!(usbat_core::VAULT_SIG_FILENAME, "usbat-vault.sig");
+    assert_eq!(usbat_core::QUARANTINE_DIR_NAME, ".usbat_quarantine");
 
     let all_codes = [
         (ErrorCode::Err01InsufficientPrivilege, "ERR-01"),

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Native Win32 Unicode GUI for USB An Toan v3.0"
+description = "Native Win32 Unicode GUI for USB An Toan v3.1 (Personal Shield, Provisioner and Verifier)"
 
 [[bin]]
 name = "USBAnToan_v3"

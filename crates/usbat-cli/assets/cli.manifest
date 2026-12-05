@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-    version="3.0.0.0"
+    version="3.1.0.0"
     processorArchitecture="amd64"
     name="USBAnToan.CLI"
     type="win32"
   />
-  <description>USB An Toan v3.0 — CLI Provisioner and Verifier</description>
+  <description>USB An Toan v3.1 — Cross-OS Personal Shield, CLI Provisioner and Verifier</description>
 
-  <!-- Run asInvoker so verify, inspect, keygen, and audit-verify work without Admin elevation -->
+  <!-- Run asInvoker so seal, scan, clean, safe-copy, selftest-ro, verify, inspect, keygen, and audit-verify work without Admin elevation -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

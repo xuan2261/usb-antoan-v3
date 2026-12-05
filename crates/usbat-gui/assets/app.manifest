@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-    version="3.0.0.0"
+    version="3.1.0.0"
     processorArchitecture="amd64"
     name="USBAnToan.GUI"
     type="win32"
   />
-  <description>USB An Toan v3.0 — Native Win32 Provisioner and Verifier</description>
+  <description>USB An Toan v3.1 — Native Win32 Personal Shield, Provisioner and Verifier</description>
 
   <!-- Modern Windows 10/11 Visual Styles (Common Controls v6) -->
   <dependency>

@@ -1,14 +1,19 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use usbat_core::model::{
     BusType, CoreError, DriveInfo, FormatMode, ProvisionProfile, ProvisionResult, StageId,
     VerifyReport, VerifyStatus,
 };
 use usbat_core::safety::DriveSafetyVerdict;
+use usbat_core::shield::{ThreatFinding, ThreatKind, ThreatSeverity};
+use usbat_core::vault::{
+    default_personal_key_dir, CleanReport, SafeCopyReport, ScanReport, ScanVerdict, SealReport,
+};
+use usbat_core::TOOL_VERSION;
 
 pub const SECURITY_BOUNDARY_BANNER_VI: &str =
-    "RANH GIỚI BẢO VỆ (TIER-2): Cứng hóa NTFS ACL (Well-Known SIDs) + Khóa Root/$RECYCLE.BIN/SVI + Chữ ký Ed25519 + Tự kiểm định. Không thay thế USB mã hóa phần cứng FIPS 140-3 cho tài liệu MẬT; không chống Local Admin takeown hoặc gắn ngoại tuyến trên Linux/macOS/WinPE.";
+    "USB AN TOÀN v3.1 (CÁ NHÂN & ĐA HĐH): 1-Chạm Niêm phong Ed25519 + Quét/Cách ly mã độc (.lnk, PE/ELF/Mach-O, BiDi, PDF JS) + Chép An Toàn tự tước Office Macro (exFAT/NTFS) + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
 
 pub fn format_bytes_human(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -243,11 +248,14 @@ pub fn resolve_optional_hex_key(input: &str, label: &str) -> Result<Option<Strin
 pub fn format_core_error_dialog(err: &CoreError) -> (String, String) {
     let title = if !err.locking_processes.is_empty() {
         format!(
-            "[{}] Ổ đĩa đang bị tiến trình khác khóa — USB An Toàn v3.0",
+            "[{}] Ổ đĩa đang bị tiến trình khác khóa — USB An Toàn v{TOOL_VERSION}",
             err.code.as_str()
         )
     } else {
-        format!("[{}] Cấp phát USB thất bại — USB An Toàn v3.0", err.code.as_str())
+        format!(
+            "[{}] Cấp phát USB thất bại — USB An Toàn v{TOOL_VERSION}",
+            err.code.as_str()
+        )
     };
 
     let mut body = Vec::new();
@@ -353,10 +361,233 @@ pub fn format_provision_result_text(res: &ProvisionResult) -> String {
     lines.join("\r\n")
 }
 
+// ============================================================================
+// v3.1.0 Personal Cross-OS Shield Formatters & Pure Helpers
+// ============================================================================
+
+pub fn threat_severity_vi(sev: ThreatSeverity) -> &'static str {
+    match sev {
+        ThreatSeverity::Critical => "NGUY HIỂM (CRITICAL)",
+        ThreatSeverity::High => "CAO (HIGH)",
+        ThreatSeverity::Medium => "TRUNG BÌNH (MEDIUM)",
+    }
+}
+
+pub fn threat_kind_vi(kind: ThreatKind) -> &'static str {
+    match kind {
+        ThreatKind::ExecutableBinary => "Tệp thực thi (PE/ELF/Mach-O)",
+        ThreatKind::MaliciousShortcutLnk => "Shortcut độc hại (.lnk)",
+        ThreatKind::DangerousScript => "Kịch bản thực thi nguy hiểm",
+        ThreatKind::BidiFilenameSpoof => "Giả mạo tên tệp Unicode BiDi (RLO)",
+        ThreatKind::DoubleExtensionSpoof => "Giả mạo phần mở rộng kép",
+        ThreatKind::OfficeMacroOrActive => "Office chứa Macro/VBA/OLE/External Link",
+        ThreatKind::PdfActiveContent => "PDF chứa nội dung chủ động (/JS /Launch)",
+        ThreatKind::ZipBombOrEncrypted => "Zip Bomb hoặc tệp nén đặt mật khẩu",
+        ThreatKind::HiddenSuspiciousFile => "Tệp/thư mục bị ẩn đáng ngờ",
+        ThreatKind::InjectedUnauthorizedFile => "Tệp lạ chèn ngoài niêm phong",
+        ThreatKind::ModifiedOrRansomwareFile => "Tệp bị sửa đổi sai lệch SHA-256",
+        ThreatKind::DeletedSealedFile => "Tệp đã niêm phong bị xóa mất",
+        ThreatKind::TamperedVaultManifest => "Hồ sơ/chữ ký niêm phong bị giả mạo",
+    }
+}
+
+pub fn scan_verdict_vi(verdict: ScanVerdict) -> &'static str {
+    match verdict {
+        ScanVerdict::Clean => "SẠCH (CLEAN)",
+        ScanVerdict::Suspicious => "NGHI NGỜ (SUSPICIOUS)",
+        ScanVerdict::Infected => "NHIỄM MÃ ĐỘC (INFECTED)",
+        ScanVerdict::Tampered => "BỊ XÂM PHẠM / GIẢ MẠO (TAMPERED)",
+    }
+}
+
+fn append_threat_lines(lines: &mut Vec<String>, findings: &[ThreatFinding]) {
+    if findings.is_empty() {
+        return;
+    }
+    lines.push(format!("Danh sách mối đe dọa ({} mục):", findings.len()));
+    for (idx, f) in findings.iter().enumerate() {
+        let magic = f
+            .detected_magic
+            .as_deref()
+            .map(|m| format!(" [Magic: {m}]"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  {}. [{}] {} — {}{}",
+            idx + 1,
+            threat_severity_vi(f.severity),
+            threat_kind_vi(f.kind),
+            f.relative_path,
+            magic
+        ));
+        lines.push(format!("     Chi tiết: {}", f.detail_vi));
+    }
+}
+
+/// Formats a Personal Seal report for log panel and completion popup.
+pub fn format_seal_report_text(report: &SealReport) -> String {
+    let mut lines = Vec::new();
+    if report.sealed {
+        lines.push(format!(
+            "=== NIÊM PHONG USB THÀNH CÔNG ({}) ===",
+            report.mount_path
+        ));
+    } else {
+        lines.push(format!(
+            "=== TỪ CHỐI NIÊM PHONG — PHÁT HIỆN MỐI ĐE DỌA ({}) ===",
+            report.mount_path
+        ));
+    }
+    lines.push(format!("Số tệp niêm phong: {} tệp", report.files_sealed));
+    lines.push(format!(
+        "Tổng dung lượng  : {}",
+        format_bytes_human(report.total_bytes)
+    ));
+    lines.push(format!("Khóa công khai   : {}", report.verifying_key_hex));
+    if !report.manifest_sha256.is_empty() {
+        lines.push(format!("Manifest SHA-256 : {}", report.manifest_sha256));
+    }
+    append_threat_lines(&mut lines, &report.threats_found);
+    lines.push(format!("Tóm tắt          : {}", report.summary_vi));
+    lines.join("\r\n")
+}
+
+/// Formats a Personal Scan report for log panel and popup dialog.
+pub fn format_scan_report_text(report: &ScanReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "=== KẾT QUẢ QUÉT MÃ ĐỘC & NIÊM PHONG ({}) — {} ===",
+        report.mount_path,
+        scan_verdict_vi(report.verdict)
+    ));
+    lines.push(format!(
+        "Thời điểm UTC    : {} | Phiên bản: {}",
+        report.scanned_at_utc, report.tool_version
+    ));
+    lines.push(format!(
+        "Tổng tệp đã quét : {} tệp",
+        report.total_files_scanned
+    ));
+    lines.push(format!(
+        "Hồ sơ niêm phong : {} | Chữ ký Ed25519: {}",
+        if report.manifest_present {
+            "Có (usbat-vault.json)"
+        } else {
+            "Không có"
+        },
+        match report.manifest_signature_valid {
+            Some(true) => "HỢP LỆ (Verified)",
+            Some(false) => "KHÔNG HỢP LỆ / GIẢ MẠO",
+            None => "Chưa đối chiếu khóa công khai",
+        }
+    ));
+    append_threat_lines(&mut lines, &report.findings);
+    lines.push(format!("Tóm tắt          : {}", report.summary_vi));
+    lines.join("\r\n")
+}
+
+/// Formats a Personal Clean (Quarantine & Unhide) report for log panel and popup dialog.
+pub fn format_clean_report_text(report: &CleanReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "=== KẾT QUẢ CÁCH LY MÃ ĐỘC & KHÔI PHỤC ({}) ===",
+        report.mount_path
+    ));
+    lines.push(format!("Đã cách ly mã độc: {} mục", report.quarantined_count));
+    lines.push(format!("Đã khôi phục ẩn  : {} mục", report.unhidden_count));
+    lines.push(format!(
+        "Trạng thái sau quét: {}",
+        scan_verdict_vi(report.post_scan_verdict)
+    ));
+    if !report.actions.is_empty() {
+        lines.push(format!("Chi tiết xử lý ({} mục):", report.actions.len()));
+        for (idx, act) in report.actions.iter().enumerate() {
+            let dest = act
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  {}. [{}] {}{}",
+                idx + 1,
+                act.action,
+                act.original_path,
+                dest
+            ));
+            lines.push(format!("     {}", act.detail_vi));
+        }
+    }
+    lines.push(format!("Tóm tắt          : {}", report.summary_vi));
+    lines.join("\r\n")
+}
+
+/// Formats a Personal Safe-Copy (CDR) report for log panel and popup dialog.
+pub fn format_safe_copy_report_text(report: &SafeCopyReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "=== KẾT QUẢ CHÉP AN TOÀN VỀ MÁY (SAFE-COPY CDR) ==="
+    ));
+    lines.push(format!("USB nguồn        : {}", report.source_mount));
+    lines.push(format!("Thư mục đích sạch: {}", report.dest_dir));
+    lines.push(format!(
+        "Thống kê         : Chép sạch: {} | Tước mã độc Office: {} | Đã chặn: {}",
+        report.copied_count, report.disarmed_count, report.blocked_count
+    ));
+    if !report.items.is_empty() {
+        lines.push(format!("Chi tiết tệp ({} mục):", report.items.len()));
+        for (idx, item) in report.items.iter().enumerate() {
+            let dest = item
+                .dest_rel
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  {}. [{}] {}{}",
+                idx + 1,
+                item.status,
+                item.source_rel,
+                dest
+            ));
+            lines.push(format!("     {}", item.detail_vi));
+        }
+    }
+    lines.push(format!("Tóm tắt          : {}", report.summary_vi));
+    lines.join("\r\n")
+}
+
+/// Builds the safe-copy destination path `%USERPROFILE%\Desktop\USBAnToan_Clean_<YYYYMMDD_HHMMSS>`.
+pub fn build_safe_copy_dest_dir(user_profile: &Path, timestamp: &str) -> PathBuf {
+    user_profile
+        .join("Desktop")
+        .join(format!("USBAnToan_Clean_{timestamp}"))
+}
+
+/// Resolves the Ed25519 verifying key from an explicit GUI input (hex or file path),
+/// falling back to `<key_dir>/personal.pub` (or `default_personal_key_dir()/personal.pub`) if present.
+pub fn resolve_personal_verifying_key(
+    explicit_input: &str,
+    key_dir: Option<&Path>,
+) -> Result<Option<String>, String> {
+    if let Some(explicit) = resolve_optional_hex_key(explicit_input, "Khóa kiểm định Ed25519")? {
+        return Ok(Some(explicit));
+    }
+    let dir = key_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(default_personal_key_dir);
+    let pub_path = dir.join("personal.pub");
+    if pub_path.is_file() {
+        return resolve_optional_hex_key(
+            &pub_path.to_string_lossy(),
+            "Khóa công khai cá nhân Ed25519",
+        );
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use usbat_core::model::{ErrorCode, LockingProcess, VerifyCheckItem};
+    use usbat_core::vault::{CleanAction, SafeCopyItem};
 
     fn sample_drive() -> DriveInfo {
         DriveInfo {
@@ -428,7 +659,7 @@ mod tests {
         };
         let (title, body) = format_core_error_dialog(&err);
         assert!(title.contains("ERR-07"));
-        assert!(title.contains("USB An Toàn v3.0"));
+        assert!(title.contains(&format!("USB An Toàn v{TOOL_VERSION}")));
         assert!(body.contains("4120"));
         assert!(body.contains("WINWORD.EXE"));
         assert!(body.contains("8824"));
@@ -441,7 +672,7 @@ mod tests {
             drive_letter: 'E',
             status: VerifyStatus::Tampered,
             checked_at_utc: "2026-12-05T10:00:00Z".to_string(),
-            tool_version: "3.0.0".to_string(),
+            tool_version: TOOL_VERSION.to_string(),
             data_dir_detected: Some("DATA_ABCD1234".to_string()),
             manifest_verified: Some(false),
             checks: vec![
@@ -477,4 +708,196 @@ mod tests {
         );
         assert!(resolve_optional_hex_key("1234", "key").is_err());
     }
+
+    #[test]
+    fn seal_report_formats_sealed_and_refused_states() {
+        let ok_report = SealReport {
+            mount_path: "E:\\".to_string(),
+            files_sealed: 14,
+            total_bytes: 2_097_152,
+            verifying_key_hex: "aa".repeat(32),
+            manifest_sha256: "bb".repeat(32),
+            threats_found: vec![],
+            sealed: true,
+            summary_vi: "Đã niêm phong 14 tệp thành công.".to_string(),
+        };
+        let ok_txt = format_seal_report_text(&ok_report);
+        assert!(ok_txt.contains("NIÊM PHONG USB THÀNH CÔNG"));
+        assert!(ok_txt.contains("14 tệp"));
+        assert!(ok_txt.contains("2.0 MiB"));
+
+        let blocked_report = SealReport {
+            mount_path: "E:\\".to_string(),
+            files_sealed: 0,
+            total_bytes: 0,
+            verifying_key_hex: "aa".repeat(32),
+            manifest_sha256: String::new(),
+            threats_found: vec![ThreatFinding {
+                relative_path: "HopDong.pdf".to_string(),
+                kind: ThreatKind::ExecutableBinary,
+                severity: ThreatSeverity::Critical,
+                detail_vi: "Phát hiện tệp thực thi PE giả danh PDF.".to_string(),
+                detected_magic: Some("PE/Windows".to_string()),
+                quarantine_recommended: true,
+                disarmable_ooxml: false,
+            }],
+            sealed: false,
+            summary_vi: "Từ chối niêm phong vì có mã độc.".to_string(),
+        };
+        let blocked_txt = format_seal_report_text(&blocked_report);
+        assert!(blocked_txt.contains("TỪ CHỐI NIÊM PHONG"));
+        assert!(blocked_txt.contains("HopDong.pdf"));
+        assert!(blocked_txt.contains("PE/Windows"));
+        assert!(blocked_txt.contains("CRITICAL"));
+    }
+
+    #[test]
+    fn scan_report_formats_clean_and_infected_findings() {
+        let clean = ScanReport {
+            mount_path: "F:\\".to_string(),
+            verdict: ScanVerdict::Clean,
+            scanned_at_utc: "2026-12-05T12:00:00Z".to_string(),
+            tool_version: TOOL_VERSION.to_string(),
+            total_files_scanned: 8,
+            manifest_present: true,
+            manifest_signature_valid: Some(true),
+            findings: vec![],
+            summary_vi: "USB hoàn toàn sạch và nguyên vẹn.".to_string(),
+        };
+        let clean_txt = format_scan_report_text(&clean);
+        assert!(clean_txt.contains("SẠCH (CLEAN)"));
+        assert!(clean_txt.contains("HỢP LỆ (Verified)"));
+        assert!(clean_txt.contains("8 tệp"));
+
+        let infected = ScanReport {
+            mount_path: "F:\\".to_string(),
+            verdict: ScanVerdict::Infected,
+            scanned_at_utc: "2026-12-05T12:05:00Z".to_string(),
+            tool_version: TOOL_VERSION.to_string(),
+            total_files_scanned: 10,
+            manifest_present: true,
+            manifest_signature_valid: Some(true),
+            findings: vec![ThreatFinding {
+                relative_path: "TaiLieu.lnk".to_string(),
+                kind: ThreatKind::MaliciousShortcutLnk,
+                severity: ThreatSeverity::Critical,
+                detail_vi: "Shortcut gọi cmd.exe / powershell.".to_string(),
+                detected_magic: Some("Windows LNK".to_string()),
+                quarantine_recommended: true,
+                disarmable_ooxml: false,
+            }],
+            summary_vi: "Phát hiện 1 mã độc nguy hiểm.".to_string(),
+        };
+        let inf_txt = format_scan_report_text(&infected);
+        assert!(inf_txt.contains("NHIỄM MÃ ĐỘC (INFECTED)"));
+        assert!(inf_txt.contains("TaiLieu.lnk"));
+        assert!(inf_txt.contains("Shortcut độc hại (.lnk)"));
+    }
+
+    #[test]
+    fn clean_report_formats_quarantine_and_unhide_summary() {
+        let report = CleanReport {
+            mount_path: "E:\\".to_string(),
+            quarantined_count: 2,
+            unhidden_count: 1,
+            actions: vec![
+                CleanAction {
+                    original_path: "Folder.lnk".to_string(),
+                    action: "QUARANTINED".to_string(),
+                    destination: Some(".usbat_quarantine/20261205/abc_Folder.quarantined".to_string()),
+                    detail_vi: "Đã chuyển shortcut độc hại vào khu cách ly.".to_string(),
+                },
+                CleanAction {
+                    original_path: "BaoCao".to_string(),
+                    action: "UNHIDDEN".to_string(),
+                    destination: None,
+                    detail_vi: "Đã gỡ thuộc tính ẩn do virus shortcut đặt.".to_string(),
+                },
+            ],
+            post_scan_verdict: ScanVerdict::Clean,
+            summary_vi: "Đã cách ly 2 mối đe dọa và khôi phục 1 thư mục.".to_string(),
+        };
+        let txt = format_clean_report_text(&report);
+        assert!(txt.contains("Đã cách ly mã độc: 2 mục"));
+        assert!(txt.contains("Đã khôi phục ẩn  : 1 mục"));
+        assert!(txt.contains("[QUARANTINED] Folder.lnk"));
+        assert!(txt.contains("[UNHIDDEN] BaoCao"));
+        assert!(txt.contains("SẠCH (CLEAN)"));
+    }
+
+    #[test]
+    fn safe_copy_report_and_dest_dir_format_cleanly() {
+        let dest = build_safe_copy_dest_dir(Path::new("/home/user"), "20261205_143000");
+        assert_eq!(
+            dest,
+            PathBuf::from("/home/user")
+                .join("Desktop")
+                .join("USBAnToan_Clean_20261205_143000")
+        );
+
+        let report = SafeCopyReport {
+            source_mount: "E:\\".to_string(),
+            dest_dir: r"C:\Users\User\Desktop\USBAnToan_Clean_20261205_143000".to_string(),
+            copied_count: 3,
+            disarmed_count: 1,
+            blocked_count: 2,
+            items: vec![
+                SafeCopyItem {
+                    source_rel: "KeHoach.docm".to_string(),
+                    dest_rel: Some("KeHoach.docx".to_string()),
+                    status: "DISARMED_OFFICE".to_string(),
+                    detail_vi: "Đã tước vbaProject.bin và chuyển sang .docx sạch.".to_string(),
+                },
+                SafeCopyItem {
+                    source_rel: "Virus.lnk".to_string(),
+                    dest_rel: None,
+                    status: "BLOCKED".to_string(),
+                    detail_vi: "Chặn tuyệt đối shortcut .lnk.".to_string(),
+                },
+            ],
+            summary_vi: "Chép an toàn hoàn tất: 3 sạch, 1 đã tước macro, 2 bị chặn.".to_string(),
+        };
+        let txt = format_safe_copy_report_text(&report);
+        assert!(txt.contains("Chép sạch: 3 | Tước mã độc Office: 1 | Đã chặn: 2"));
+        assert!(txt.contains("[DISARMED_OFFICE] KeHoach.docm -> KeHoach.docx"));
+        assert!(txt.contains("[BLOCKED] Virus.lnk"));
+    }
+
+    #[test]
+    fn resolve_personal_verifying_key_falls_back_to_key_dir() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "usbat_gui_fmt_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).expect("create temp key dir");
+
+        // No personal.pub yet -> Ok(None)
+        assert_eq!(
+            resolve_personal_verifying_key("", Some(&test_dir)).unwrap(),
+            None
+        );
+
+        // Write valid personal.pub -> auto-loaded
+        let pub_hex = "cd".repeat(32);
+        fs::write(test_dir.join("personal.pub"), format!("{pub_hex}\n")).expect("write pub");
+        assert_eq!(
+            resolve_personal_verifying_key("   ", Some(&test_dir))
+                .unwrap()
+                .as_deref(),
+            Some(pub_hex.as_str())
+        );
+
+        // Explicit key overrides personal.pub
+        let explicit_hex = "ef".repeat(32);
+        assert_eq!(
+            resolve_personal_verifying_key(&explicit_hex, Some(&test_dir))
+                .unwrap()
+                .as_deref(),
+            Some(explicit_hex.as_str())
+        );
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
 }
+
