@@ -1,0 +1,23 @@
+[package]
+name = "usbat-gui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Native Win32 Unicode GUI for USB An Toan v3.0"
+
+[[bin]]
+name = "USBAnToan_v3"
+path = "src/main.rs"
+
+[dependencies]
+usbat-core = { path = "../usbat-core" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }

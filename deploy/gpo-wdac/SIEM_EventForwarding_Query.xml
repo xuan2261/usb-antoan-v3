@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  USB An Toan v3.0 — Windows Event Forwarding (WEF) & SIEM Subscription Query
+  Captures:
+    1. USBAnToan provisioning, verification, tamper, and baseline lifecycle events.
+    2. Windows AppLocker block/audit events (EXE/DLL, MSI/Script, Packaged App).
+    3. WDAC / CodeIntegrity block/audit/refresh/error events (including Script Enforcement).
+    4. Microsoft Defender ASR USB & Office Macro block/audit events + Defender config tampering.
+    5. BitLocker To Go & PnP Removable Device correlation events.
+
+  Import on Windows Event Collector (WEC) server (air-gapped):
+    wecutil cs SIEM_EventForwarding_Query.xml
+
+  Notes for SIEM collectors (Wazuh / Splunk / QRadar / Elastic Winlogbeat):
+    Extract the inner <QueryList> block directly for Event Viewer Custom Views or agent XML queries.
+-->
+<Subscription xmlns="http://schemas.microsoft.com/2006/03/windows/events/subscription">
+  <SubscriptionId>USBAnToan-v3-SecurityTelemetry</SubscriptionId>
+  <SubscriptionType>SourceInitiated</SubscriptionType>
+  <Description>USB An Toan v3.0.0 — Provision/Verify Audit, AppLocker, WDAC, and Defender ASR USB/Macro Block Events</Description>
+  <Enabled>true</Enabled>
+  <Uri>http://schemas.microsoft.com/wbem/wsman/1/windows/EventLog</Uri>
+  <ConfigurationMode>Custom</ConfigurationMode>
+  <Delivery Mode="Push">
+    <Batching>
+      <MaxItems>25</MaxItems>
+      <MaxLatencyTime>60000</MaxLatencyTime>
+    </Batching>
+    <PushSettings>
+      <Heartbeat Interval="900000" />
+    </PushSettings>
+  </Delivery>
+  <Query>
+    <![CDATA[
+<QueryList>
+  <Query Id="0" Path="Application">
+    <!-- 1. USB An Toan v3.0 Provisioning / Verify / Tamper / Baseline Events -->
+    <Select Path="Application">*[System[Provider[@Name='USBAnToan']]]</Select>
+
+    <!-- 2. Windows AppLocker: EXE & DLL Audit (8003) and Enforce Block (8004) -->
+    <Select Path="Microsoft-Windows-AppLocker/EXE and DLL">*[System[(EventID=8003 or EventID=8004)]]</Select>
+
+    <!-- 3. Windows AppLocker & WDAC Script Enforcement: MSI/Script Audit (8006, 8028, 8037) and Block (8007, 8029, 8038) -->
+    <Select Path="Microsoft-Windows-AppLocker/MSI and Script">*[System[(EventID=8006 or EventID=8007 or EventID=8028 or EventID=8029 or EventID=8037 or EventID=8038)]]</Select>
+
+    <!-- 4. Windows AppLocker: Packaged App Audit (8021) and Block (8022) -->
+    <Select Path="Microsoft-Windows-AppLocker/Packaged app-Execution">*[System[(EventID=8021 or EventID=8022)]]</Select>
+
+    <!-- 5. WDAC / CodeIntegrity: Audit Block (3076), Enforce Block (3077), Signer Info (3089), Refresh (3099), Error (3104) -->
+    <Select Path="Microsoft-Windows-CodeIntegrity/Operational">*[System[(EventID=3076 or EventID=3077 or EventID=3089 or EventID=3099 or EventID=3104)]]</Select>
+
+    <!-- 6. Microsoft Defender ASR USB/Macro Block (1121, 1126), Audit (1122, 1125), Malware (1116, 1117), Config Tamper (5007) -->
+    <Select Path="Microsoft-Windows-Windows Defender/Operational">*[System[(EventID=1116 or EventID=1117 or EventID=1121 or EventID=1122 or EventID=1125 or EventID=1126 or EventID=5007)]]</Select>
+
+    <!-- 7. BitLocker To Go Encryption & Recovery Events (775, 778, 813, 846) -->
+    <Select Path="Microsoft-Windows-BitLocker/BitLocker Management">*[System[(EventID=775 or EventID=778 or EventID=813 or EventID=846)]]</Select>
+
+    <!-- 8. Security Audit: External Device Recognized (6416) for USB VID/PID correlation -->
+    <Select Path="Security">*[System[(EventID=6416)]]</Select>
+  </Query>
+</QueryList>
+    ]]>
+  </Query>
+  <ReadExistingEvents>false</ReadExistingEvents>
+  <TransportName>HTTP</TransportName>
+  <ContentFormat>RenderedText</ContentFormat>
+  <Locale Language="en-US" />
+  <LogFile>ForwardedEvents</LogFile>
+  <AllowedSourceNonDomainComputers />
+  <!-- Restrict to Domain Computers (DD) in Active Directory deployments -->
+  <AllowedSourceDomainComputers>O:NSG:NSD:(A;;GA;;;DD)</AllowedSourceDomainComputers>
+</Subscription>

@@ -1,0 +1,436 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  USB An Toan v3.0 — Air-Gapped Endpoint AppLocker Baseline Policy
+  Closes STR-T2: Blocks execution of binaries, DLLs, scripts, and installers
+  from Removable Media (%REMOVABLE%) and DATA_* USB folders while allowing
+  Windows OS binaries and Internal-PKI-signed USBAnToan tools in %PROGRAMFILES%.
+
+  Deployment (Offline / GPO):
+    - Recommended rollout: Import in AuditOnly mode first (via Apply-USBAnToan-Baseline.ps1 -Mode Audit),
+      review Microsoft-Windows-AppLocker/* event logs for 7-14 days, then switch to -Mode Enforce.
+    - Replace PublisherName "CN=USBAnToan Code Signing" (or pass -SignerSubject to
+      Apply-USBAnToan-Baseline.ps1) with your organization's exact Internal PKI Code Signing
+      certificate Subject DN before enforcing in production.
+    - Note: Enabling Dll RuleCollection adds per-DLL verification overhead on older workstations;
+      test on representative Windows 10 LTSC / Windows 11 hardware before enabling Dll enforcement.
+-->
+<AppLockerPolicy Version="1">
+
+  <!-- ===================================================================== -->
+  <!-- 1. EXECUTABLE RULES (.exe, .com, .scr)                                -->
+  <!-- ===================================================================== -->
+  <RuleCollection Type="Exe" EnforcementMode="Enabled">
+    <!-- Explicit Deny (evaluated BEFORE any Allow rule): Block ALL executables on Removable Media -->
+    <FilePathRule
+      Id="5c6f9df3-536d-4f8a-a391-b6567b2619bf"
+      Name="[USBAT-DENY] Block all executables on Removable Media"
+      Description="Closes STR-T2: Prevents execution of .exe/.com/.scr from any Removable Media (%REMOVABLE%), including by local Administrators."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="%REMOVABLE%\*" />
+      </Conditions>
+    </FilePathRule>
+
+    <!-- Explicit Deny: Block .exe/.scr/.com inside DATA_* folders even on Fixed-disk USB SSDs/HDDs -->
+    <FilePathRule
+      Id="77f562cb-917a-4ad0-a660-df9c4df4930d"
+      Name="[USBAT-DENY] Block .exe inside USB DATA_* directories"
+      Description="Defense-in-depth for external USB drives reporting Fixed media bit: blocks .exe execution from any DATA_* directory."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="*\DATA_*\*.exe" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="fa6093bb-0799-4eb6-b028-b8a33e593170"
+      Name="[USBAT-DENY] Block .scr screensaver executables inside non-system paths"
+      Description="Blocks .scr PE execution from Removable Media and USB DATA_* directories."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="*\DATA_*\*.scr" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="404ca24c-71b6-4f1d-b407-4dd29e8f80f6"
+      Name="[USBAT-DENY] Block .scr on Removable Media"
+      Description="Explicitly blocks .scr binaries on %REMOVABLE%."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="%REMOVABLE%\*.scr" />
+      </Conditions>
+    </FilePathRule>
+
+    <!-- Explicit Allow: Signed USB An Toan v3.0 executables (Publisher rule) -->
+    <FilePublisherRule
+      Id="d2508222-e8cc-4692-a60e-249ce3c31618"
+      Name="[USBAT-ALLOW] Signed USB An Toan v3.0 executables"
+      Description="Allows Internal-PKI-signed USBAnToan_v3.exe and usbat-cli.exe published by USBAnToan (v3.0.0.0+)."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePublisherCondition
+          PublisherName="CN=USBAnToan Code Signing"
+          ProductName="USB An Toan v3.0"
+          BinaryName="*">
+          <BinaryVersionRange LowSection="3.0.0.0" HighSection="*" />
+        </FilePublisherCondition>
+      </Conditions>
+    </FilePublisherRule>
+
+    <!-- Explicit Allow: Installed USBAnToan application directory under Program Files (x64) -->
+    <FilePathRule
+      Id="bca8da34-0fa8-4aa7-9c23-4d1bcbcbfcee"
+      Name="[USBAT-ALLOW] USB An Toan installation path in Program Files"
+      Description="Allows execution from admin-protected %PROGRAMFILES%\USBAnToan\ directory."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePathCondition Path="%PROGRAMFILES%\USBAnToan\*" />
+      </Conditions>
+    </FilePathRule>
+
+    <!-- Default Allow: Program Files (admin-protected) -->
+    <FilePathRule
+      Id="921cc481-6e17-4653-8f75-050b80acca20"
+      Name="(Default Rule) All files located in the Program Files folder"
+      Description="Allows members of the Everyone group to run applications that are located in the Program Files folder."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePathCondition Path="%PROGRAMFILES%\*" />
+      </Conditions>
+    </FilePathRule>
+
+    <!-- Default Allow: Windows directory hardened with standard writable-path exceptions -->
+    <FilePathRule
+      Id="a61c8b2c-a319-4cd0-9690-d2177cad7b51"
+      Name="(Hardened Default Rule) All files located in the Windows folder"
+      Description="Allows Everyone to run Windows OS binaries while excluding user-writable bypass subdirectories."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePathCondition Path="%WINDIR%\*" />
+      </Conditions>
+      <Exceptions>
+        <FilePathCondition Path="%WINDIR%\Temp\*" />
+        <FilePathCondition Path="%WINDIR%\Tasks\*" />
+        <FilePathCondition Path="%SYSTEM32%\Tasks\*" />
+        <FilePathCondition Path="%SYSTEM32%\spool\drivers\color\*" />
+        <FilePathCondition Path="%SYSTEM32%\Microsoft\Crypto\RSA\MachineKeys\*" />
+        <FilePathCondition Path="%WINDIR%\tracing\*" />
+      </Exceptions>
+    </FilePathRule>
+
+    <!-- Hardened Admin Rule: Restrict Builtin Administrators to %OSDRIVE% (NOT * — prevents accidental USB exec) -->
+    <FilePathRule
+      Id="fd686d83-a829-4351-8ff4-27c7de5755d2"
+      Name="(Hardened Admin Rule) Administrators allowed on OS drive only"
+      Description="Allows Builtin Administrators to run executables on %OSDRIVE% only; non-system/removable drives remain blocked."
+      UserOrGroupSid="S-1-5-32-544"
+      Action="Allow">
+      <Conditions>
+        <FilePathCondition Path="%OSDRIVE%\*" />
+      </Conditions>
+    </FilePathRule>
+  </RuleCollection>
+
+  <!-- ===================================================================== -->
+  <!-- 2. DLL RULES (.dll, .ocx)                                             -->
+  <!-- ===================================================================== -->
+  <RuleCollection Type="Dll" EnforcementMode="Enabled">
+    <FilePathRule
+      Id="1f358078-78d9-4223-8b52-efe301752064"
+      Name="[USBAT-DENY] Block DLL/OCX loading from Removable Media"
+      Description="Prevents DLL sideloading and rundll32/regsvr32 execution of .dll/.ocx payloads from Removable Media."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="%REMOVABLE%\*" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="e80c82d7-4e1b-475d-8e32-11b54db06a97"
+      Name="[USBAT-DENY] Block .dll loading from USB DATA_* directories"
+      Description="Blocks .dll loading from DATA_* folders even on Fixed-disk USB drives."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="*\DATA_*\*.dll" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePublisherRule
+      Id="9303c6ff-8599-49c2-b51c-171471dffb02"
+      Name="[USBAT-ALLOW] Signed USBAnToan DLLs"
+      Description="Allows Internal-PKI-signed USBAnToan libraries if any are introduced in future versions."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePublisherCondition
+          PublisherName="CN=USBAnToan Code Signing"
+          ProductName="*"
+          BinaryName="*">
+          <BinaryVersionRange LowSection="3.0.0.0" HighSection="*" />
+        </FilePublisherCondition>
+      </Conditions>
+    </FilePublisherRule>
+
+    <FilePathRule
+      Id="bac4b0bf-6f1b-40e8-8627-8545fa89c8b6"
+      Name="(Default Rule) All DLLs in Microsoft Windows"
+      Description="Allows Everyone to load OS DLLs under %WINDIR% excluding user-writable paths."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePathCondition Path="%WINDIR%\*" />
+      </Conditions>
+      <Exceptions>
+        <FilePathCondition Path="%WINDIR%\Temp\*" />
+        <FilePathCondition Path="%WINDIR%\Tasks\*" />
+        <FilePathCondition Path="%SYSTEM32%\Tasks\*" />
+        <FilePathCondition Path="%SYSTEM32%\spool\drivers\color\*" />
+      </Exceptions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="3737732c-99b7-41d4-9037-9cddfb0de0d0"
+      Name="(Default Rule) All DLLs in Program Files"
+      Description="Allows Everyone to load application DLLs installed in %PROGRAMFILES%."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePathCondition Path="%PROGRAMFILES%\*" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="fe64f59f-6fca-45e5-a731-0f6715327c38"
+      Name="(Hardened Admin Rule) Administrators DLLs on OS drive only"
+      Description="Allows Builtin Administrators to load DLLs from %OSDRIVE% only."
+      UserOrGroupSid="S-1-5-32-544"
+      Action="Allow">
+      <Conditions>
+        <FilePathCondition Path="%OSDRIVE%\*" />
+      </Conditions>
+    </FilePathRule>
+  </RuleCollection>
+
+  <!-- ===================================================================== -->
+  <!-- 3. SCRIPT RULES (.ps1, .bat, .cmd, .vbs, .js)                         -->
+  <!-- ===================================================================== -->
+  <RuleCollection Type="Script" EnforcementMode="Enabled">
+    <FilePathRule
+      Id="6916f5c9-2de4-4e6e-ada5-b2f2a5940036"
+      Name="[USBAT-DENY] Block all scripts on Removable Media"
+      Description="Closes STR-T2: Blocks .ps1, .bat, .cmd, .vbs, .js execution directly from Removable Media (%REMOVABLE%)."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="%REMOVABLE%\*" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="0f5961dc-78e6-4d02-968f-e37ce462885e"
+      Name="[USBAT-DENY] Block .ps1 scripts in DATA_* folders"
+      Description="Blocks PowerShell scripts in DATA_* across Removable and Fixed USB drives."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="*\DATA_*\*.ps1" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="25cda77e-e100-4607-bbfe-78eae04b4596"
+      Name="[USBAT-DENY] Block .bat scripts in DATA_* folders"
+      Description="Blocks batch scripts in DATA_* across Removable and Fixed USB drives."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="*\DATA_*\*.bat" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="c65eb562-8418-42cb-9158-6167eed16175"
+      Name="[USBAT-DENY] Block .cmd scripts in DATA_* folders"
+      Description="Blocks command scripts in DATA_* across Removable and Fixed USB drives."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="*\DATA_*\*.cmd" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="2c05cb2d-cef9-4674-b844-ebd80ff09a94"
+      Name="[USBAT-DENY] Block .vbs scripts in DATA_* folders"
+      Description="Blocks VBScript payloads in DATA_* across Removable and Fixed USB drives."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="*\DATA_*\*.vbs" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="efd47160-5ea4-4e59-9778-2edf99d080c9"
+      Name="[USBAT-DENY] Block .js scripts in DATA_* folders"
+      Description="Blocks JScript payloads in DATA_* across Removable and Fixed USB drives."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="*\DATA_*\*.js" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePublisherRule
+      Id="6b3ef050-fca7-4f9d-8542-a8f5e6f37ed7"
+      Name="[USBAT-ALLOW] Signed USBAnToan administrative scripts"
+      Description="Allows Internal-PKI-signed USBAnToan PowerShell/deployment scripts."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePublisherCondition
+          PublisherName="CN=USBAnToan Code Signing"
+          ProductName="*"
+          BinaryName="*">
+          <BinaryVersionRange LowSection="*" HighSection="*" />
+        </FilePublisherCondition>
+      </Conditions>
+    </FilePublisherRule>
+
+    <FilePathRule
+      Id="06dce67b-934c-454f-a263-2515c8796a5d"
+      Name="(Default Rule) All scripts located in the Program Files folder"
+      Description="Allows Everyone to run scripts installed in %PROGRAMFILES%."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePathCondition Path="%PROGRAMFILES%\*" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="9428c672-5fc3-47f4-808a-a0011f36dd2c"
+      Name="(Hardened Default Rule) All scripts located in the Windows folder"
+      Description="Allows Everyone to run Windows OS scripts excluding user-writable paths."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePathCondition Path="%WINDIR%\*" />
+      </Conditions>
+      <Exceptions>
+        <FilePathCondition Path="%WINDIR%\Temp\*" />
+        <FilePathCondition Path="%WINDIR%\Tasks\*" />
+        <FilePathCondition Path="%SYSTEM32%\Tasks\*" />
+      </Exceptions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="ed97d0cb-15ff-430f-b82c-8d7832957725"
+      Name="(Hardened Admin Rule) Administrators scripts on OS drive only"
+      Description="Allows Builtin Administrators to run scripts on %OSDRIVE% only."
+      UserOrGroupSid="S-1-5-32-544"
+      Action="Allow">
+      <Conditions>
+        <FilePathCondition Path="%OSDRIVE%\*" />
+      </Conditions>
+    </FilePathRule>
+  </RuleCollection>
+
+  <!-- ===================================================================== -->
+  <!-- 4. WINDOWS INSTALLER RULES (.msi, .msp, .mst)                         -->
+  <!-- ===================================================================== -->
+  <RuleCollection Type="Msi" EnforcementMode="Enabled">
+    <FilePathRule
+      Id="e5bbc3ab-df7a-4be6-b8ba-dd2040534539"
+      Name="[USBAT-DENY] Block MSI/MSP installers on Removable Media"
+      Description="Blocks execution of Windows Installer packages (.msi/.msp/.mst) directly from Removable Media."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="%REMOVABLE%\*" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="cd573570-60e4-46af-bbc6-87290feacee4"
+      Name="[USBAT-DENY] Block .msi packages in DATA_* folders"
+      Description="Blocks .msi execution from DATA_* directories across Removable and Fixed USB drives."
+      UserOrGroupSid="S-1-1-0"
+      Action="Deny">
+      <Conditions>
+        <FilePathCondition Path="*\DATA_*\*.msi" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePublisherRule
+      Id="ab05abd3-e1dc-4462-b0f8-ed1f650644da"
+      Name="[USBAT-ALLOW] Signed USB An Toan v3.0 MSI packages"
+      Description="Allows Internal-PKI-signed USBAnToan_v3.msi packages published by USBAnToan."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePublisherCondition
+          PublisherName="CN=USBAnToan Code Signing"
+          ProductName="USB An Toan v3.0"
+          BinaryName="*">
+          <BinaryVersionRange LowSection="3.0.0.0" HighSection="*" />
+        </FilePublisherCondition>
+      </Conditions>
+    </FilePublisherRule>
+
+    <FilePathRule
+      Id="5b290184-345a-4453-b184-45305f6d9a54"
+      Name="(Default Rule) All Windows Installer files in %WINDIR%\Installer"
+      Description="Allows Windows Installer repair/uninstall cached packages in %WINDIR%\Installer."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePathCondition Path="%WINDIR%\Installer\*" />
+      </Conditions>
+    </FilePathRule>
+
+    <FilePathRule
+      Id="64ad46ff-0d71-4fa0-a30b-3f3d30c5433d"
+      Name="(Hardened Admin Rule) Administrators installers on OS drive only"
+      Description="Allows Builtin Administrators to execute MSI packages staged on %OSDRIVE% only."
+      UserOrGroupSid="S-1-5-32-544"
+      Action="Allow">
+      <Conditions>
+        <FilePathCondition Path="%OSDRIVE%\*" />
+      </Conditions>
+    </FilePathRule>
+  </RuleCollection>
+
+  <!-- ===================================================================== -->
+  <!-- 5. PACKAGED APP RULES (Appx / MSIX)                                   -->
+  <!-- ===================================================================== -->
+  <RuleCollection Type="Appx" EnforcementMode="Enabled">
+    <FilePublisherRule
+      Id="a9e18c21-ff8f-43cf-b9fc-db40eed693ba"
+      Name="(Default Rule) All signed packaged apps"
+      Description="Allows signed Windows inbox and enterprise packaged apps so OS UI continues operating normally."
+      UserOrGroupSid="S-1-1-0"
+      Action="Allow">
+      <Conditions>
+        <FilePublisherCondition
+          PublisherName="*"
+          ProductName="*"
+          BinaryName="*">
+          <BinaryVersionRange LowSection="0.0.0.0" HighSection="*" />
+        </FilePublisherCondition>
+      </Conditions>
+    </FilePublisherRule>
+  </RuleCollection>
+
+</AppLockerPolicy>

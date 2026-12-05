@@ -1,0 +1,11 @@
+/target/
+**/*.rs.bk
+*.pdb
+*.log
+*.jsonl
+*.key
+*.pem
+*.pfx
+*.p12
+dist/
+.DS_Store

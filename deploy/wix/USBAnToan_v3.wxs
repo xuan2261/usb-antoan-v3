@@ -1,0 +1,205 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  USB An Toan v3.0 — WiX Toolset v4 (x64) MSI Installer Manifest
+  Target OS: Windows 10 LTSC (1809 / Build 17763+) & Windows 11 x64
+  Install Dir: %ProgramFiles%\USBAnToan\ (64-bit Program Files — admin-protected)
+
+  Key Security & Deployment Guarantees:
+    - True 64-bit native MSI (zero WOW64 / Program Files (x86) drift).
+    - Installs directly via Windows Installer Service (no %TEMP% EXE extraction that triggers AppLocker/WDAC).
+    - ZERO file extension or ProgID Registry pollution (zero .myp or custom file associations).
+    - Authenticity is enforced strictly by Internal PKI Authenticode signing (zero installer passwords).
+    - Clean MajorUpgrade for the v3.x lifecycle.
+
+  Build Command (Offline Windows Build Station with WiX Toolset v4):
+    wix build -arch x64 ^
+      -d BinDir=..\..\target\x86_64-pc-windows-gnu\release ^
+      -d IconPath=..\..\crates\usbat-gui\assets\usbat_v3.ico ^
+      USBAnToan_v3.wxs -o ..\..\dist\USBAnToan_v3.msi
+
+  Silent GPO / SCCM Deployment Examples:
+    Standard install (Start Menu only):
+      msiexec /i USBAnToan_v3.msi /qn /l*v %TEMP%\USBAnToan_v3_install.log
+    Install + create Desktop shortcut:
+      msiexec /i USBAnToan_v3.msi INSTALLDESKTOPSHORTCUT=1 /qn
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <?ifndef ProductVersion ?>
+    <?define ProductVersion = "3.0.0.0" ?>
+  <?endif?>
+
+  <?ifndef BinDir ?>
+    <?define BinDir = "..\..\target\x86_64-pc-windows-gnu\release" ?>
+  <?endif?>
+
+  <?ifndef IconPath ?>
+    <?define IconPath = "..\..\crates\usbat-gui\assets\usbat_v3.ico" ?>
+  <?endif?>
+
+  <Package
+    Name="USB An Toan v3.0"
+    Manufacturer="USBAnToan"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="F8CCE967-1F0E-42C8-8F36-59422AF24F84"
+    Scope="perMachine"
+    InstallerVersion="500"
+    Compressed="yes"
+    Language="1033">
+
+    <SummaryInformation
+      Description="USB An Toan v3.0.0 — Cong cu cap phat, cung hoa NTFS ACL va giam dinh toan ven USB (x64)"
+      Keywords="USB An Toan;USBAnToan;NTFS ACL;Security;Installer" />
+
+    <!-- Enforce Windows 10 1809 LTSC (Build 17763) / Windows 11 64-bit minimum -->
+    <Launch
+      Condition="Installed OR (VersionNT64 &gt;= 603 AND WindowsBuild &gt;= 17763)"
+      Message="USB An Toan v3.0 yeu cau Windows 10 (1809/LTSC) hoac Windows 11 64-bit tro len." />
+
+    <!-- Clean MajorUpgrade: Replaces older v3.x installations cleanly and prevents silent downgrade -->
+    <MajorUpgrade
+      Schedule="afterInstallInitialize"
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="Phien ban moi hon cua USB An Toan v3.0 da duoc cai dat tren may tinh nay." />
+
+    <!-- Embed compressed CAB inside single self-contained MSI for offline GPO/air-gapped distribution -->
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Application Icon for Add/Remove Programs and Shortcuts -->
+    <Icon Id="AppIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPCOMMENTS" Value="USB An Toan v3.0.0 — Tier-2 USB Hardening Provisioner and Verifier (x64)" />
+
+    <!-- Optional Public Properties for GPO / Admin Customization -->
+    <Property Id="INSTALLDESKTOPSHORTCUT" Value="0" Secure="yes" />
+
+    <!-- =================================================================== -->
+    <!-- Directory Layout (Strict 64-bit ProgramFiles64Folder)               -->
+    <!-- =================================================================== -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="USBAnToan" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuFolder" Name="USB An Toan v3.0" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- =================================================================== -->
+    <!-- Core Application Components (ZERO File Association / ProgID Keys!)  -->
+    <!-- =================================================================== -->
+    <ComponentGroup Id="CoreBinaries" Directory="INSTALLFOLDER">
+      <Component Id="GuiExeComponent" Guid="4EEC191A-4232-49F1-8CB9-8F30C59319AB" Bitness="always64">
+        <File
+          Id="File_USBAnToanGuiExe"
+          Name="USBAnToan_v3.exe"
+          Source="$(var.BinDir)\USBAnToan_v3.exe"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="CliExeComponent" Guid="9285ADA2-0716-44D2-87C2-33664531EFDA" Bitness="always64">
+        <File
+          Id="File_UsbatCliExe"
+          Name="usbat-cli.exe"
+          Source="$(var.BinDir)\usbat-cli.exe"
+          KeyPath="yes" />
+        <Environment
+          Id="AddInstallFolderToSystemPath"
+          Name="PATH"
+          Value="[INSTALLFOLDER]"
+          Permanent="no"
+          Part="last"
+          Action="set"
+          System="yes" />
+      </Component>
+
+      <!-- Register Windows Event Log Source USBAnToan for SIEM / WEF forwarding -->
+      <Component Id="EventLogSourceComponent" Guid="07D73265-DDD5-49D5-AC59-45FB45B99FB5" Bitness="always64">
+        <RegistryKey
+          Root="HKLM"
+          Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\USBAnToan">
+          <RegistryValue
+            Name="EventMessageFile"
+            Type="expandable"
+            Value="%SystemRoot%\System32\EventCreate.exe"
+            KeyPath="yes" />
+          <RegistryValue
+            Name="TypesSupported"
+            Type="integer"
+            Value="7" />
+        </RegistryKey>
+      </Component>
+
+      <!-- Record clean v3.0 installation metadata under HKLM\SOFTWARE\USBAnToan -->
+      <Component Id="InstallMetadataComponent" Guid="D0FC18B3-925A-40F2-9EE6-BA36787E8AF3" Bitness="always64">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\USBAnToan">
+          <RegistryValue Name="Version" Type="string" Value="3.0.0" KeyPath="yes" />
+          <RegistryValue Name="InstallPath" Type="string" Value="[INSTALLFOLDER]" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <!-- =================================================================== -->
+    <!-- Start Menu & Optional Desktop Shortcuts                             -->
+    <!-- =================================================================== -->
+    <ComponentGroup Id="StartMenuShortcuts" Directory="AppMenuFolder">
+      <Component Id="StartMenuShortcutComponent" Guid="2B59007B-FE02-4CFB-928A-33ED1E2D8FA3" Bitness="always64">
+        <Shortcut
+          Id="StartMenuGuiShortcut"
+          Name="USB An Toan v3.0"
+          Description="Cong cu cap phat, cung hoa NTFS ACL va giam dinh toan ven USB An Toan v3.0"
+          Target="[#File_USBAnToanGuiExe]"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AppIcon" />
+        <RemoveFolder Id="RemoveAppMenuFolder" Directory="AppMenuFolder" On="uninstall" />
+        <RegistryValue
+          Root="HKLM"
+          Key="SOFTWARE\USBAnToan"
+          Name="StartMenuShortcutInstalled"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="DesktopShortcuts" Directory="DesktopFolder">
+      <Component
+        Id="DesktopShortcutComponent"
+        Guid="75F4889F-732C-493F-A4C7-A1A088CC7D02"
+        Bitness="always64"
+        Condition="INSTALLDESKTOPSHORTCUT = &quot;1&quot;">
+        <Shortcut
+          Id="DesktopGuiShortcut"
+          Name="USB An Toan v3.0"
+          Description="USB An Toan v3.0 — Cap phat va Giam dinh USB"
+          Target="[#File_USBAnToanGuiExe]"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AppIcon" />
+        <RegistryValue
+          Root="HKLM"
+          Key="SOFTWARE\USBAnToan"
+          Name="DesktopShortcutInstalled"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- =================================================================== -->
+    <!-- Feature Tree                                                        -->
+    <!-- =================================================================== -->
+    <Feature
+      Id="MainApplicationFeature"
+      Title="USB An Toan v3.0 (Core GUI + CLI)"
+      Description="Cai dat USBAnToan_v3.exe va usbat-cli.exe vao %ProgramFiles%\USBAnToan\"
+      Level="1"
+      AllowAbsent="no">
+      <ComponentGroupRef Id="CoreBinaries" />
+      <ComponentGroupRef Id="StartMenuShortcuts" />
+      <ComponentGroupRef Id="DesktopShortcuts" />
+    </Feature>
+
+  </Package>
+</Wix>

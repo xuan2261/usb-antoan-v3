@@ -1,0 +1,191 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  USB An Toan v3.0 — Windows Defender Application Control (WDAC / App Control for Business)
+  Removable Media & Unsigned Execution Block Baseline Policy Template.
+
+  Security Objective (Closes STR-T2):
+    - Enforces User Mode Code Integrity (UMCI) and Script Enforcement (Option 11 deliberately OMITTED),
+      requiring all user-mode executables, DLLs, MSI installers, and PowerShell/WSH scripts to be
+      cryptographically signed by Microsoft Windows or your organization's Internal PKI.
+    - Blocks ALL unsigned binaries and scripts located on Removable Media and explicitly denies
+      executable/script/installer extensions inside DATA_* folders via Runtime FilePath Rule Protection.
+    - Ships in Audit Mode (Rule Option 3: Enabled:Audit Mode) for zero-disruption pilot validation.
+      Apply-USBAnToan-Baseline.ps1 -Mode Enforce removes Option 3 automatically before compiling .cip.
+
+  Offline Air-Gapped Customization Steps:
+    1. Replace or inject your organization's Internal PKI Code Signing CA certificate using:
+         Apply-USBAnToan-Baseline.ps1 -Mode Audit -PolicyEngine WDAC -CertPath C:\PKI\USBAnToan-CodeSigning-CA.cer
+       (or manually via: Add-SignerRule -FilePath <xml> -CertificatePath <cer> -User).
+    2. Merge with the workstation's official Windows default base policy if your organization already runs WDAC:
+         Merge-CIPolicy -PolicyPaths "$env:SystemRoot\schemas\CodeIntegrity\ExamplePolicies\DefaultWindows_Enforced.xml", `
+                                     ".\WDAC_BlockRemovableExec_Supplemental.xml" `
+                        -OutputFilePath ".\Merged_USBAnToan_WDAC.xml"
+    3. For maximum anti-tamper protection in production, sign the compiled .cip policy with your
+       Internal PKI Code Signing certificate and remove Option 6 (Enabled:Unsigned System Integrity Policy).
+-->
+<SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy" PolicyType="Base Policy">
+  <VersionEx>3.0.0.0</VersionEx>
+  <BasePolicyID>{AAF2919F-E65F-4D20-92CA-D154ECACC65C}</BasePolicyID>
+  <PolicyID>{AAF2919F-E65F-4D20-92CA-D154ECACC65C}</PolicyID>
+  <PlatformID>{2E07F7E4-194C-4D20-B7C9-6F44A6C5A234}</PlatformID>
+
+  <Rules>
+    <!-- Option 0: Enforce signed-only execution for user-mode EXEs, DLLs, and scripts -->
+    <Rule>
+      <Option>Enabled:UMCI</Option>
+    </Rule>
+    <!-- Option 3: Audit Mode by default in template; stripped automatically by -Mode Enforce -->
+    <Rule>
+      <Option>Enabled:Audit Mode</Option>
+    </Rule>
+    <!-- Option 6: Allow unsigned .cip policy deployment in air-gapped environments (remove if signing .cip) -->
+    <Rule>
+      <Option>Enabled:Unsigned System Integrity Policy</Option>
+    </Rule>
+    <!-- Option 9: Preserve F8 / Advanced Boot Options recovery menu -->
+    <Rule>
+      <Option>Enabled:Advanced Boot Options Menu</Option>
+    </Rule>
+    <!-- Option 12: Enforce Store / packaged application integrity -->
+    <Rule>
+      <Option>Required:Enforce Store Applications</Option>
+    </Rule>
+    <!-- Option 16: Allow rebootless policy refresh on Windows 10 1903+ / Windows 11 -->
+    <Rule>
+      <Option>Enabled:Update Policy No Reboot</Option>
+    </Rule>
+    <!-- Option 17: Permit organization-specific supplemental allow policies for approved line-of-business apps -->
+    <Rule>
+      <Option>Enabled:Allow Supplemental Policies</Option>
+    </Rule>
+    <!-- Option 18: Protect FilePath rules against user-writable directory tampering -->
+    <Rule>
+      <Option>Enabled:Runtime FilePath Rule Protection</Option>
+    </Rule>
+    <!-- Option 19: Enforce Dynamic Code Security for .NET / script engines -->
+    <Rule>
+      <Option>Enabled:Dynamic Code Security</Option>
+    </Rule>
+    <!-- NOTE: Option 11 (Disabled:Script Enforcement) is intentionally ABSENT to enforce
+         PowerShell Constrained Language Mode and block unsigned .ps1/.vbs/.js/.bat/.cmd/.msi! -->
+  </Rules>
+
+  <EKUs>
+    <!-- Standard Code Signing EKU (1.3.6.1.5.5.7.3.3) -->
+    <EKU ID="ID_EKU_CODESIGNING" FriendlyName="Code Signing EKU" Value="010A2B06010505070303" />
+    <!-- Windows System Component Verification EKU (1.3.6.1.4.1.311.10.3.6) -->
+    <EKU ID="ID_EKU_WINDOWS" FriendlyName="Windows System Component Verification" Value="010A2B0601040182370A0306" />
+  </EKUs>
+
+  <FileRules>
+    <!-- Explicit Allow: Admin-protected OS and Program Files directories (protected by Runtime FilePath Rule Protection) -->
+    <Allow ID="ID_ALLOW_WINDIR" FriendlyName="Allow Windows OS Directory" FilePath="%WINDIR%\*" />
+    <Allow ID="ID_ALLOW_PROGFILES" FriendlyName="Allow Program Files Directory" FilePath="%PROGRAMFILES%\*" />
+    <Allow ID="ID_ALLOW_PROGFILES_USBANTOAN" FriendlyName="Allow USB An Toan v3.0 Directory" FilePath="%PROGRAMFILES%\USBAnToan\*" />
+
+    <!-- Explicit Deny: Block executables, DLLs, installers, and scripts inside USB DATA_* folders
+         even if signed by a third party (closes STR-T2 across both Removable and Fixed USB drives) -->
+    <Deny ID="ID_DENY_DATA_EXE" FriendlyName="Deny .exe in USB DATA_* directories" FilePath="*\DATA_*\*.exe" />
+    <Deny ID="ID_DENY_DATA_DLL" FriendlyName="Deny .dll in USB DATA_* directories" FilePath="*\DATA_*\*.dll" />
+    <Deny ID="ID_DENY_DATA_PS1" FriendlyName="Deny .ps1 in USB DATA_* directories" FilePath="*\DATA_*\*.ps1" />
+    <Deny ID="ID_DENY_DATA_BAT" FriendlyName="Deny .bat in USB DATA_* directories" FilePath="*\DATA_*\*.bat" />
+    <Deny ID="ID_DENY_DATA_CMD" FriendlyName="Deny .cmd in USB DATA_* directories" FilePath="*\DATA_*\*.cmd" />
+    <Deny ID="ID_DENY_DATA_VBS" FriendlyName="Deny .vbs in USB DATA_* directories" FilePath="*\DATA_*\*.vbs" />
+    <Deny ID="ID_DENY_DATA_JS"  FriendlyName="Deny .js in USB DATA_* directories"  FilePath="*\DATA_*\*.js" />
+    <Deny ID="ID_DENY_DATA_MSI" FriendlyName="Deny .msi in USB DATA_* directories" FilePath="*\DATA_*\*.msi" />
+    <Deny ID="ID_DENY_DATA_SCR" FriendlyName="Deny .scr in USB DATA_* directories" FilePath="*\DATA_*\*.scr" />
+    <Deny ID="ID_DENY_DATA_HTA" FriendlyName="Deny .hta in USB DATA_* directories" FilePath="*\DATA_*\*.hta" />
+    <Deny ID="ID_DENY_DATA_WSF" FriendlyName="Deny .wsf in USB DATA_* directories" FilePath="*\DATA_*\*.wsf" />
+
+    <!-- Explicit Deny: High-risk removable-media abuse binaries (screensavers / legacy HTA) anywhere outside %WINDIR% -->
+    <Deny ID="ID_DENY_ANY_HTA" FriendlyName="Deny HTML Application (.hta) execution" FileName="*.hta" />
+  </FileRules>
+
+  <Signers>
+    <!-- Microsoft Windows Production PCA 2011 (Standard Windows OS binaries) -->
+    <Signer ID="ID_SIGNER_MS_WIN_PCA_2011" Name="Microsoft Windows Production PCA 2011">
+      <CertRoot Type="TBS" Value="4E80BE107C860DE896384B3EFF50504DC2D76AC7151DF3102A4450637A032146" />
+      <CertEKU ID="ID_EKU_WINDOWS" />
+    </Signer>
+
+    <!-- Microsoft Root Certificate Authority 2010 (Windows Inbox & Drivers) -->
+    <Signer ID="ID_SIGNER_MS_ROOT_2010" Name="Microsoft Root Certificate Authority 2010">
+      <CertRoot Type="TBS" Value="801972D732E473E5F7B47F609280F9C9" />
+    </Signer>
+
+    <!-- Microsoft Code Signing PCA 2011 (Windows Utilities & Defender) -->
+    <Signer ID="ID_SIGNER_MS_CODESIGN_2011" Name="Microsoft Code Signing PCA 2011">
+      <CertRoot Type="TBS" Value="F6F717A43AD9ABDDC8CEFDDE1C505462535E7D1307E630F9544A2D14FE8BF26E" />
+      <CertEKU ID="ID_EKU_CODESIGNING" />
+    </Signer>
+
+    <!--
+      USBAnToan Internal PKI Code Signing Authority Signer Template:
+      Run Apply-USBAnToan-Baseline.ps1 -CertPath <path-to-CodeSigning-CA.cer> -SignerSubject "CN=USBAnToan Code Signing"
+      to inject your real Internal PKI TBS hash offline via Add-SignerRule (or replace the placeholder TBS value below).
+    -->
+    <Signer ID="ID_SIGNER_USBANTOAN_INTERNAL_PKI" Name="USBAnToan Internal PKI Code Signing Authority">
+      <CertRoot Type="TBS" Value="0000000000000000000000000000000000000000000000000000000000000000" />
+      <CertPublisher Value="USBAnToan Code Signing" />
+      <CertEKU ID="ID_EKU_CODESIGNING" />
+    </Signer>
+  </Signers>
+
+  <SigningScenarios>
+    <!-- Kernel Mode Code Integrity (KMCI = 131) -->
+    <SigningScenario Value="131" ID="ID_SIGNINGSCENARIO_KMCI" FriendlyName="Kernel Mode Code Integrity">
+      <ProductSigners>
+        <AllowedSigners>
+          <AllowedSigner SignerId="ID_SIGNER_MS_WIN_PCA_2011" />
+          <AllowedSigner SignerId="ID_SIGNER_MS_ROOT_2010" />
+        </AllowedSigners>
+      </ProductSigners>
+    </SigningScenario>
+
+    <!-- User Mode Code Integrity (UMCI = 12): Signed-only execution + explicit DATA_* Deny rules -->
+    <SigningScenario Value="12" ID="ID_SIGNINGSCENARIO_UMCI" FriendlyName="User Mode Code Integrity — Block Removable Execution">
+      <ProductSigners>
+        <AllowedSigners>
+          <AllowedSigner SignerId="ID_SIGNER_MS_WIN_PCA_2011" />
+          <AllowedSigner SignerId="ID_SIGNER_MS_ROOT_2010" />
+          <AllowedSigner SignerId="ID_SIGNER_MS_CODESIGN_2011" />
+          <AllowedSigner SignerId="ID_SIGNER_USBANTOAN_INTERNAL_PKI" />
+        </AllowedSigners>
+        <FileRulesRef>
+          <FileRuleRef RuleID="ID_ALLOW_WINDIR" />
+          <FileRuleRef RuleID="ID_ALLOW_PROGFILES" />
+          <FileRuleRef RuleID="ID_ALLOW_PROGFILES_USBANTOAN" />
+          <FileRuleRef RuleID="ID_DENY_DATA_EXE" />
+          <FileRuleRef RuleID="ID_DENY_DATA_DLL" />
+          <FileRuleRef RuleID="ID_DENY_DATA_PS1" />
+          <FileRuleRef RuleID="ID_DENY_DATA_BAT" />
+          <FileRuleRef RuleID="ID_DENY_DATA_CMD" />
+          <FileRuleRef RuleID="ID_DENY_DATA_VBS" />
+          <FileRuleRef RuleID="ID_DENY_DATA_JS" />
+          <FileRuleRef RuleID="ID_DENY_DATA_MSI" />
+          <FileRuleRef RuleID="ID_DENY_DATA_SCR" />
+          <FileRuleRef RuleID="ID_DENY_DATA_HTA" />
+          <FileRuleRef RuleID="ID_DENY_DATA_WSF" />
+          <FileRuleRef RuleID="ID_DENY_ANY_HTA" />
+        </FileRulesRef>
+      </ProductSigners>
+    </SigningScenario>
+  </SigningScenarios>
+
+  <UpdatePolicySigners />
+  <CiSigners />
+  <HvciOptions>0</HvciOptions>
+
+  <Settings>
+    <Setting Provider="PolicyInfo" Key="Information" ValueName="Name">
+      <Value>
+        <String>USB An Toan v3.0 - Removable Media Block Baseline</String>
+      </Value>
+    </Setting>
+    <Setting Provider="PolicyInfo" Key="Information" ValueName="Id">
+      <Value>
+        <String>3.0.0</String>
+      </Value>
+    </Setting>
+  </Settings>
+</SiPolicy>

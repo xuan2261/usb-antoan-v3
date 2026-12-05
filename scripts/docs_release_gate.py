@@ -1,0 +1,690 @@
+#!/usr/bin/python3
+"""
+USB An Toan v3.0 — Automated OPSEC, PII, Brand Sanitization & Version-Drift Release Gate
+
+Scans Markdown (.md), plain text (.txt), Word (.docx — body + XML metadata), and optional
+source/config files (`--include-code` or explicit file paths) and fails closed if any OPSEC
+leak, PII, legacy org/brand token, legacy credential, banned legacy claim, or version drift
+is detected.
+
+Rules enforced:
+  - OPSEC-BRAND-LEAK   : Banned legacy org/brand/domain/tool tokens (runtime-decoded denylist)
+  - OPSEC-PHONE-MOBILE : Vietnamese mobile numbers (0[35789]xxxxxxxx & dotted/spaced/hyphenated variants)
+  - OPSEC-PHONE-INT    : Internal landline patterns (069.xxx.xxx / 069-xxx / 069 xxx)
+  - OPSEC-LEGACY-PASS  : Hardcoded legacy installer password / hash token
+  - OPSEC-AUTHOR-PII   : Legacy v2.6 raw author/workstation identifiers (runtime-decoded denylist)
+  - OPSEC-SCREENSHOT   : Legacy dirty-desktop cracked-software artifacts
+  - OPSEC-DOCX-META    : DOCX metadata leaks (dc:creator / cp:lastModifiedBy / Office 2010 EOL AppVersion 14.x)
+  - LEGACY-WIN7-32BIT  : Banned provisioner claim requiring Windows 7 32-bit
+  - LEGACY-RECYCLER    : Banned recommendation of WinXP RECYCLER folder instead of $RECYCLE.BIN
+  - VERSION-DRIFT      : Mismatched product version strings vs Single Source of Truth (default: 3.0.0)
+
+Exit codes:
+  0 = PASS (0 violations)
+  1 = FAIL (1 or more violations, or invalid path)
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import List, Optional, Set, Tuple
+
+DOC_EXTENSIONS = {".md", ".txt", ".docx"}
+CODE_EXTENSIONS = {
+    ".rs",
+    ".toml",
+    ".ps1",
+    ".py",
+    ".xml",
+    ".wxs",
+    ".rc",
+    ".manifest",
+    ".json",
+    ".yml",
+    ".yaml",
+}
+IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv", "dist"}
+
+# Base64-encoded legacy org/brand/internal-tool denylist (decoded at runtime so
+# the repository itself remains 100% free of literal legacy organization tokens).
+_BANNED_BRAND_B64: List[Tuple[str, str]] = [
+    ("org-01", "YnRsW1xzX1wtXSo4Ng=="),
+    ("org-02", "YuG7mVxzK3TGsFxzK2zhu4duaA=="),
+    ("org-03", "Ym9ccyt0dVxzK2xlbmg="),
+    ("org-04", "Y29tbWFuZFtcc19cLV0qODY="),
+    ("org-05", "dmnhu4duW1xzX1wtXSoxMA=="),
+    ("org-06", "dmllbltcc19cLV0qMTA="),
+    ("org-07", "cGjDsm5nXHMrYXR0dA=="),
+    ("org-08", "cGhvbmdccythdHR0"),
+    ("org-09", "KD88IVthLXowLTldKXBhdHR0KD8hW2EtejAtOV0p"),
+    ("org-10", "XC5icXAoPyFbYS16MC05XSk="),
+    ("org-11", "KD88IVthLXowLTldKXRhW1xzX1wtXT8yMSg/IVthLXowLTldKQ=="),
+    ("org-12", "KD88IVthLXowLTldKXZrdCg/IVthLXowLTldKQ=="),
+    ("org-13", "YmFuXHMrY8ahXHMreeG6v3U="),
+    ("org-14", "YmFuXHMrY29ccyt5ZXU="),
+    ("org-15", "cXXDom5ccyvEkeG7mWk="),
+    ("org-16", "cXVhblxzK2RvaQ=="),
+    ("org-17", "dG/DoG5ccytxdcOibg=="),
+    ("org-18", "dG9hblxzK3F1YW4="),
+    ("org-19", "cXXhu5FjXHMrcGjDsm5n"),
+    ("org-20", "cXVvY1xzK3Bob25n"),
+    ("org-21", "bnNfdXBkYXRlX18yXC44XC4x"),
+]
+
+
+def _compile_brand_patterns() -> List[Tuple[str, re.Pattern[str]]]:
+    compiled: List[Tuple[str, re.Pattern[str]]] = []
+    for tag, b64_pat in _BANNED_BRAND_B64:
+        pattern_str = base64.b64decode(b64_pat).decode("utf-8")
+        compiled.append((tag, re.compile(pattern_str, re.IGNORECASE)))
+    return compiled
+
+
+BANNED_BRAND_PATTERNS: List[Tuple[str, re.Pattern[str]]] = _compile_brand_patterns()
+
+# Regexes (hex-boundary aware so 64-char SHA-256 hashes never trigger phone false positives)
+RE_VN_MOBILE = re.compile(
+    r"(?<![0-9A-Fa-f])"
+    r"(?:(?:\+?84[\.\-\s]?)|0)"
+    r"(?:3[2-9]|5[25689]|7[06-9]|8[1-9]|9[0-9])"
+    r"(?:[\.\-\s]?\d){7}"
+    r"(?![0-9A-Fa-f])"
+)
+
+# Also catch any generic 0[35789] 10-digit or dotted/spaced Vietnamese mobile format
+RE_VN_MOBILE_GENERIC = re.compile(
+    r"(?<![0-9A-Fa-f])0[35789](?:[\.\-\s]?\d){8}(?![0-9A-Fa-f])"
+)
+
+# Internal landline prefix (069.xxx or 069.xxx.xxx / 069-xxx-xxx / 069 xxx xxx)
+RE_INT_LANDLINE = re.compile(
+    r"(?<![0-9A-Fa-f])069[\.\-\s]?\d{3}(?:[\.\-\s]?\d{3})?(?![0-9A-Fa-f])"
+)
+
+def _b64_regex(b64_pat: str) -> re.Pattern[str]:
+    return re.compile(base64.b64decode(b64_pat).decode("utf-8"), re.IGNORECASE)
+
+
+RE_LEGACY_PASS = _b64_regex("UGEzVEAyMDIyfFBhc3N3b3JkQ2hlY2tIYXNo")
+RE_AUTHOR_LEAK = _b64_regex("XGIoPzpuZ3V5ZW50aWVuKD86XHMrZHVuZyk/fFNlY0V4cClcYg==")
+RE_CRCK_LEAK = _b64_regex("XGJjcmNrXHcqfGNyYWNrXHMraWxsdXM=")
+
+RE_WIN7_32BIT = re.compile(
+    r"\b(?:windows|win)\s*7\s*32[\s\-]?bit\b", re.IGNORECASE
+)
+RE_RECYCLER = re.compile(r"(?<!\$)\bRECYCLER\b")
+
+# Version drift patterns (non-greedy so adjacent version tokens are matched individually)
+RE_V24_BUILD = re.compile(r"\b2\.04\.0039\b")
+RE_LEGACY_VER_TOKEN = re.compile(
+    r"(?:USB_AT_|USB[_\s]+An[_\s]+To[aà]n[^,\n]{0,20}?\bv?|phi[eê]n\s+b[aả]n\s+v?|version\s+v?|\bv)(2\.[0-9]+(?:\.[0-9]+)?)\b",
+    re.IGNORECASE,
+)
+RE_V3_SEMVER = re.compile(
+    r"(?:USB[_\s]+An[_\s]+To[aà]n[^,\n]{0,25}?\bv?|phi[eê]n\s+b[aả]n\s+v?|version\s+v?)(3\.\d+\.\d+)\b",
+    re.IGNORECASE,
+)
+
+# Negation / migration context clues (allowed ONLY in non-strict mode where appropriate)
+RE_DEPRECATION_CTX = re.compile(
+    r"(?:kh[oô]ng\s+(?:c[oò]n|d[uù]ng|t[aạ]o|h[oỗ]\s+tr[oợ]|y[eê]u\s+c[aầ]u)|ch[aấ]m\s+d[uứ]t|"
+    r"lo[aạ]i\s+b[oỏ]|ng[uừ]ng\s+h[oỗ]\s+tr[oợ]|thay\s+(?:th[eế]|cho)|b[oỏ]\s+h[aẳ]n|"
+    r"c[uũ]\s+th[oờ]i\s+XP|deprecated|removed|dropped|replaced|no\s+longer|"
+    r"instead\s+of|not\s+used|do\s+not\s+use)",
+    re.IGNORECASE,
+)
+
+RE_MIGRATION_CTX = re.compile(
+    r"(?:n[aâ]ng\s+c[aấ]p\s+t[uừ]|g[oỡ]\s+(?:b[oỏ]|c[aà]i\s+[dđ][aặ]t)|d[oọ]n\s+(?:b[aả]n|s[aạ]ch|r[aá]c)|"
+    r"phi[eê]n\s+b[aả]n\s+c[uũ]|b[aả]n\s+c[uũ]|t[uừ]\s+v?2\.6|t[uừ]\s+b[aả]n\s+2\.6|di\s+tr[uú]|"
+    r"chuy[eể]n\s+[dđ][oổ]i\s+t[uừ]|thay\s+th[eế]\s+b[aả]n|"
+    r"legacy|migration|uninstall|cleanup|upgrade\s+from|audit\s+v?2\.6|so\s+v[oớ]i\s+v?2\.6)",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class Violation:
+    file: str
+    line: str  # "42" for text/md/code, "word/document.xml:P12" or "docProps/core.xml" for docx
+    rule_id: str
+    severity: str  # "ERROR"
+    match: str
+    message: str
+
+
+def _discover_files(paths: List[str], include_code: bool) -> Tuple[List[Path], List[str]]:
+    allowed_exts: Set[str] = set(DOC_EXTENSIONS)
+    if include_code:
+        allowed_exts |= CODE_EXTENSIONS
+
+    found: List[Path] = []
+    missing: List[str] = []
+    for raw in paths:
+        p = Path(raw)
+        if not p.exists():
+            missing.append(raw)
+            continue
+        if p.is_file():
+            found.append(p)
+        elif p.is_dir():
+            for root, dirs, files in os.walk(p):
+                dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
+                for fname in sorted(files):
+                    fpath = Path(root) / fname
+                    if fpath.suffix.lower() in allowed_exts:
+                        found.append(fpath)
+
+    # Deduplicate preserving deterministic order
+    seen = set()
+    unique: List[Path] = []
+    for f in found:
+        res = f.resolve()
+        if res not in seen:
+            seen.add(res)
+            unique.append(f)
+    return unique, missing
+
+
+def _scan_brand_leaks(
+    file_label: str,
+    line_ref: str,
+    text: str,
+    violations: List[Violation],
+) -> None:
+    for tag, rx in BANNED_BRAND_PATTERNS:
+        for m in rx.finditer(text):
+            violations.append(
+                Violation(
+                    file=file_label,
+                    line=line_ref,
+                    rule_id="OPSEC-BRAND-LEAK",
+                    severity="ERROR",
+                    match=m.group(0),
+                    message=f"Banned legacy organization/brand or internal tool token detected (pattern {tag})",
+                )
+            )
+
+
+def _scan_line(
+    file_label: str,
+    line_ref: str,
+    line: str,
+    expected_version: str,
+    strict: bool,
+    is_doc_file: bool,
+    violations: List[Violation],
+) -> None:
+    # 0. Banned legacy organization/brand/internal-domain/tool leaks (always enforced, never exempted)
+    _scan_brand_leaks(file_label, line_ref, line, violations)
+
+    # 1. Vietnamese mobile phone numbers
+    mobile_matches = set()
+    for regex in (RE_VN_MOBILE, RE_VN_MOBILE_GENERIC):
+        for m in regex.finditer(line):
+            token = m.group(0)
+            if token not in mobile_matches:
+                mobile_matches.add(token)
+                violations.append(
+                    Violation(
+                        file=file_label,
+                        line=line_ref,
+                        rule_id="OPSEC-PHONE-MOBILE",
+                        severity="ERROR",
+                        match=token,
+                        message="Vietnamese mobile phone number detected (use role-based support contact instead)",
+                    )
+                )
+
+    # 2. Internal landline numbers (069...)
+    for m in RE_INT_LANDLINE.finditer(line):
+        violations.append(
+            Violation(
+                file=file_label,
+                line=line_ref,
+                rule_id="OPSEC-PHONE-INT",
+                severity="ERROR",
+                match=m.group(0),
+                message="Internal landline number pattern (069...) detected",
+            )
+        )
+
+    # 3. Legacy hardcoded password
+    for m in RE_LEGACY_PASS.finditer(line):
+        violations.append(
+            Violation(
+                file=file_label,
+                line=line_ref,
+                rule_id="OPSEC-LEGACY-PASS",
+                severity="ERROR",
+                match=m.group(0),
+                message="Hardcoded legacy installer password / hash token detected",
+            )
+        )
+
+    # 4. Raw v2.6 author / workstation names
+    for m in RE_AUTHOR_LEAK.finditer(line):
+        violations.append(
+            Violation(
+                file=file_label,
+                line=line_ref,
+                rule_id="OPSEC-AUTHOR-PII",
+                severity="ERROR",
+                match=m.group(0),
+                message="Legacy personal author / workstation identifier leaked",
+            )
+        )
+
+    # 5. Dirty desktop cracked-software artifacts
+    for m in RE_CRCK_LEAK.finditer(line):
+        violations.append(
+            Violation(
+                file=file_label,
+                line=line_ref,
+                rule_id="OPSEC-SCREENSHOT",
+                severity="ERROR",
+                match=m.group(0),
+                message="Banned cracked-software desktop artifact token detected",
+            )
+        )
+
+    # Documentation-specific legacy claim & version drift rules
+    if not is_doc_file:
+        return
+
+    # 6. Banned legacy claim: Windows 7 32-bit as provisioner requirement
+    for m in RE_WIN7_32BIT.finditer(line):
+        if strict or not RE_DEPRECATION_CTX.search(line):
+            violations.append(
+                Violation(
+                    file=file_label,
+                    line=line_ref,
+                    rule_id="LEGACY-WIN7-32BIT",
+                    severity="ERROR",
+                    match=m.group(0),
+                    message="Banned legacy claim (`Windows 7 32 bit`) — v3.0 provisioner requires Windows 10 (1809+) / Windows 11 x64",
+                )
+            )
+
+    # 7. Banned legacy claim: RECYCLER as recommended folder
+    for m in RE_RECYCLER.finditer(line):
+        if strict or not RE_DEPRECATION_CTX.search(line):
+            violations.append(
+                Violation(
+                    file=file_label,
+                    line=line_ref,
+                    rule_id="LEGACY-RECYCLER",
+                    severity="ERROR",
+                    match=m.group(0),
+                    message="Banned legacy WinXP `RECYCLER` folder reference — v3.0 hardens `$RECYCLE.BIN` and `System Volume Information`",
+                )
+            )
+
+    # 8. Version drift against Single Source of Truth (default 3.0.0)
+    for m in RE_V24_BUILD.finditer(line):
+        violations.append(
+            Violation(
+                file=file_label,
+                line=line_ref,
+                rule_id="VERSION-DRIFT",
+                severity="ERROR",
+                match=m.group(0),
+                message=f"Legacy v2.4 PE version string detected (expected single source of truth {expected_version})",
+            )
+        )
+
+    for m in RE_LEGACY_VER_TOKEN.finditer(line):
+        ver = m.group(1)
+        is_v26_migration = ver == "2.6" and bool(RE_MIGRATION_CTX.search(line))
+        if strict or not is_v26_migration:
+            violations.append(
+                Violation(
+                    file=file_label,
+                    line=line_ref,
+                    rule_id="VERSION-DRIFT",
+                    severity="ERROR",
+                    match=m.group(0).strip(),
+                    message=f"Mismatched legacy version '{ver}' detected (expected {expected_version})",
+                )
+            )
+
+    for m in RE_V3_SEMVER.finditer(line):
+        ver = m.group(1)
+        if ver != expected_version:
+            violations.append(
+                Violation(
+                    file=file_label,
+                    line=line_ref,
+                    rule_id="VERSION-DRIFT",
+                    severity="ERROR",
+                    match=m.group(0).strip(),
+                    message=f"Mismatched v3 version '{ver}' detected (expected {expected_version})",
+                )
+            )
+
+
+def _scan_text_file(
+    fpath: Path,
+    expected_version: str,
+    strict: bool,
+    violations: List[Violation],
+) -> bool:
+    """Returns True if expected_version was mentioned at least once in this file."""
+    file_label = str(fpath)
+    is_doc_file = fpath.suffix.lower() in {".md", ".txt"}
+    has_expected_ver = False
+    try:
+        content = fpath.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        violations.append(
+            Violation(
+                file=file_label,
+                line="0",
+                rule_id="IO-ERROR",
+                severity="ERROR",
+                match="",
+                message=f"Failed to read file: {exc}",
+            )
+        )
+        return False
+
+    if expected_version in content:
+        has_expected_ver = True
+
+    for idx, line in enumerate(content.splitlines(), start=1):
+        _scan_line(
+            file_label,
+            str(idx),
+            line,
+            expected_version,
+            strict,
+            is_doc_file,
+            violations,
+        )
+
+    return has_expected_ver
+
+
+def _scan_docx_file(
+    fpath: Path,
+    expected_version: str,
+    strict: bool,
+    violations: List[Violation],
+) -> bool:
+    file_label = str(fpath)
+    has_expected_ver = False
+    try:
+        with zipfile.ZipFile(fpath, "r") as zf:
+            names = zf.namelist()
+
+            # 1. Inspect core.xml metadata (author/lastModifiedBy & brand leaks)
+            if "docProps/core.xml" in names:
+                core_xml = zf.read("docProps/core.xml").decode("utf-8", errors="replace")
+                try:
+                    root = ET.fromstring(core_xml)
+                    for elem in root.iter():
+                        local = elem.tag.rsplit("}", 1)[-1]
+                        val = (elem.text or "").strip()
+                        if not val:
+                            continue
+                        _scan_brand_leaks(file_label, f"docProps/core.xml:{local}", val, violations)
+                        if local in ("creator", "lastModifiedBy"):
+                            if RE_AUTHOR_LEAK.search(val):
+                                violations.append(
+                                    Violation(
+                                        file=file_label,
+                                        line="docProps/core.xml",
+                                        rule_id="OPSEC-DOCX-META",
+                                        severity="ERROR",
+                                        match=f"{local}={val}",
+                                        message="Personal author metadata leaked in DOCX core.xml",
+                                    )
+                                )
+                            elif strict and val.upper() != "USBANTOAN":
+                                violations.append(
+                                    Violation(
+                                        file=file_label,
+                                        line="docProps/core.xml",
+                                        rule_id="OPSEC-DOCX-META",
+                                        severity="ERROR",
+                                        match=f"{local}={val}",
+                                        message="Strict mode requires sanitized DOCX metadata (empty or 'USBAnToan' only)",
+                                    )
+                                )
+                except ET.ParseError as exc:
+                    violations.append(
+                        Violation(
+                            file=file_label,
+                            line="docProps/core.xml",
+                            rule_id="OPSEC-DOCX-META",
+                            severity="ERROR",
+                            match="",
+                            message=f"Malformed core.xml: {exc}",
+                        )
+                    )
+
+            # 2. Inspect app.xml for EOL Office 2010 (AppVersion 14.x) and brand leaks
+            if "docProps/app.xml" in names:
+                app_xml = zf.read("docProps/app.xml").decode("utf-8", errors="replace")
+                try:
+                    root = ET.fromstring(app_xml)
+                    for elem in root.iter():
+                        local = elem.tag.rsplit("}", 1)[-1]
+                        val = (elem.text or "").strip()
+                        if not val:
+                            continue
+                        _scan_brand_leaks(file_label, f"docProps/app.xml:{local}", val, violations)
+                        if local == "AppVersion":
+                            major = val.split(".", 1)[0]
+                            if major.isdigit() and int(major) <= 14:
+                                violations.append(
+                                    Violation(
+                                        file=file_label,
+                                        line="docProps/app.xml",
+                                        rule_id="OPSEC-DOCX-META",
+                                        severity="ERROR",
+                                        match=f"AppVersion={val}",
+                                        message="DOCX authored in EOL Microsoft Office 2010 or older (AppVersion <= 14)",
+                                    )
+                                )
+                except ET.ParseError:
+                    pass
+
+            # 3. Extract and scan all XML text paragraphs in document/headers/footers/comments
+            xml_parts = [
+                n
+                for n in sorted(names)
+                if n == "word/document.xml"
+                or re.match(r"^word/(?:header|footer|comments)\d*\.xml$", n)
+            ]
+            for part in xml_parts:
+                part_raw = zf.read(part).decode("utf-8", errors="replace")
+                try:
+                    root = ET.fromstring(part_raw)
+                except ET.ParseError:
+                    continue
+                p_idx = 0
+                for elem in root.iter():
+                    if elem.tag.rsplit("}", 1)[-1] == "p":
+                        p_idx += 1
+                        text = "".join(
+                            t.text or ""
+                            for t in elem.iter()
+                            if t.tag.rsplit("}", 1)[-1] == "t"
+                        )
+                        if not text.strip():
+                            continue
+                        if expected_version in text:
+                            has_expected_ver = True
+                        ref = f"{part}:P{p_idx}"
+                        _scan_line(
+                            file_label,
+                            ref,
+                            text,
+                            expected_version,
+                            strict,
+                            True,
+                            violations,
+                        )
+    except (zipfile.BadZipFile, OSError) as exc:
+        violations.append(
+            Violation(
+                file=file_label,
+                line="0",
+                rule_id="IO-ERROR",
+                severity="ERROR",
+                match="",
+                message=f"Failed to inspect DOCX archive: {exc}",
+            )
+        )
+    return has_expected_ver
+
+
+def run_gate(
+    paths: List[str],
+    expected_version: str = "3.0.0",
+    strict: bool = False,
+    include_code: bool = False,
+) -> Tuple[List[Path], List[Violation]]:
+    files, missing = _discover_files(paths, include_code=include_code)
+    violations: List[Violation] = []
+
+    for m in missing:
+        violations.append(
+            Violation(
+                file=m,
+                line="0",
+                rule_id="PATH-NOT-FOUND",
+                severity="ERROR",
+                match=m,
+                message="Target path does not exist",
+            )
+        )
+
+    if not files and not missing:
+        violations.append(
+            Violation(
+                file=",".join(paths),
+                line="0",
+                rule_id="NO-FILES-SCANNED",
+                severity="ERROR",
+                match="",
+                message="No scannable files found under specified path(s)",
+            )
+        )
+        return files, violations
+
+    any_expected_version = False
+    for fpath in files:
+        if fpath.suffix.lower() == ".docx":
+            found_ver = _scan_docx_file(fpath, expected_version, strict, violations)
+        else:
+            found_ver = _scan_text_file(fpath, expected_version, strict, violations)
+        any_expected_version = any_expected_version or found_ver
+
+    if strict and files and not any_expected_version:
+        violations.append(
+            Violation(
+                file=str(files[0]),
+                line="1",
+                rule_id="VERSION-DRIFT",
+                severity="ERROR",
+                match="",
+                message=f"Strict mode: canonical version '{expected_version}' never appears across scanned documentation",
+            )
+        )
+
+    return files, violations
+
+
+def print_text_report(
+    files: List[Path],
+    violations: List[Violation],
+    expected_version: str,
+    strict: bool,
+) -> None:
+    status = "PASS" if not violations else "FAIL"
+    print("=" * 92)
+    print(
+        f"DOCS OPSEC/BRAND/VERSION RELEASE GATE : [{status}] "
+        f"(version={expected_version}, strict={strict})"
+    )
+    print(f"Files scanned : {len(files)} | Violations : {len(violations)}")
+    print("-" * 92)
+    if violations:
+        for v in violations:
+            snippet = f" [match={v.match!r}]" if v.match else ""
+            print(f"{v.file}:{v.line}: [{v.rule_id}] {v.message}{snippet}")
+    else:
+        for f in files:
+            print(f"  [OK] {f}")
+    print("=" * 92)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="USB An Toan v3.0 — OPSEC / Brand Sanitization / PII / Version-Drift Release Gate"
+    )
+    parser.add_argument(
+        "paths",
+        nargs="+",
+        help="File or directory path(s) to scan (.md, .txt, .docx, or any explicit file)",
+    )
+    parser.add_argument(
+        "--expected-version",
+        default="3.0.0",
+        help="Single Source of Truth version string (default: 3.0.0)",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Enable strict OPSEC/version mode (no deprecation/migration exemptions, requires version anchor)",
+    )
+    parser.add_argument(
+        "--include-code",
+        action="store_true",
+        help="Also traverse source/script/config files (.rs, .toml, .ps1, .py, .xml, .wxs, .rc, .manifest, .json) in directories",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format: text (default) or json",
+    )
+
+    args = parser.parse_args(argv)
+    files, violations = run_gate(
+        paths=args.paths,
+        expected_version=args.expected_version,
+        strict=args.strict,
+        include_code=args.include_code,
+    )
+
+    if args.format == "json":
+        payload = {
+            "status": "PASS" if not violations else "FAIL",
+            "expected_version": args.expected_version,
+            "strict": args.strict,
+            "include_code": args.include_code,
+            "files_scanned": [str(f) for f in files],
+            "violation_count": len(violations),
+            "violations": [asdict(v) for v in violations],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print_text_report(files, violations, args.expected_version, args.strict)
+
+    return 0 if not violations else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
