@@ -11,3 +11,16 @@ rustflags = [
     "-C", "link-arg=-lwinpthread",
     "-C", "link-arg=-Wl,-Bdynamic",
 ]
+
+# Note: /TSAWARE is emitted bin-only via cargo:rustc-link-arg-bins=/TSAWARE in
+# crates/usbat-{cli,gui}/build.rs so proc-macro DLLs never receive /TSAWARE.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "control-flow-guard",
+    "-C", "link-arg=/DYNAMICBASE",
+    "-C", "link-arg=/HIGHENTROPYVA",
+    "-C", "link-arg=/NXCOMPAT",
+    "-C", "link-arg=/CETCOMPAT",
+    "-C", "link-arg=/GUARD:CF",
+]

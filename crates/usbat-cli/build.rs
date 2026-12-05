@@ -18,7 +18,8 @@ fn main() {
 
     if target_env == "msvc" {
         let res_path = out_dir.join("cli_res.res");
-        let status = Command::new("rc.exe")
+        let rc_exe = find_rc();
+        let status = Command::new(&rc_exe)
             .arg("/nologo")
             .arg("/I")
             .arg(&assets_dir)
@@ -26,9 +27,10 @@ fn main() {
             .arg(&res_path)
             .arg(&rc_path)
             .status()
-            .expect("Failed to execute rc.exe for usbat-cli resources");
-        assert!(status.success(), "rc.exe failed with status: {status}");
-        println!("cargo:rustc-link-arg={}", res_path.display());
+            .unwrap_or_else(|e| panic!("Failed to execute {rc_exe} for usbat-cli resources: {e}"));
+        assert!(status.success(), "{rc_exe} failed with status: {status}");
+        println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        println!("cargo:rustc-link-arg-bins=/TSAWARE");
     } else {
         let obj_path = out_dir.join("cli_res.o");
         let windres = find_windres();
@@ -45,8 +47,39 @@ fn main() {
             .status()
             .unwrap_or_else(|e| panic!("Failed to execute {windres} for usbat-cli resources: {e}"));
         assert!(status.success(), "{windres} failed with status: {status}");
-        println!("cargo:rustc-link-arg={}", obj_path.display());
+        println!("cargo:rustc-link-arg-bins={}", obj_path.display());
     }
+}
+
+fn find_rc() -> String {
+    if let Ok(explicit) = env::var("RC") {
+        if !explicit.trim().is_empty() {
+            return explicit;
+        }
+    }
+    if Command::new("rc.exe")
+        .arg("/?")
+        .output()
+        .is_ok()
+    {
+        return "rc.exe".to_string();
+    }
+    let kits_bin = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Ok(entries) = std::fs::read_dir(&kits_bin) {
+        let mut versions: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        versions.sort();
+        versions.reverse();
+        for ver_dir in versions {
+            let candidate = ver_dir.join("x64").join("rc.exe");
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "rc.exe".to_string()
 }
 
 fn find_windres() -> String {

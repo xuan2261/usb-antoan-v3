@@ -8,4 +8,8 @@
 *.pfx
 *.p12
 dist/
+pilot-report.json
+.env
+.env.*
+*.vhdx
 .DS_Store
