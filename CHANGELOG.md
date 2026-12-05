@@ -4,6 +4,31 @@ All notable changes to **USB An Toàn** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.1.0] - 2026-12-05
+
+Personal Cross-OS Edition (**Windows / Linux / macOS**) — adds a zero-admin, pure-Rust Personal Anti-Virus Shield, full-tree Ed25519 vault sealing, safe quarantine, OOXML structural disarming, 1-click Win32 GUI workflows, and native multi-OS CI releases while remaining 100% backwards-compatible with all Tier-2 Windows Enterprise features.
+
+### Added
+
+- **Pure-Rust Cross-OS Anti-Virus Shield (`crates/usbat-core/src/shield.rs`):**
+  - Real **Magic-Byte sniffing** catching disguised executables regardless of filename extension: Windows PE (`MZ` + `PE\0\0`), Linux ELF (`\x7fELF`), and macOS Mach-O (`FEEDFACE`/`CEFAEDFE`/`FEEDFACF`/`CFFAEDFE`/`CAFEBABE`/`BEBAFECA`).
+  - Windows `.lnk` Shell Link inspector parsing UTF-8 and UTF-16LE bodies for LOLBins (`cmd.exe`, `powershell`, `pwsh`, `msiexec`, `mshta`, `wscript`, `cscript`, `regsvr32`, `rundll32`, `certutil`, `curl`, `bitsadmin`) and escalating to `Critical`.
+  - Cross-OS dangerous script detection (`.bat`/`.cmd`/`.ps1`/`.vbs`/`.js`/`.wsf`/`.hta`/`.sh`/`.command`/`.desktop`/`.app`/`.pkg`/`.dmg`/`.reg`/`.inf` and `#!` shebangs), Unicode BiDi override spoofing (`U+202E` RLO / `U+202A..=U+202E`, `U+2066..=U+2069`), double-extension spoofing (`*.pdf.exe`, `*.docx.lnk`), and Zip Bomb / encrypted-archive guards (`> 50:1` ratio or `> 256 MiB` uncompressed or `> 10,000` entries).
+  - **Pure-Rust Office OOXML Structural Disarmer (`disarm_ooxml_bytes`):** Detects and strips `vbaProject.bin`, `vbaData.xml`, `activeX/`, `embeddings/oleObject*`, `<Relationship ... TargetMode="External"/>`, and `DDEAUTO` from `.docx`/`.xlsx`/`.pptx`/`.docm`/`.xlsm`/`.pptm`, normalizes `[Content_Types].xml`, and converts macro extensions (`.docm`→`.docx`, `.xlsm`→`.xlsx`, `.pptm`→`.pptx`).
+  - **Pure-Rust PDF Active-Content Inspector:** Flags `/JavaScript`, `/JS`, `/OpenAction`, `/AA`, `/Launch`, `/EmbeddedFile`, `/RichMedia`, and `/XFA` tokens and blocks them by default during `safe-copy`.
+- **Personal Cross-OS Vault & Sanitization Engine (`crates/usbat-core/src/vault.rs`):**
+  - Zero-setup personal Ed25519 key management (`~/.usbat/personal.key` with `0600` permissions on Unix and `personal.pub`; `%USERPROFILE%\.usbat\` on Windows).
+  - Full-tree SHA-256 + Ed25519 sealing (`seal_usb` → `usbat-vault.json` + `usbat-vault.sig`), comprehensive threat & tamper scanning (`scan_usb` → `Clean`/`Suspicious`/`Infected`/`Tampered`), safe non-executable quarantine into `.usbat_quarantine/` + Windows hidden-file recovery (`clean_usb`), sanitized copy with pure-Rust OOXML disarming or optional local `dangerzone-cli` Pixel-CDR subprocess (`safe_copy_from_usb`), and real write-probe hardware write-protect check (`selftest_hardware_ro`).
+- **5 Personal Cross-OS CLI Commands (`crates/usbat-cli`):**
+  - Added `seal`, `scan`, `clean`, `safe-copy` (`--cdr office|dangerzone|none`, `--allow-pdf-active`), and `selftest-ro` running natively on Windows, Linux, and macOS with zero Administrator requirement and standardized exit codes (`0` Clean, `2` Suspicious/Infected, `3` Tampered).
+- **1-Click Personal Win32 GUI (`crates/usbat-gui` → `USBAnToan_v3.exe`):**
+  - Added 3 one-click Personal buttons working on both `exFAT` and `NTFS` USB drives: **"Niêm phong (Seal)"**, **"Quét & Diệt Virus"** (with instant 1-click **"Cách ly mã độc (Clean)"**), and **"Chép An Toàn về máy"** (auto-disarms OOXML into Desktop clean folder), alongside all existing Provision & Verify controls.
+- **Native Multi-OS CI/CD & Releases (`.github/workflows/ci-release.yml`, `scripts/Run-WindowsVHDX-Pilot.ps1`):**
+  - Added native Linux `x64` (`usbat-cli-linux-x86_64`) and real macOS Apple Silicon (`usbat-cli-macos-arm64`) build/test jobs alongside Windows `x64` MSVC (`USBAnToan_v3.exe`, `usbat-cli.exe`, `USBAnToan_v3.msi`, `USBAnToan_v3.1.0_Windows_x64_PilotBundle.zip`) with combined `SHA256SUMS.txt`.
+  - Added live Windows Pilot **Step 8b (Personal Shield E2E)** testing `seal`, malicious `.lnk` + disguised PE `.pdf` detection, `clean` quarantine, and `safe-copy` on real Windows.
+- **Documentation, Contract & Adversarial QA Suite:**
+  - Replaced manual with personal-first [`docs/HDSD_USB_AnToan_v3.1.md`](docs/HDSD_USB_AnToan_v3.1.md), updated honest Personal vs Hardware-RO vs Dangerzone boundaries in [`docs/SECURITY_BOUNDARY_CONTRACT.md`](docs/SECURITY_BOUNDARY_CONTRACT.md), froze [`plans/v3-upgrade/CONTRACT_V31.md`](plans/v3-upgrade/CONTRACT_V31.md), and expanded [`plans/v3-upgrade/QA_CHECKLIST.md`](plans/v3-upgrade/QA_CHECKLIST.md) with adversarial scenarios `SC-35`–`SC-40` backed by `crates/usbat-core/tests/shield_adversarial_test.rs`.
+
 ## [3.0.0] - 2026-12-05
 
 Initial **3.0.0** release of **USB An Toàn** — a native 64-bit Rust Tier-2 commodity USB provisioning, cryptographic verification, and air-gapped endpoint hardening suite for Windows 10 LTSC (1809+) / Windows 11 `x64`.
@@ -38,7 +63,7 @@ Initial **3.0.0** release of **USB An Toàn** — a native 64-bit Rust Tier-2 co
 - **Turnkey Gate G5 Windows VHDX Pilot Script** (`scripts/Run-WindowsVHDX-Pilot.ps1`):
   - Automates Windows 10/11 `x64` validation using either an ephemeral 128 MB VHDX (default) or `-PhysicalDriveLetter` hardware mode, outputting structured `pilot-report.json`.
 - **Documentation & 34-Scenario QA Traceability** (`docs/`, `plans/v3-upgrade/`):
-  - Tier-2 vs Tier-3 [`docs/SECURITY_BOUNDARY_CONTRACT.md`](docs/SECURITY_BOUNDARY_CONTRACT.md), 4-section Vietnamese [`docs/HDSD_USB_AnToan_v3.0.md`](docs/HDSD_USB_AnToan_v3.0.md), frozen Rust API contract (`plans/v3-upgrade/CONTRACT.md`), and 34-scenario QA matrix (`SC-01`–`SC-34`, `plans/v3-upgrade/QA_CHECKLIST.md`).
+  - Tier-2 vs Tier-3 [`docs/SECURITY_BOUNDARY_CONTRACT.md`](docs/SECURITY_BOUNDARY_CONTRACT.md), 4-section Vietnamese manual (`docs/HDSD_USB_AnToan_v3.0.md`, superseded by [`docs/HDSD_USB_AnToan_v3.1.md`](docs/HDSD_USB_AnToan_v3.1.md)), frozen Rust API contract (`plans/v3-upgrade/CONTRACT.md`), and 34-scenario QA matrix (`SC-01`–`SC-34`, `plans/v3-upgrade/QA_CHECKLIST.md`).
 
 ### Security
 
@@ -46,4 +71,5 @@ Initial **3.0.0** release of **USB An Toàn** — a native 64-bit Rust Tier-2 co
 - **Automated OPSEC / Brand / Version-Drift Release Gate** (`scripts/docs_release_gate.py`): Enforces zero PII/phone patterns, zero hardcoded credentials, zero legacy org/brand leaks, and strict `3.0.0` version consistency across documentation and code.
 - **CI/CD & Reproducible Release Pipeline** (`.github/workflows/ci-release.yml`): Runs verified Linux gates, native Windows `x64` MSVC builds, WiX v4 MSI packaging, live VHDX Pilot execution, and tagged GitHub Releases with least-privilege workflow permissions.
 
+[3.1.0]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.1.0
 [3.0.0]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.0.0

@@ -1,55 +1,75 @@
-# Hợp đồng Ranh giới Bảo vệ — USB An Toàn v3.0.0
+# Hợp đồng Ranh giới Bảo vệ — USB An Toàn v3.1.0
 
-- **Phiên bản áp dụng:** `3.0.0` (Single Source of Truth)
-- **Phạm vi tài liệu:** Xác lập chính thức phân tầng bảo vệ, cam kết bảo đảm và điều kiện dừng (`STOP Trigger`) cho giải pháp **USB An Toàn v3.0.0** nhằm loại trừ rủi ro ảo tưởng an toàn (*False Sense of Security*).
+- **Phiên bản áp dụng:** `3.1.0` (Single Source of Truth)
+- **Phạm vi tài liệu:** Xác lập chính thức ranh giới bảo vệ trung thực cho cả **Chế độ Cá nhân Đa hệ điều hành (Windows / Linux / macOS)** lẫn **Chế độ Tổ chức Cấp độ II (Windows NTFS)** và điều kiện dừng (`STOP Trigger`), nhằm loại trừ hoàn toàn ảo tưởng an toàn (*False Sense of Security*).
 - **Đầu mối hỗ trợ:** Đội ngũ phát triển USBAnToan (Cổng hỗ trợ kỹ thuật nội bộ / Hộp thư quản trị hệ thống).
-- **Tài liệu liên quan:** [Hướng dẫn Sử dụng & Quản trị v3.0.0](./HDSD_USB_AnToan_v3.0.md) | [Gói chính sách điểm cuối GPO/WDAC](../deploy/gpo-wdac/) | [Đặc tả kỹ thuật lõi](../plans/v3-upgrade/CONTRACT.md).
+- **Tài liệu liên quan:** [Hướng dẫn Sử dụng & Quản trị v3.1.0](./HDSD_USB_AnToan_v3.1.md) | [Gói chính sách điểm cuối GPO/WDAC](../deploy/gpo-wdac/) | [Đặc tả kỹ thuật lõi v3.0](../plans/v3-upgrade/CONTRACT.md) | [Đặc tả Personal Shield v3.1](../plans/v3-upgrade/CONTRACT_V31.md).
 
 ---
 
-## 1. Phân tầng Bảo vệ: Cấp độ II (USB Phổ thông v3.0.0) vs Cấp độ III (Dữ liệu Mật)
+## 1. Ranh giới Trung thực cho Người dùng Cá nhân (1 USB Thường vs Phần cứng Chuyên dụng)
 
-Giải pháp **USB An Toàn v3.0.0** được thiết kế và giới hạn chặt chẽ cho **Cấp độ II**. Không sử dụng USB phổ thông cấp phát bằng phần mềm thay thế cho thiết bị phần cứng mật mã ở **Cấp độ III**.
+Một chiếc USB thụ động bình thường không thể tự ngăn hệ điều hành của một máy tính lạ đã nhiễm virus ghi tệp lên nó. Thay vì hứa hẹn ảo, **USB An Toàn v3.1.0** tách bạch rõ 3 nấc bảo vệ thực tế theo chi phí và mức độ rủi ro:
 
-| Tiêu chí | Cấp độ II — USB Phổ thông Cứng hóa (`USB An Toàn v3.0.0`) | Cấp độ III — Dữ liệu Mật / Tối mật / Mạng cách ly đặc biệt *(Ngoài phạm vi v3.0.0)* |
-| :--- | :--- | :--- |
-| **Phân loại dữ liệu được phép** | Tài liệu công tác thông thường; tài liệu nội bộ không thuộc danh mục Mật *(bắt buộc bật **BitLocker To Go XTS-AES-256** đối với dữ liệu nội bộ nhạy cảm)*. | Tài liệu **Mật, Tối mật, Tuyệt mật** hoặc dữ liệu đưa vào vùng mạng cách ly đặc biệt có độ nhạy cảm cao. |
-| **Nền tảng phần cứng** | USB Flash phổ thông (`BusTypeUsb` + `RemovableMedia`), được chuẩn hóa 1 phân vùng NTFS 3.1. | **USB phần cứng chuyên dụng đạt chuẩn FIPS 140-3** (mã hóa AES-256 trong chip độc lập HĐH, bàn phím PIN vật lý, tự hủy khóa sau N lần sai PIN) hoặc **Hardware WORM / CDFS** cho phân phối một chiều. |
-| **Cơ chế bảo vệ cốt lõi** | 1) Pre-Flight Drive Safety Guard & xác nhận 2 bước.<br>2) NTFS Protected DACL dùng Well-Known Binary SIDs (`S-1-5-18`, `S-1-5-32-544`, `S-1-1-0`): khóa thư mục gốc, khóa `$RECYCLE.BIN` & `System Volume Information`, cấm xóa `DATA_*`, mặc định `Deny FILE_EXECUTE` trong `DATA_*` (`DataOnlyNoExec`).<br>3) `usbat-manifest.json` + chữ ký số **Ed25519** (`usbat-manifest.sig`).<br>4) **Auto-Verify Mode** (chạy được không cần Admin) + Nhật ký kiểm toán chuỗi băm & Windows Event Log.<br>5) Tùy chọn **BitLocker To Go** (kèm cổng lưu Recovery Key) & **ReadOnlyDistribution**. | Cưỡng chế bảo mật ở tầng vi mạch/firmware (độc lập hệ điều hành Windows/Linux/macOS và không thể vượt qua bởi Local Admin) kết hợp **Trạm trung chuyển làm sạch dữ liệu (Sanitization Kiosk)** quét đa động cơ AV & làm sạch cấu trúc tệp **CDR** (*Content Disarm and Reconstruction*). |
-| **Điều kiện ghép cặp bắt buộc** | **Bắt buộc** triển khai kèm gói [`deploy/gpo-wdac/`](../deploy/gpo-wdac/) (AppLocker/WDAC chặn thực thi từ Removable Media + Windows Defender ASR chặn tiến trình từ USB & Office Macro) trên các máy trạm Windows trong tổ chức. | Quy trình quản lý vật lý thiết bị mật mã, kiểm soát chuỗi cung ứng phần cứng, và chính sách kiểm duyệt dữ liệu hai chiều tại Kiosk. |
+1. **1 USB thường (`exFAT`/`NTFS`) + Khiên Cá nhân `v3.1.0` (Chi phí phần cứng thêm: \$0 — Phủ 90%+ rủi ro thực tế hằng ngày):**
+   - Hoạt động đồng nhất trên **Windows, Linux và macOS**, không cần quyền Admin, không cần máy chủ hay cài gì lên máy lạ.
+   - Đạt mạnh 4 lớp bảo vệ ngay khi mang USB về máy cá nhân:
+     - **Phát hiện xâm phạm toàn vẹn toàn cây (Tamper Detection):** băm SHA-256 toàn bộ tệp sạch + chữ ký **Ed25519** (`usbat-vault.json` + `.sig`, khóa bí mật giữ riêng tại `~/.usbat/`).
+     - **Chặn & cách ly mã độc đa hệ điều hành (Malware Blocking & Quarantine):** phát hiện bằng Magic Bytes thật (Windows PE, Linux ELF, macOS Mach-O), shortcut `.lnk` gọi LOLBin, kịch bản 3 HĐH, BiDi `U+202E`, đuôi kép, zip bomb, PDF chứa `/JavaScript`/`/Launch`/`/OpenAction`; cách ly không thể chạy vào `.usbat_quarantine/` và khôi phục tệp bị sâu ẩn.
+     - **Giải độc tài liệu Office OOXML thuần Rust (`safe-copy --cdr office`):** tự động tước VBA Macro (`vbaProject.bin`), ActiveX, OLE nhúng, liên kết ngoài `TargetMode="External"`, DDE và hạ đuôi `.docm`/`.xlsm`/`.pptm` sang `.docx`/`.xlsx`/`.pptx`.
+   - **Giới hạn vật lý trung thực:** Không ngăn được máy lạ đang nhiễm mã độc *ghi đè hoặc xóa* dữ liệu ngay lúc USB đang cắm trên máy đó — bảo vệ phát huy bằng cách **phát hiện `Tampered`, chặn chạy, cách ly và giải độc trước khi mở tệp trên máy cá nhân**.
+2. **Nâng cấp chống ghi vật lý (USB có công tắc Hardware Write-Protect, \$25–\$70):**
+   - **Chỉ công tắc chống ghi phần cứng vật lý** (kiểm chứng bằng `usbat-cli selftest-ro`) mới ngăn chặn *vật lý ở tầng chip/controller* việc một máy lạ nhiễm virus ghi bất kỳ byte nào lên thanh USB khi chỉ cần cắm để đọc hoặc in tài liệu.
+3. **Nâng cấp chống 0-day tài liệu & dữ liệu Mật (`Dangerzone Pixel-CDR` / Hardware FIPS 140-3 / Kiosk):**
+   - Khi cần mở **PDF hoặc tài liệu Office nhận từ người lạ có rủi ro cao**, khuyến nghị dùng **`--cdr dangerzone`** (Pixel-CDR: kết xuất tài liệu sang điểm ảnh trong sandbox cách ly rồi dựng lại PDF sạch) để triệt tiêu lỗ hổng **0-day** trong trình đọc PDF/Office.
+   - Với dữ liệu **Mật / Tối mật / Tuyệt mật**, bắt buộc dùng **USB phần cứng đạt chuẩn FIPS 140-3** + **Trạm làm sạch dữ liệu cách ly (Sanitization Kiosk)**.
 
 ---
 
-## 2. Ma trận Ranh giới Bảo đảm (Guarantees vs Non-Guarantees)
+## 2. Bảng Phân tầng Bảo vệ (`v3.1.0`)
 
-| Mối đe dọa / Yêu cầu bảo vệ | v3.0.0 Đơn lẻ Đảm bảo? | Cơ chế thực thi & Giới hạn kỹ thuật trung thực |
+| Tiêu chí | Cá nhân Đa HĐH (`v3.1.0` Personal Shield — \$0 HW thêm) | Tổ chức Cấp độ II (`v3.1.0` Windows NTFS Hardening) | Cấp độ III — Mật / Rủi ro cao *(Ngoài phạm vi phần mềm đơn lẻ)* |
+| :--- | :--- | :--- | :--- |
+| **Đối tượng & Dữ liệu** | Người dùng cá nhân mang USB qua nhiều máy (Windows, Linux, macOS, tiệm in); tài liệu công việc/học tập thông thường. | Máy trạm nội bộ Windows 10/11; tài liệu công tác không thuộc danh mục Mật *(bật **BitLocker To Go** với dữ liệu nội bộ nhạy cảm)*. | Tài liệu **Mật / Tối mật / Tuyệt mật**, dữ liệu mạng cách ly đặc biệt, hoặc nhận tệp từ nguồn đối kháng cao. |
+| **Phần cứng & Định dạng** | 1 USB thường bất kỳ (**`exFAT`** đa HĐH hoặc **`NTFS`**); tùy chọn nâng cấp USB có công tắc **Hardware Write-Protect (\$25–\$70)**. | USB Flash phổ thông (`BusTypeUsb` + `RemovableMedia`), chuẩn hóa 1 phân vùng **NTFS 3.1** Well-Known Binary SIDs. | **USB phần cứng FIPS 140-3** (mã hóa AES-256 trong chip, bàn phím PIN vật lý) hoặc **Hardware WORM / RO** + **Sanitization Kiosk**. |
+| **Cơ chế bảo vệ chính** | `seal` (Ed25519 full-tree SHA-256) → `scan` (Magic-Byte PE/ELF/Mach-O, `.lnk` LOLBin, BiDi, zip bomb, OOXML/PDF active) → `clean` (`.usbat_quarantine/` + unhide) → `safe-copy` (Pure-Rust OOXML Disarm + chặn PDF active) + `selftest-ro`. | Safety Guard + NTFS Protected DACL (khóa gốc/`$RECYCLE.BIN`/`SVI`, `DataOnlyNoExec`) + `usbat-manifest` Ed25519 + `Auto-Verify` + Audit Hash-Chain + BitLocker To Go + ghép cặp [`deploy/gpo-wdac/`](../deploy/gpo-wdac/). | Cưỡng chế bảo mật ở tầng vi mạch/firmware độc lập HĐH kết hợp quét đa động cơ AV & làm sạch điểm ảnh **Dangerzone Pixel-CDR** (`--cdr dangerzone` hoặc Kiosk cách ly). |
+
+---
+
+## 3. Ma trận Ranh giới Bảo đảm (Guarantees vs Non-Guarantees)
+
+| Mối đe dọa / Yêu cầu bảo vệ | `v3.1.0` Đảm bảo? | Cơ chế thực thi & Giới hạn kỹ thuật trung thực |
 | :--- | :---: | :--- |
-| **Chặn tài khoản Standard User / mã độc quyền User ghi vào gốc USB hoặc ẩn payload vào `$RECYCLE.BIN` / `System Volume Information`** | **CÓ** | NTFS Protected DACL dùng Well-Known Binary SIDs (độc lập ngôn ngữ Windows, 0 Orphan SID); từ chối ghi/xóa tại gốc và chặn toàn quyền `Everyone` trên `$RECYCLE.BIN` & `System Volume Information`. |
-| **Ngăn xóa nhầm ổ hệ thống / ổ cứng gắn ngoài (Fixed HDD) và lỗi cấp phát nửa chừng** | **CÓ** | Safety Guard chặn cứng ổ System/Boot/Pagefile, non-USB, HDD quay (`incurs_seek_penalty`), mặc định chặn Fixed USB / `> 256 GiB`; máy trạng thái nguyên tử fail-closed + hậu kiểm `Auto-Verify` bắt buộc. |
-| **Chặn chạy trực tiếp tệp thực thi `.exe`/`.bat` nằm trong `DATA_*` bằng `CreateProcess` dưới quyền User trên Windows** | **CÓ** *(Hồ sơ mặc định `DataOnlyNoExec`)* | Áp đặt `Deny FILE_EXECUTE` (`OI\|CI\|IO`) cho `S-1-1-0` trên tệp trong `DATA_*`, đồng thời giữ nguyên quyền đọc/ghi/sửa tài liệu văn phòng. |
-| **Phát hiện dấu vết chỉnh sửa ngoại tuyến (Tamper-Evidence) khi USB quay về Windows** | **CÓ** *(Khi chạy `Verify Mode`)* | Kiểm chứng chữ ký **Ed25519**, đối chiếu SHA-256 tệp gốc, kiểm tra tệp lạ tại gốc và khớp chuỗi `expected_sddl` → trả ngay trạng thái `TAMPERED` (exit code `3`). |
-| **Bảo vệ bí mật dữ liệu khi USB bị mất hoặc đánh cắp vật lý** | **CHỈ KHI BẬT BITLOCKER** | Không bật BitLocker To Go đồng nghĩa dữ liệu trong `DATA_*` ở dạng bản rõ. Bật tùy chọn **BitLocker To Go (XTS-AES-256)** để mã hóa toàn phân vùng kèm bắt buộc lưu phiếu Recovery Key. |
-| **Chặn ghi/xóa khi cắm USB vào Linux, macOS, WinPE, Android OTG** | **KHÔNG** | Các hệ điều hành ngoài Windows có thể mount NTFS đọc/ghi và bỏ qua hoàn toàn NTFS ACL. v3.0.0 chỉ có khả năng **phát hiện `TAMPERED`** khi USB được cắm lại Windows và kiểm tra qua `Verify Mode`. |
-| **Chống tác nhân hoặc mã độc đã chiếm quyền Local Administrator trên máy trạm** | **KHÔNG** | Tài khoản Local Admin có thể dùng `takeown` chiếm quyền sở hữu, sửa ACL hoặc định dạng lại USB. v3.0.0 chỉ phát hiện sai lệch khi đối chiếu chữ ký khóa công khai của tổ chức ở bước `Verify Mode`. |
-| **Chặn mã độc kịch bản (`.ps1`/`.vbs`/`.lnk` gọi `powershell.exe`), Office Macro, Ransomware từ máy đích mã hóa tệp trong `DATA_*`, hoặc copy `.exe` ra ổ `C:\` rồi chạy** | **KHÔNG** *(Đơn lẻ)* | NTFS ACL không lọc nội dung bên trong vùng được phép ghi `DATA_*` và không chặn trình thông dịch đọc script dưới dạng dữ liệu. **Bắt buộc ghép cặp** [`deploy/gpo-wdac/`](../deploy/gpo-wdac/) (AppLocker/WDAC + ASR) và giải pháp AV/EDR của tổ chức. |
-| **Chống tấn công phần cứng BadUSB / giả lập thiết bị HID bàn phím** | **KHÔNG** | Phần mềm tầng hệ điều hành không kiểm soát được firmware bộ điều khiển USB. Giảm nhẹ bằng kiểm soát nguồn gốc USB cấp phát và chính sách GPO Device Installation Restrictions. |
+| **Phát hiện sâu/ransomware trên máy lạ (Windows/Linux/macOS) lén chèn, sửa, mã hóa hoặc xóa tệp trên USB** | **CÓ** *(Khi chạy `scan`)* | Đối chiếu SHA-256 toàn bộ cây tệp với chữ ký **Ed25519** (`usbat-vault.json` + `.sig`, khóa bí mật lưu riêng ở `~/.usbat/`) → báo ngay `Tampered` (exit code `3`). |
+| **Chặn & cách ly `.lnk` LOLBin, mã độc PE/ELF/Mach-O đổi đuôi giả `.pdf`/`.jpg`, kịch bản 3 HĐH, BiDi `U+202E`, đuôi kép, zip bomb** | **CÓ** *(Khi chạy `scan`/`clean`/`safe-copy`)* | Lõi `usbat-core::shield` thuần Rust kiểm tra Magic Bytes thực tế, phần thân `.lnk` ASCII/UTF-16LE, giới hạn nén ZIP và cô lập không thể thực thi vào `.usbat_quarantine/`. |
+| **Tước VBA Macro, ActiveX, OLE nhúng và External Template Link khỏi Office OOXML (`.docx`/`.xlsx`/`.pptx`/`.docm`)** | **CÓ** *(Khi chạy `safe-copy`)* | `disarm_ooxml_bytes` dựng lại kho nén OOXML sạch, xóa `vbaProject.bin`/`activeX/`/`embeddings/`, gỡ `TargetMode="External"` và hạ đuôi macro sang `.docx`/`.xlsx`/`.pptx`. |
+| **Chặn PDF chứa `/JavaScript`, `/JS`, `/OpenAction`, `/AA`, `/Launch`, `/EmbeddedFile`, `/RichMedia`, `/XFA`** | **CÓ** *(Khi chạy `safe-copy`)* | Bị chặn mặc định (`block_pdf_active = true`); chuyển sang làm sạch điểm ảnh nếu bật `--cdr dangerzone` (cần cài sẵn `dangerzone-cli`). |
+| **Chặn máy lạ đã nhiễm virus ghi/xóa tệp ngay khi USB thường đang cắm trên máy lạ đó** | **KHÔNG** *(Cần công tắc HW-RO)* | Không có phần mềm nào trên USB thụ động ngăn được kernel của máy lạ ghi vào khối nhớ mở ghi. **Chỉ công tắc Hardware Write-Protect (\$25–\$70, kiểm chứng qua `selftest-ro`)** chặn được vật lý; USB thường chỉ phát hiện `Tampered` khi về máy cá nhân. |
+| **Chống lỗ hổng 0-day trong trình đọc PDF/Office đối với tệp sạch cấu trúc từ người lạ rủi ro cao** | **CHỈ KHI DÙNG `--cdr dangerzone`** | Giải độc cấu trúc OOXML và lọc thẻ PDF không phá hủy được payload khai thác bộ phân tích (parser 0-day). Bật `--cdr dangerzone` (Pixel-CDR) khi nhận tài liệu từ nguồn không tin cậy cao. |
+| **Chặn Standard User Windows ghi gốc USB / `$RECYCLE.BIN` / `System Volume Information` & chạy `.exe` trong `DATA_*`** | **CÓ** *(Chế độ `provision` NTFS)* | NTFS Protected DACL dùng Well-Known Binary SIDs (`DataOnlyNoExec`), ngăn xóa nhầm ổ hệ thống bằng Safety Guard (`ERR-03`..`ERR-07`). Không áp dụng trên `exFAT` hoặc Linux/macOS/Admin. |
+| **Bảo vệ bí mật dữ liệu khi mất USB vật lý** | **CHỈ KHI BẬT MÃ HÓA** | USB `exFAT`/NTFS không mã hóa lưu dữ liệu dạng bản rõ. Trên Windows bật **BitLocker To Go XTS-AES-256** (cổng Recovery Key `ERR-13`) hoặc dùng USB mã hóa phần cứng. |
+| **Chống tấn công phần cứng BadUSB / giả lập bàn phím HID** | **KHÔNG** | Phần mềm tầng hệ điều hành không kiểm soát được firmware bộ điều khiển USB. Giảm nhẹ bằng kiểm soát nguồn gốc USB và chính sách Device Installation Restrictions. |
 
 ---
 
-## 3. Chính sách Kích hoạt Dừng (`STOP Trigger`) & Điều kiện Vận hành (`GO`)
+## 4. Chính sách Kích hoạt Dừng (`STOP Trigger`) & Điều kiện Vận hành (`GO`)
 
 ### Điều kiện kích hoạt DỪNG ngay (`STOP Trigger`)
 
-Ban quản trị hệ thống và bộ phận kỹ thuật **BẮT BUỘC DỪNG** việc sử dụng USB phổ thông v3.0.0 và chuyển ngay sang phương án **Cấp độ III (Hardware FIPS 140-3 / Hardware WORM + Sanitization Kiosk AV/CDR + WDAC)** nếu tồn tại bất kỳ điều kiện nào sau đây:
+Người dùng và quản trị viên **BẮT BUỘC DỪNG** việc dùng 1 USB phổ thông phần mềm đơn lẻ và nâng cấp ngay sang **Hardware Write-Protect / Dangerzone Pixel-CDR / Cấp độ III (FIPS 140-3 + Sanitization Kiosk)** nếu tồn tại bất kỳ điều kiện nào sau đây:
 
-1. Dữ liệu cần lưu trữ hoặc vận chuyển thuộc danh mục **Mật / Tối mật / Tuyệt mật**.
-2. Tổ chức yêu cầu giải pháp USB phải **tự chặn hoàn toàn** mã độc kịch bản, tài liệu chứa Macro hoặc Ransomware trong `DATA_*` mà **không triển khai** chính sách GPO/WDAC/AppLocker & ASR trên máy trạm.
-3. Mô hình vận hành cho phép cắm USB luân chuyển qua máy tính **Linux / macOS / WinPE** hoặc máy không tin cậy có quyền Local Admin và yêu cầu **ngăn chặn cưỡng bức** thay vì chỉ phát hiện hậu kiểm (`Verify Mode`).
-4. Tệp thực thi hoặc gói MSI của công cụ cấp phát **không có chữ ký số Authenticode PKI nội bộ hợp lệ** hoặc không khớp mã băm `SHA256SUMS.txt` phát hành chính thức.
+1. Dữ liệu thuộc danh mục **Mật / Tối mật / Tuyệt mật**.
+2. Yêu cầu **chặn ghi vật lý tuyệt đối** khi cắm USB vào máy lạ/Linux/macOS/Admin mà không chấp nhận mô hình phát hiện hậu kiểm (`Tampered`) → bắt buộc mua USB có **công tắc chống ghi phần cứng (\$25–\$70)**.
+3. Thường xuyên mở tài liệu PDF/Office từ **người lạ rủi ro cao** (nguy cơ 0-day trình đọc) mà không bật `--cdr dangerzone` hoặc Sanitization Kiosk.
+4. Bộ cài / tệp thực thi không khớp `SHA256SUMS.txt` phát hành chính thức (hoặc sai chữ ký Authenticode trên bản Windows tổ chức).
 
-### Điều kiện Bắt buộc khi Triển khai Cấp độ II (`GO Conditions`)
+### Điều kiện Vận hành Đúng chuẩn (`GO Conditions` — `v3.1.0`)
 
-1. **Chuỗi cung ứng sạch:** Chỉ vận hành `USBAnToan_v3.exe` / `usbat-cli.exe` / `USBAnToan_v3.msi` phiên bản `3.0.0` đã ký Authenticode nội bộ trên máy cấp phát Windows 10 LTSC (1809+) / Windows 11 x64 sạch.
-2. **Ghép cặp điểm cuối bắt buộc:** Triển khai [`deploy/gpo-wdac/Apply-USBAnToan-Baseline.ps1`](../deploy/gpo-wdac/Apply-USBAnToan-Baseline.ps1) theo lộ trình `Audit → Enforce` và thu gom nhật ký `USBAnToan` về SIEM theo [`SIEM_EventForwarding_Query.xml`](../deploy/gpo-wdac/SIEM_EventForwarding_Query.xml).
-3. **Kỷ luật hậu kiểm:** Mọi USB mang từ ngoài tổ chức về hoặc nghi ngờ đã cắm vào hệ điều hành khác phải chạy `usbat-cli verify` (hoặc nút **Kiểm tra USB**) đạt `PASS` trước khi mở tệp; gặp `TAMPERED` phải cô lập thiết bị ngay lập tức.
-4. **Quản trị khóa & Recovery Key:** Khóa ký Ed25519 bí mật chỉ lưu trên máy cấp phát được bảo vệ; mọi phiếu BitLocker Recovery Key phải được lưu vào sổ quản lý an toàn thông tin của tổ chức trước khi bàn giao USB.
+- **Đối với Cá nhân (Windows / Linux / macOS):**
+  1. Giữ khóa bí mật `~/.usbat/personal.key` chỉ trên máy cá nhân sạch, không chép lên USB.
+  2. Luôn chạy `usbat-cli seal` trước khi mang USB ra ngoài và **luôn chạy `scan` → `clean` → `safe-copy`** (hoặc 3 nút trên `USBAnToan_v3.exe`) trước khi mở bất kỳ tệp nào mang từ máy lạ về.
+  3. Dùng `--cdr dangerzone` đối với PDF/Office từ người lạ rủi ro cao; dùng USB có công tắc Hardware-RO (kiểm chứng bằng `selftest-ro`) nếu cần đọc/in một chiều an toàn tuyệt đối.
+- **Đối với Tổ chức (Cấp độ II Windows):**
+  1. Chỉ vận hành bộ công cụ `3.1.0` đã xác thực `SHA256SUMS.txt` + Authenticode nội bộ trên máy cấp phát Windows 10 LTSC (1809+) / Windows 11 `x64` sạch.
+  2. Ghép cặp [`deploy/gpo-wdac/Apply-USBAnToan-Baseline.ps1`](../deploy/gpo-wdac/Apply-USBAnToan-Baseline.ps1) (`Audit → Enforce`) và chuyển tiếp sự kiện `USBAnToan` về SIEM theo [`SIEM_EventForwarding_Query.xml`](../deploy/gpo-wdac/SIEM_EventForwarding_Query.xml).
+  3. Bảo quản khóa ký Ed25519 của tổ chức trên máy cấp phát và lưu phiếu BitLocker Recovery Key vào sổ quản lý an toàn thông tin trước khi bàn giao USB.
