@@ -1,4 +1,4 @@
-name: CI & Windows Release (USB An Toan v3.0.0)
+name: CI & Cross-OS Release (USB An Toan v3.1.0)
 
 on:
   push:
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   linux-gates:
-    name: Linux Gates (Tests, OPSEC, XML/WXS, GNU Cross-Build & PE Gate)
+    name: Linux Gates & x64 CLI (Tests, OPSEC, XML/WXS, Native Linux + GNU Cross-Build)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -45,14 +45,26 @@ jobs:
             mingw-w64-tools \
             python3-pefile
 
-      - name: Run workspace tests on Linux (Gate G1)
+      - name: Run workspace tests on Linux (Gate G1 — v3.0 + v3.1 Shield)
         run: cargo test --workspace
+
+      - name: Build native Linux x64 release CLI & stage artifact
+        run: |
+          set -euo pipefail
+          cargo build --release -p usbat-cli
+          mkdir -p dist
+          cp target/release/usbat-cli dist/usbat-cli-linux-x86_64
+          chmod +x dist/usbat-cli-linux-x86_64
+          ./dist/usbat-cli-linux-x86_64 --version
 
       - name: Run strict OPSEC, brand sanitization & version-drift gate (Gate G3)
         run: |
+          set -euo pipefail
+          ls -la docs/
           /usr/bin/python3 scripts/docs_release_gate.py \
             --strict \
             --include-code \
+            --expected-version 3.1.0 \
             Cargo.toml crates/ deploy/ docs/ plans/ scripts/ README.md CHANGELOG.md .github/
 
       - name: Validate GPO/WDAC/AppLocker/SIEM XML and WiX v4 WXS well-formedness (Gate G4)
@@ -77,14 +89,60 @@ jobs:
       - name: Verify PE32+ hardening and brand sanitization (x86_64-pc-windows-gnu)
         run: |
           /usr/bin/python3 scripts/verify_pe_hardening.py \
-            --expected-version 3.0.0.0 \
+            --expected-version 3.1.0.0 \
             --expected-company USBAnToan \
-            --expected-product "USB An Toan v3.0" \
+            --expected-product "USB An Toan v3.1" \
             target/x86_64-pc-windows-gnu/release/usbat-cli.exe \
             target/x86_64-pc-windows-gnu/release/USBAnToan_v3.exe
 
+      - name: Upload Linux x64 CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-cli
+          if-no-files-found: error
+          retention-days: 30
+          path: dist/usbat-cli-linux-x86_64
+
+  macos-build-test:
+    name: macOS ARM64 Native Build & Tests (Apple Silicon)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-arm64-cli
+
+      - name: Run usbat-core & usbat-cli tests natively on macOS ARM64
+        run: cargo test -p usbat-core -p usbat-cli
+
+      - name: Build native macOS ARM64 release CLI & stage artifact
+        run: |
+          set -euo pipefail
+          uname -m
+          cargo build --release -p usbat-cli
+          mkdir -p dist
+          cp target/release/usbat-cli dist/usbat-cli-macos-arm64
+          chmod +x dist/usbat-cli-macos-arm64
+          file dist/usbat-cli-macos-arm64
+          ./dist/usbat-cli-macos-arm64 --version
+
+      - name: Upload macOS ARM64 CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-cli
+          if-no-files-found: error
+          retention-days: 30
+          path: dist/usbat-cli-macos-arm64
+
   windows-msvc-build-pilot:
-    name: Windows x64 MSVC Build, WiX v4 MSI & Live VHDX Pilot
+    name: Windows x64 MSVC Build, WiX v4 MSI & Live VHDX + Shield Pilot
     runs-on: windows-latest
     timeout-minutes: 35
     defaults:
@@ -151,9 +209,9 @@ jobs:
       - name: Verify PE32+ hardening, Static CRT, CFG & brand sanitization (MSVC)
         run: |
           python scripts/verify_pe_hardening.py `
-            --expected-version 3.0.0.0 `
+            --expected-version 3.1.0.0 `
             --expected-company USBAnToan `
-            --expected-product "USB An Toan v3.0" `
+            --expected-product "USB An Toan v3.1" `
             target/x86_64-pc-windows-msvc/release/usbat-cli.exe `
             target/x86_64-pc-windows-msvc/release/USBAnToan_v3.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -193,7 +251,7 @@ jobs:
           }
           Get-Item -LiteralPath dist\USBAnToan_v3.msi | Select-Object Name, Length
 
-      - name: Run Live Gate G5 VHDX Pilot on Windows x64 (Elevated Admin)
+      - name: Run Live Gate G5 VHDX & Personal Shield Pilot on Windows x64 (Elevated Admin)
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\Run-WindowsVHDX-Pilot.ps1 `
             -BinDir target\x86_64-pc-windows-msvc\release `
@@ -210,7 +268,7 @@ jobs:
           Copy-Item -LiteralPath target\x86_64-pc-windows-msvc\release\usbat-cli.exe -Destination dist\usbat-cli.exe -Force
 
           $stageRoot = Join-Path $env:RUNNER_TEMP 'usbat_pilot_bundle_stage'
-          $bundleDir = Join-Path $stageRoot 'USBAnToan_v3.0.0'
+          $bundleDir = Join-Path $stageRoot 'USBAnToan_v3.1.0'
           if (Test-Path -LiteralPath $stageRoot) {
             Remove-Item -LiteralPath $stageRoot -Recurse -Force
           }
@@ -225,7 +283,7 @@ jobs:
           Copy-Item -LiteralPath README.md -Destination (Join-Path $bundleDir 'README.md') -Force
           Copy-Item -LiteralPath plans\v3-upgrade\QA_CHECKLIST.md -Destination (Join-Path $bundleDir 'QA_CHECKLIST.md') -Force
 
-          $zipPath = Join-Path (Resolve-Path 'dist').Path 'USBAnToan_v3.0.0_Windows_x64_PilotBundle.zip'
+          $zipPath = Join-Path (Resolve-Path 'dist').Path 'USBAnToan_v3.1.0_Windows_x64_PilotBundle.zip'
           if (Test-Path -LiteralPath $zipPath) {
             Remove-Item -LiteralPath $zipPath -Force
           }
@@ -236,7 +294,7 @@ jobs:
             'USBAnToan_v3.exe',
             'usbat-cli.exe',
             'USBAnToan_v3.msi',
-            'USBAnToan_v3.0.0_Windows_x64_PilotBundle.zip',
+            'USBAnToan_v3.1.0_Windows_x64_PilotBundle.zip',
             'pilot-report.json'
           )
           $sumLines = foreach ($name in $hashTargets) {
@@ -254,7 +312,7 @@ jobs:
             (New-Object System.Text.UTF8Encoding($false))
           )
 
-          Write-Host "=== SHA256SUMS.txt ==="
+          Write-Host "=== Windows SHA256SUMS.txt ==="
           Get-Content -LiteralPath $sumsPath
 
       - name: Upload Windows x64 release artifact
@@ -267,15 +325,16 @@ jobs:
             dist/USBAnToan_v3.exe
             dist/usbat-cli.exe
             dist/USBAnToan_v3.msi
-            dist/USBAnToan_v3.0.0_Windows_x64_PilotBundle.zip
+            dist/USBAnToan_v3.1.0_Windows_x64_PilotBundle.zip
             dist/SHA256SUMS.txt
             dist/pilot-report.json
 
   github-release:
-    name: Publish GitHub Release
+    name: Publish Cross-OS GitHub Release (Windows + Linux + macOS)
     if: startsWith(github.ref, 'refs/tags/v')
     needs:
       - linux-gates
+      - macos-build-test
       - windows-msvc-build-pilot
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -291,11 +350,41 @@ jobs:
           name: windows-x64-release
           path: release-assets
 
-      - name: Verify SHA256SUMS.txt before publishing
+      - name: Download verified Linux x64 CLI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-x64-cli
+          path: release-assets
+
+      - name: Download verified macOS ARM64 CLI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64-cli
+          path: release-assets
+
+      - name: Verify Windows checksums and generate combined Cross-OS SHA256SUMS.txt
         run: |
           set -euo pipefail
           cd release-assets
+          # Verify integrity of Windows-staged artifacts first
           sha256sum -c SHA256SUMS.txt
+
+          ASSETS_TO_HASH=(
+            USBAnToan_v3.exe
+            usbat-cli.exe
+            USBAnToan_v3.msi
+            USBAnToan_v3.1.0_Windows_x64_PilotBundle.zip
+            usbat-cli-linux-x86_64
+            usbat-cli-macos-arm64
+            pilot-report.json
+          )
+          for f in "${ASSETS_TO_HASH[@]}"; do
+            test -f "$f"
+          done
+          sha256sum "${ASSETS_TO_HASH[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          echo "=== Combined Cross-OS SHA256SUMS.txt ==="
+          cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
         env:
@@ -307,7 +396,9 @@ jobs:
             release-assets/USBAnToan_v3.exe
             release-assets/usbat-cli.exe
             release-assets/USBAnToan_v3.msi
-            release-assets/USBAnToan_v3.0.0_Windows_x64_PilotBundle.zip
+            release-assets/USBAnToan_v3.1.0_Windows_x64_PilotBundle.zip
+            release-assets/usbat-cli-linux-x86_64
+            release-assets/usbat-cli-macos-arm64
             release-assets/SHA256SUMS.txt
             release-assets/pilot-report.json
           )
@@ -318,6 +409,6 @@ jobs:
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
             gh release create "$TAG" "${ASSETS[@]}" \
-              --title "USB An Toan ${TAG}" \
+              --title "USB An Toan ${TAG} (Windows + Linux + macOS)" \
               --generate-notes
           fi

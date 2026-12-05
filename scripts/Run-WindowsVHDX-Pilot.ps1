@@ -2,40 +2,45 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Turnkey Gate G5 Windows Pilot Validation Script for USB An Toan v3.0.0 (VHDX & Physical USB).
+    Turnkey Gate G5 Windows Pilot Validation Script for USB An Toan v3.1.0 (VHDX, Physical USB & Personal Shield E2E).
 
 .DESCRIPTION
     Automates end-to-end Gate G5 release validation on a clean Windows 10 (1809+/LTSC) or Windows 11 x64
     machine using either an ephemeral 128 MB VHDX disk (default — zero physical hardware required for
     initial validation) or a dedicated test physical USB drive (-PhysicalDriveLetter):
 
-      Step 1 : Verify usbat-cli.exe & USBAnToan_v3.exe exist, compute SHA-256 hashes, and inspect Authenticode.
-      Step 2 : Create, initialize (MBR/GPT), partition, format FAT32, and mount a temporary 128 MB VHDX
-               ($env:TEMP\USBAnToan_Pilot_Test.vhdx) — or attach to -PhysicalDriveLetter — and capture
-               drive metadata (Volume GUID, Serial, BusType) via `usbat-cli.exe inspect --json`.
-      Step 3 : Generate an ephemeral Ed25519 signing/verifying keypair via `usbat-cli.exe keygen --json`.
-      Step 4 : Execute `usbat-cli.exe provision --drive <X> --confirm-drive <X> --label USB_ANTOAN
-               --profile data-only-noexec --format quick --allow-fixed-usb --signing-key-file ...
-               --audit-log ... --json`.
-               NOTE ON BUS TYPE:
-                 - On a native Windows VHDX, Windows reports BusType=Virtual (non-USB), which the
-                   Pre-Flight Safety Guard intentionally hard-blocks (ERR-03, exit code 4) even when
-                   --allow-fixed-usb is supplied. This validates Safety Guard non-USB enforcement.
-                 - On a real physical USB flash/SSD drive (-PhysicalDriveLetter <X>) or a VM virtual USB
-                   disk (QEMU/VMware/VirtualBox USB passthrough reporting BusType=USB), provision runs
-                   all 9 stages end-to-end and returns exit code 0.
-      Step 5 : Execute `usbat-cli.exe verify --drive <X> --verifying-key-file ... --json` and assert
-               exit code 0 (Pass) on provisioned drives (or exit code 2 Fail on unprovisioned VHDX).
-      Step 6 : Inspect NTFS ACL enforcement via read-only `icacls` + `Get-Acl` SDDL across Root,
-               DATA_*, $RECYCLE.BIN, and System Volume Information (assert 0 Orphan S-1-5-21-* SIDs
-               and Protected DACL on every target).
-      Step 7 : Simulate offline tamper (temporarily drop an unauthorized file at Root via Admin while
-               preserving canonical Root SDDL) and assert `usbat-cli.exe verify` returns exit code 3
-               (Tampered), then restore clean state.
-      Step 8 : Verify audit log hash-chain via `usbat-cli.exe audit-verify --log ... --json` (exit 0)
-               and run `deploy\gpo-wdac\Apply-USBAnToan-Baseline.ps1 -Mode Audit -WhatIf`.
-      Step 9 : Always detach & delete temporary VHDX and zeroize ephemeral private key in `finally {}`,
-               then emit a structured `pilot-report.json` summary.
+      Step 1  : Verify usbat-cli.exe & USBAnToan_v3.exe exist, compute SHA-256 hashes, and inspect Authenticode.
+      Step 2  : Create, initialize (MBR/GPT), partition, format FAT32, and mount a temporary 128 MB VHDX
+                ($env:TEMP\USBAnToan_Pilot_Test.vhdx) — or attach to -PhysicalDriveLetter — and capture
+                drive metadata (Volume GUID, Serial, BusType) via `usbat-cli.exe inspect --json`.
+      Step 3  : Generate an ephemeral Ed25519 signing/verifying keypair via `usbat-cli.exe keygen --json`.
+      Step 4  : Execute `usbat-cli.exe provision --drive <X> --confirm-drive <X> --label USB_ANTOAN
+                --profile data-only-noexec --format quick --allow-fixed-usb --signing-key-file ...
+                --audit-log ... --json`.
+                NOTE ON BUS TYPE:
+                  - On a native Windows VHDX, Windows reports BusType=Virtual (non-USB), which the
+                    Pre-Flight Safety Guard intentionally hard-blocks (ERR-03, exit code 4) even when
+                    --allow-fixed-usb is supplied. This validates Safety Guard non-USB enforcement.
+                  - On a real physical USB flash/SSD drive (-PhysicalDriveLetter <X>) or a VM virtual USB
+                    disk (QEMU/VMware/VirtualBox USB passthrough reporting BusType=USB), provision runs
+                    all 9 stages end-to-end and returns exit code 0.
+      Step 5  : Execute `usbat-cli.exe verify --drive <X> --verifying-key-file ... --json` and assert
+                exit code 0 (Pass) on provisioned drives (or exit code 2 Fail on unprovisioned VHDX).
+      Step 6  : Inspect NTFS ACL enforcement via read-only `icacls` + `Get-Acl` SDDL across Root,
+                DATA_*, $RECYCLE.BIN, and System Volume Information (assert 0 Orphan S-1-5-21-* SIDs
+                and Protected DACL on every target).
+      Step 7  : Simulate offline tamper (temporarily drop an unauthorized file at Root via Admin while
+                preserving canonical Root SDDL) and assert `usbat-cli.exe verify` returns exit code 3
+                (Tampered), then restore clean state.
+      Step 8a : Verify audit log hash-chain via `usbat-cli.exe audit-verify --log ... --json` (exit 0).
+      Step 8b : Execute live v3.1.0 Personal Shield E2E Test on an isolated temp sandbox directory:
+                `usbat-cli.exe seal` -> drop synthetic malicious `.lnk` calling `cmd.exe` + fake PE (`MZ`)
+                `.pdf` -> assert `usbat-cli.exe scan` returns Infected/Tampered (exit 2/3) -> assert
+                `usbat-cli.exe clean` quarantines threats -> assert `usbat-cli.exe safe-copy` copies ONLY
+                the clean document.
+      Step 8c : Run `deploy\gpo-wdac\Apply-USBAnToan-Baseline.ps1 -Mode Audit -WhatIf`.
+      Step 9  : Always detach & delete temporary VHDX, delete Personal Shield sandbox dir, and zeroize
+                ephemeral private keys in `finally {}`, then emit a structured `pilot-report.json` summary.
 
 .PARAMETER BinDir
     Directory containing usbat-cli.exe and USBAnToan_v3.exe.
@@ -77,12 +82,12 @@
 
 .PARAMETER KeepWorkDir
     Keep the temporary working directory (audit log, public key) after completion for review.
-    The temporary VHDX and ephemeral Ed25519 private key are ALWAYS deleted for safety.
+    The temporary VHDX, Personal Shield sandbox, and ephemeral Ed25519 private keys are ALWAYS deleted for safety.
 
 .EXAMPLE
     .\Run-WindowsVHDX-Pilot.ps1
     Runs turnkey VHDX Pilot validation (binaries, VHDX mount, inspect, keygen, Safety Guard non-USB
-    verification, verify, audit-verify, baseline -Mode Audit -WhatIf, cleanup, and pilot-report.json).
+    verification, verify, audit-verify, Personal Shield E2E, baseline -Mode Audit -WhatIf, cleanup, and pilot-report.json).
 
 .EXAMPLE
     .\Run-WindowsVHDX-Pilot.ps1 -PhysicalDriveLetter E -RequireFullProvision
@@ -141,8 +146,8 @@ $ErrorActionPreference = 'Stop'
 # ==============================================================================
 # Constants & State Tracking
 # ==============================================================================
-$Script:ProductName    = 'USB An Toan v3.0'
-$Script:ProductVersion = '3.0.0'
+$Script:ProductName    = 'USB An Toan v3.1'
+$Script:ProductVersion = '3.1.0'
 $Script:RepoRoot       = Split-Path $PSScriptRoot -Parent
 $Script:StartUtc       = (Get-Date).ToUniversalTime()
 $Script:Steps          = New-Object System.Collections.Generic.List[object]
@@ -402,11 +407,13 @@ function Remove-SecretFileSecurely {
 $pilotMode     = if ([string]::IsNullOrWhiteSpace($PhysicalDriveLetter)) { 'VHDX' } else { 'PhysicalUSB' }
 $vhdxCreated   = $false
 $targetLetter  = ''
-$workDir       = Join-Path $env:TEMP ("USBAnToan_PilotWork_" + (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ') + "_$PID")
-$privKeyPath   = Join-Path $workDir 'pilot_ed25519_private.key'
-$pubKeyPath    = Join-Path $workDir 'pilot_ed25519_public.key'
-$auditLogPath  = Join-Path $workDir 'pilot_audit.jsonl'
-$driveMeta     = $null
+$workDir           = Join-Path $env:TEMP ("USBAnToan_PilotWork_" + (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ') + "_$PID")
+$privKeyPath       = Join-Path $workDir 'pilot_ed25519_private.key'
+$pubKeyPath        = Join-Path $workDir 'pilot_ed25519_public.key'
+$auditLogPath      = Join-Path $workDir 'pilot_audit.jsonl'
+$shieldSandboxDir  = Join-Path $env:TEMP ("USBAnToan_ShieldSandbox_" + (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ') + "_$PID")
+$shieldPrivKeyPath = Join-Path (Join-Path $shieldSandboxDir 'keys') 'personal.key'
+$driveMeta         = $null
 $provisioned   = $false
 $dataDirName   = $null
 $aclEvidence   = @()
@@ -806,7 +813,7 @@ try {
     }
 
     # --------------------------------------------------------------------------
-    # STEP 8: Audit Log Hash-Chain Verify & Endpoint Baseline -Mode Audit -WhatIf
+    # STEP 8a: Audit Log Hash-Chain Verify
     # --------------------------------------------------------------------------
     if (Test-Path -LiteralPath $auditLogPath) {
         $auditRes = Invoke-CliJson -ExePath $cliExe -Arguments @(
@@ -828,21 +835,159 @@ try {
             -Detail "Audit log file was not created at $auditLogPath."
     }
 
+    # --------------------------------------------------------------------------
+    # STEP 8b: Personal Shield E2E Test on Temp Sandbox Dir (REAL Windows!)
+    # --------------------------------------------------------------------------
+    try {
+        $shieldUsbDir      = Join-Path $shieldSandboxDir 'mock_usb'
+        $shieldKeyDir      = Join-Path $shieldSandboxDir 'keys'
+        $shieldSafeDestDir = Join-Path $shieldSandboxDir 'safe_out'
+
+        New-Item -ItemType Directory -Path $shieldUsbDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $shieldKeyDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $shieldSafeDestDir -Force | Out-Null
+
+        $cleanDocName = 'BaoCao_Sach.txt'
+        $cleanDocPath = Join-Path $shieldUsbDir $cleanDocName
+        [System.IO.File]::WriteAllText(
+            $cleanDocPath,
+            "USB An Toan v$($Script:ProductVersion) Gate G5 Personal Shield clean document.`n",
+            (New-Object System.Text.UTF8Encoding($false))
+        )
+
+        # 8b.1 Seal clean sandbox folder with isolated personal keypair
+        $sealRes = Invoke-CliJson -ExePath $cliExe -Arguments @(
+            'seal', $shieldUsbDir,
+            '--label', 'PILOT_SHIELD',
+            '--key-dir', $shieldKeyDir,
+            '--json'
+        )
+        $shieldIssues = New-Object System.Collections.Generic.List[string]
+        if ($sealRes.ExitCode -ne 0 -or $null -eq $sealRes.Json -or $sealRes.Json.sealed -ne $true -or [int]$sealRes.Json.files_sealed -lt 1) {
+            $shieldIssues.Add("seal failed (exit=$($sealRes.ExitCode)): $($sealRes.Stdout) $($sealRes.Stderr)")
+        }
+
+        # 8b.2 Drop synthetic malicious .lnk calling cmd.exe + fake PE (MZ + PE\0\0) disguised as .pdf
+        $malLnkPath  = Join-Path $shieldUsbDir 'Folder_Trap.lnk'
+        $fakePdfPath = Join-Path $shieldUsbDir 'FakeInvoice.pdf'
+
+        $lnkHeader = New-Object byte[] 76
+        $lnkMagic = [byte[]]@(
+            0x4C, 0x00, 0x00, 0x00,
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+        )
+        [Buffer]::BlockCopy($lnkMagic, 0, $lnkHeader, 0, $lnkMagic.Length)
+        $lnkPayloadAscii = [System.Text.Encoding]::UTF8.GetBytes("cmd.exe /c echo usbat_pilot_probe`0")
+        $lnkPayloadUtf16 = [System.Text.Encoding]::Unicode.GetBytes("cmd.exe /c echo usbat_pilot_probe")
+        $lnkBytes = New-Object byte[] ($lnkHeader.Length + $lnkPayloadAscii.Length + $lnkPayloadUtf16.Length)
+        [Buffer]::BlockCopy($lnkHeader, 0, $lnkBytes, 0, $lnkHeader.Length)
+        [Buffer]::BlockCopy($lnkPayloadAscii, 0, $lnkBytes, $lnkHeader.Length, $lnkPayloadAscii.Length)
+        [Buffer]::BlockCopy($lnkPayloadUtf16, 0, $lnkBytes, $lnkHeader.Length + $lnkPayloadAscii.Length, $lnkPayloadUtf16.Length)
+        [System.IO.File]::WriteAllBytes($malLnkPath, $lnkBytes)
+
+        $fakePdfBytes = New-Object byte[] 128
+        $fakePdfBytes[0]    = 0x4D  # 'M'
+        $fakePdfBytes[1]    = 0x5A  # 'Z'
+        $fakePdfBytes[0x3C] = 0x40  # e_lfanew = 64
+        $fakePdfBytes[0x40] = 0x50  # 'P'
+        $fakePdfBytes[0x41] = 0x45  # 'E'
+        $fakePdfBytes[0x42] = 0x00
+        $fakePdfBytes[0x43] = 0x00
+        $fakePdfBytes[0x44] = 0x64  # IMAGE_FILE_MACHINE_AMD64 (0x8664)
+        $fakePdfBytes[0x45] = 0x86
+        [System.IO.File]::WriteAllBytes($fakePdfPath, $fakePdfBytes)
+
+        # 8b.3 Scan & assert Infected/Tampered (exit 2 or 3)
+        $scanRes = Invoke-CliJson -ExePath $cliExe -Arguments @(
+            'scan', $shieldUsbDir,
+            '--key-dir', $shieldKeyDir,
+            '--json'
+        )
+        $scanVerdict = if ($scanRes.Json) { [string]$scanRes.Json.verdict } else { '' }
+        $scanFindingsCount = if ($scanRes.Json -and $null -ne $scanRes.Json.findings) { @($scanRes.Json.findings).Count } else { 0 }
+        if (($scanRes.ExitCode -ne 2 -and $scanRes.ExitCode -ne 3) -or ($scanVerdict -ne 'Infected' -and $scanVerdict -ne 'Tampered') -or $scanFindingsCount -lt 2) {
+            $shieldIssues.Add("scan expected exit 2/3 & verdict Infected/Tampered with >=2 findings; got exit=$($scanRes.ExitCode), verdict='$scanVerdict', findings=$scanFindingsCount")
+        }
+
+        # 8b.4 Clean & assert both threats are quarantined and removed from root while clean doc remains
+        $cleanRes = Invoke-CliJson -ExePath $cliExe -Arguments @(
+            'clean', $shieldUsbDir,
+            '--key-dir', $shieldKeyDir,
+            '--json'
+        )
+        $quarantinedCount = if ($cleanRes.Json) { [int]$cleanRes.Json.quarantined_count } else { 0 }
+        $quarantineDir = Join-Path $shieldUsbDir '.usbat_quarantine'
+        if ($cleanRes.ExitCode -ne 0 -or $quarantinedCount -lt 2 -or -not (Test-Path -LiteralPath $quarantineDir)) {
+            $shieldIssues.Add("clean failed to quarantine threats (exit=$($cleanRes.ExitCode), quarantined=$quarantinedCount)")
+        }
+        if ((Test-Path -LiteralPath $malLnkPath) -or (Test-Path -LiteralPath $fakePdfPath)) {
+            $shieldIssues.Add("clean left synthetic threat file(s) in USB root")
+        }
+        if (-not (Test-Path -LiteralPath $cleanDocPath)) {
+            $shieldIssues.Add("clean unexpectedly removed clean document $cleanDocName")
+        }
+
+        # 8b.5 Safe-Copy & assert ONLY the clean document is copied to destination
+        $safeCopyRes = Invoke-CliJson -ExePath $cliExe -Arguments @(
+            'safe-copy', $shieldUsbDir, $shieldSafeDestDir,
+            '--cdr', 'office',
+            '--key-dir', $shieldKeyDir,
+            '--json'
+        )
+        $copiedFiles = @(Get-ChildItem -LiteralPath $shieldSafeDestDir -Recurse -File -Force -ErrorAction SilentlyContinue)
+        $copiedNames = @($copiedFiles | ForEach-Object { $_.Name })
+        if ($safeCopyRes.ExitCode -ne 0 -or $null -eq $safeCopyRes.Json -or [int]$safeCopyRes.Json.copied_count -lt 1) {
+            $shieldIssues.Add("safe-copy failed (exit=$($safeCopyRes.ExitCode)): $($safeCopyRes.Stdout) $($safeCopyRes.Stderr)")
+        }
+        if ($copiedFiles.Count -ne 1 -or $copiedNames[0] -ne $cleanDocName) {
+            $shieldIssues.Add("safe-copy expected ONLY [$cleanDocName] in destination; found [$($copiedNames -join ', ')]")
+        }
+
+        $shieldEvidence = [ordered]@{
+            seal_exit         = $sealRes.ExitCode
+            files_sealed      = if ($sealRes.Json) { $sealRes.Json.files_sealed } else { 0 }
+            scan_exit         = $scanRes.ExitCode
+            scan_verdict      = $scanVerdict
+            scan_findings_cnt = $scanFindingsCount
+            clean_exit        = $cleanRes.ExitCode
+            quarantined_count = $quarantinedCount
+            safe_copy_exit    = $safeCopyRes.ExitCode
+            copied_files      = $copiedNames
+        }
+
+        if ($shieldIssues.Count -eq 0) {
+            Record-Step -StepId 'G5-08b' -Name 'Personal Shield E2E (Sandbox)' -Status 'PASS' `
+                -Detail "seal(1) -> drop(.lnk+MZ.pdf) -> scan($scanVerdict,exit=$($scanRes.ExitCode),findings=$scanFindingsCount) -> clean(quarantined=$quarantinedCount) -> safe-copy([$cleanDocName] only)." `
+                -Evidence $shieldEvidence
+        } else {
+            Record-Step -StepId 'G5-08b' -Name 'Personal Shield E2E (Sandbox)' -Status 'FAIL' `
+                -Detail ($shieldIssues -join '; ') `
+                -Evidence $shieldEvidence
+        }
+    } catch {
+        Record-Step -StepId 'G5-08b' -Name 'Personal Shield E2E (Sandbox)' -Status 'FAIL' `
+            -Detail "Personal Shield E2E exception: $($_.Exception.Message)"
+    }
+
+    # --------------------------------------------------------------------------
+    # STEP 8c: Endpoint Baseline -Mode Audit -WhatIf
+    # --------------------------------------------------------------------------
     if (Test-Path -LiteralPath $BaselineScriptPath) {
         try {
             $baselineOut = (& $BaselineScriptPath -Mode Audit -WhatIf 2>&1) -join "`n"
-            Record-Step -StepId 'G5-08b' -Name 'Endpoint Baseline (-WhatIf)' -Status 'PASS' `
+            Record-Step -StepId 'G5-08c' -Name 'Endpoint Baseline (-WhatIf)' -Status 'PASS' `
                 -Detail "Apply-USBAnToan-Baseline.ps1 -Mode Audit -WhatIf completed cleanly without system mutation." `
                 -Evidence ([ordered]@{
                     script_path = $BaselineScriptPath
                     output_tail = if ($baselineOut.Length -gt 600) { $baselineOut.Substring($baselineOut.Length - 600) } else { $baselineOut }
                 })
         } catch {
-            Record-Step -StepId 'G5-08b' -Name 'Endpoint Baseline (-WhatIf)' -Status 'FAIL' `
+            Record-Step -StepId 'G5-08c' -Name 'Endpoint Baseline (-WhatIf)' -Status 'FAIL' `
                 -Detail "Baseline dry-run failed: $($_.Exception.Message)"
         }
     } else {
-        Record-Step -StepId 'G5-08b' -Name 'Endpoint Baseline (-WhatIf)' -Status 'FAIL' `
+        Record-Step -StepId 'G5-08c' -Name 'Endpoint Baseline (-WhatIf)' -Status 'FAIL' `
             -Detail "Baseline script not found at: $BaselineScriptPath"
     }
 } catch {
@@ -850,9 +995,20 @@ try {
     Write-Host "[ERROR              ] Pilot execution aborted: $($_.Exception.Message)" -ForegroundColor Red
 } finally {
     # --------------------------------------------------------------------------
-    # STEP 9: Guaranteed Cleanup (VHDX Detach/Delete + Key Zeroize + Report)
+    # STEP 9: Guaranteed Cleanup (VHDX Detach/Delete + Sandbox + Keys + Report)
     # --------------------------------------------------------------------------
     Remove-SecretFileSecurely -Path $privKeyPath
+    Remove-SecretFileSecurely -Path $shieldPrivKeyPath
+
+    if (Test-Path -LiteralPath $shieldSandboxDir) {
+        try {
+            Get-ChildItem -LiteralPath $shieldSandboxDir -Recurse -Force -ErrorAction SilentlyContinue |
+                ForEach-Object {
+                    try { $_.Attributes = 'Normal' } catch { }
+                }
+        } catch { }
+        Remove-Item -LiteralPath $shieldSandboxDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 
     if ($vhdxCreated) {
         Dismount-TemporaryPilotVhdx -Path $VhdxPath
@@ -891,9 +1047,9 @@ try {
         target_drive   = $driveMeta
         cleanup_status = $cleanupStatus
         guidance       = if ($Script:PartialVirtual) {
-            'VHDX validated binary execution, keygen, Pre-Flight Safety Guard non-USB block (ERR-03), audit-verify, and baseline -WhatIf. Re-run with -PhysicalDriveLetter <X> on a dedicated test USB flash drive (or VM USB-controller passthrough) to complete full Gate G5 NTFS provisioning + ACL + tamper checks.'
+            'VHDX validated binary execution, keygen, Pre-Flight Safety Guard non-USB block (ERR-03), audit-verify, live Personal Shield E2E (seal/scan/clean/safe-copy), and baseline -WhatIf. Re-run with -PhysicalDriveLetter <X> on a dedicated test USB flash drive (or VM USB-controller passthrough) to complete full Gate G5 NTFS provisioning + ACL + tamper checks.'
         } else {
-            'Full Gate G5 validation executed.'
+            'Full Gate G5 validation executed (including Personal Shield E2E).'
         }
         steps          = $Script:Steps.ToArray()
     }

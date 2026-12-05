@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """
-USB An Toan v3.0 — Automated OPSEC, PII, Brand Sanitization & Version-Drift Release Gate
+USB An Toan v3.1 — Automated OPSEC, PII, Brand Sanitization & Version-Drift Release Gate
 
 Scans Markdown (.md), plain text (.txt), Word (.docx — body + XML metadata), and optional
 source/config files (`--include-code` or explicit file paths) and fails closed if any OPSEC
@@ -17,7 +17,7 @@ Rules enforced:
   - OPSEC-DOCX-META    : DOCX metadata leaks (dc:creator / cp:lastModifiedBy / Office 2010 EOL AppVersion 14.x)
   - LEGACY-WIN7-32BIT  : Banned provisioner claim requiring Windows 7 32-bit
   - LEGACY-RECYCLER    : Banned recommendation of WinXP RECYCLER folder instead of $RECYCLE.BIN
-  - VERSION-DRIFT      : Mismatched product version strings vs Single Source of Truth (default: 3.0.0)
+  - VERSION-DRIFT      : Mismatched product version strings vs Single Source of Truth (default: 3.1.0)
 
 Exit codes:
   0 = PASS (0 violations)
@@ -151,6 +151,52 @@ RE_MIGRATION_CTX = re.compile(
     re.IGNORECASE,
 )
 
+RE_HISTORICAL_V3_CTX = re.compile(
+    r"(?:n[aâ]ng\s+c[aấ]p\s+t[uừ]|t[uừ]\s+(?:phi[eê]n\s+b[aả]n\s+)?v?3\.|"
+    r"so\s+v[oớ]i\s+(?:phi[eê]n\s+b[aả]n\s+)?v?3\.|t[uươ]ng\s+th[ií]ch\s+ng[uươ]c|"
+    r"k[eế]\s+th[uừ]a|ti[eề]n\s+nhi[eệ]m|l[iị]ch\s+s[uử]|"
+    r"backwards?[\s\-]+compat|upgrad(?:e|ing)\s+from|previous(?:ly)?|"
+    r"prior\s+(?:release|version)|since\s+v?3\.|changelog|historical)",
+    re.IGNORECASE,
+)
+
+
+def _semver_tuple(ver: str) -> Optional[Tuple[int, ...]]:
+    parts = ver.strip().split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _is_historical_doc(fpath: Path) -> bool:
+    """Return True for changelogs and archived plan/contract/research docs that legitimately cite earlier v3.x releases."""
+    name_low = fpath.name.lower()
+    if name_low == "changelog.md" or name_low.startswith("changelog"):
+        return True
+    parts_low = [p.lower() for p in fpath.parts]
+    if "plans" in parts_low:
+        if "v4-research" in parts_low:
+            return True
+        if name_low in {"plan.md", "contract.md"}:
+            return True
+    return False
+
+
+def _matches_canonical_version(text: str, expected_version: str) -> bool:
+    """Return True if text contains exact expected_version (e.g. 3.1.0) or canonical product major.minor (e.g. v3.1)."""
+    if expected_version in text:
+        return True
+    parts = expected_version.split(".")
+    if len(parts) >= 2:
+        major_minor = f"{parts[0]}.{parts[1]}"
+        if re.search(
+            rf"(?:USB[_\s]+An[_\s]+To[aà]n[^,\n]{{0,20}}?\bv?|phi[eê]n\s+b[aả]n\s+v?|version\s+v?|\bv){re.escape(major_minor)}(?![0-9.])",
+            text,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
+
 
 @dataclass
 class Violation:
@@ -223,6 +269,7 @@ def _scan_line(
     strict: bool,
     is_doc_file: bool,
     violations: List[Violation],
+    is_historical_doc: bool = False,
 ) -> None:
     # 0. Banned legacy organization/brand/internal-domain/tool leaks (always enforced, never exempted)
     _scan_brand_leaks(file_label, line_ref, line, violations)
@@ -311,7 +358,7 @@ def _scan_line(
                     rule_id="LEGACY-WIN7-32BIT",
                     severity="ERROR",
                     match=m.group(0),
-                    message="Banned legacy claim (`Windows 7 32 bit`) — v3.0 provisioner requires Windows 10 (1809+) / Windows 11 x64",
+                    message="Banned legacy claim (`Windows 7 32 bit`) — v3.1 provisioner requires Windows 10 (1809+) / Windows 11 x64",
                 )
             )
 
@@ -325,11 +372,11 @@ def _scan_line(
                     rule_id="LEGACY-RECYCLER",
                     severity="ERROR",
                     match=m.group(0),
-                    message="Banned legacy WinXP `RECYCLER` folder reference — v3.0 hardens `$RECYCLE.BIN` and `System Volume Information`",
+                    message="Banned legacy WinXP `RECYCLER` folder reference — v3.1 hardens `$RECYCLE.BIN` and `System Volume Information`",
                 )
             )
 
-    # 8. Version drift against Single Source of Truth (default 3.0.0)
+    # 8. Version drift against Single Source of Truth (default 3.1.0)
     for m in RE_V24_BUILD.finditer(line):
         violations.append(
             Violation(
@@ -357,19 +404,29 @@ def _scan_line(
                 )
             )
 
+    expected_tuple = _semver_tuple(expected_version)
     for m in RE_V3_SEMVER.finditer(line):
         ver = m.group(1)
-        if ver != expected_version:
-            violations.append(
-                Violation(
-                    file=file_label,
-                    line=line_ref,
-                    rule_id="VERSION-DRIFT",
-                    severity="ERROR",
-                    match=m.group(0).strip(),
-                    message=f"Mismatched v3 version '{ver}' detected (expected {expected_version})",
-                )
+        if ver == expected_version:
+            continue
+        ver_tuple = _semver_tuple(ver)
+        is_prior_v3 = (
+            expected_tuple is not None
+            and ver_tuple is not None
+            and ver_tuple < expected_tuple
+        )
+        if is_prior_v3 and (is_historical_doc or RE_HISTORICAL_V3_CTX.search(line)):
+            continue
+        violations.append(
+            Violation(
+                file=file_label,
+                line=line_ref,
+                rule_id="VERSION-DRIFT",
+                severity="ERROR",
+                match=m.group(0).strip(),
+                message=f"Mismatched v3 version '{ver}' detected (expected {expected_version})",
             )
+        )
 
 
 def _scan_text_file(
@@ -378,9 +435,10 @@ def _scan_text_file(
     strict: bool,
     violations: List[Violation],
 ) -> bool:
-    """Returns True if expected_version was mentioned at least once in this file."""
+    """Returns True if expected_version (or canonical major.minor) was mentioned at least once in this file."""
     file_label = str(fpath)
     is_doc_file = fpath.suffix.lower() in {".md", ".txt"}
+    is_historical_doc = _is_historical_doc(fpath)
     has_expected_ver = False
     try:
         content = fpath.read_text(encoding="utf-8", errors="replace")
@@ -397,7 +455,7 @@ def _scan_text_file(
         )
         return False
 
-    if expected_version in content:
+    if _matches_canonical_version(content, expected_version):
         has_expected_ver = True
 
     for idx, line in enumerate(content.splitlines(), start=1):
@@ -409,6 +467,7 @@ def _scan_text_file(
             strict,
             is_doc_file,
             violations,
+            is_historical_doc=is_historical_doc,
         )
 
     return has_expected_ver
@@ -421,6 +480,7 @@ def _scan_docx_file(
     violations: List[Violation],
 ) -> bool:
     file_label = str(fpath)
+    is_historical_doc = _is_historical_doc(fpath)
     has_expected_ver = False
     try:
         with zipfile.ZipFile(fpath, "r") as zf:
@@ -523,7 +583,7 @@ def _scan_docx_file(
                         )
                         if not text.strip():
                             continue
-                        if expected_version in text:
+                        if _matches_canonical_version(text, expected_version):
                             has_expected_ver = True
                         ref = f"{part}:P{p_idx}"
                         _scan_line(
@@ -534,6 +594,7 @@ def _scan_docx_file(
                             strict,
                             True,
                             violations,
+                            is_historical_doc=is_historical_doc,
                         )
     except (zipfile.BadZipFile, OSError) as exc:
         violations.append(
@@ -551,7 +612,7 @@ def _scan_docx_file(
 
 def run_gate(
     paths: List[str],
-    expected_version: str = "3.0.0",
+    expected_version: str = "3.1.0",
     strict: bool = False,
     include_code: bool = False,
 ) -> Tuple[List[Path], List[Violation]]:
@@ -632,7 +693,7 @@ def print_text_report(
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="USB An Toan v3.0 — OPSEC / Brand Sanitization / PII / Version-Drift Release Gate"
+        description="USB An Toan v3.1 — OPSEC / Brand Sanitization / PII / Version-Drift Release Gate"
     )
     parser.add_argument(
         "paths",
@@ -641,8 +702,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--expected-version",
-        default="3.0.0",
-        help="Single Source of Truth version string (default: 3.0.0)",
+        default="3.1.0",
+        help="Single Source of Truth version string (default: 3.1.0)",
     )
     parser.add_argument(
         "--strict",

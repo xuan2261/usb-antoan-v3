@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Air-Gapped Windows Release Signing, Verification, Checksum, Ed25519 Signature & CycloneDX 1.5 SBOM Pipeline
-    for USB An Toan v3.0.0.
+    for USB An Toan v3.1.0.
 
 .DESCRIPTION
     Executes the complete offline release integrity pipeline on a clean air-gapped Windows signing station:
@@ -161,8 +161,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$Script:ProductName           = 'USB An Toan v3.0'
-$Script:ProductVersion        = '3.0.0'
+$Script:ProductName           = 'USB An Toan v3.1'
+$Script:ProductVersion        = '3.1.0'
 $Script:Publisher             = 'USBAnToan'
 $Script:ExplicitSignerSubject = $PSBoundParameters.ContainsKey('SignerSubject')
 
@@ -379,7 +379,7 @@ function Write-CycloneDxSbom {
                 name         = $Script:ProductName
                 version      = $Script:ProductVersion
                 manufacturer = [ordered]@{ name = $Script:Publisher }
-                description  = 'Tier-2 Hardened Commodity USB Provisioner, NTFS ACL Engine, and Tamper-Evident Verifier'
+                description  = 'Personal Cross-OS USB Shield, Tier-2 Hardened USB Provisioner, NTFS ACL Engine, and Tamper-Evident Verifier'
             }
         }
         components   = $components.ToArray()
