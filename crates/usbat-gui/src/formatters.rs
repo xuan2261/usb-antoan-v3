@@ -5,6 +5,7 @@ use usbat_core::model::{
     BusType, CoreError, DriveInfo, FormatMode, ProvisionProfile, ProvisionResult, StageId,
     VerifyReport, VerifyStatus,
 };
+use usbat_core::mount::MountedUsbInfo;
 use usbat_core::safety::DriveSafetyVerdict;
 use usbat_core::shield::{ThreatFinding, ThreatKind, ThreatSeverity};
 use usbat_core::validation::generate_data_dir_name;
@@ -22,14 +23,14 @@ pub const HEADER_SUBTITLE_ADVANCED_VI: &str =
     "Chế độ Nâng cao  •  Kho Cách Ly • NTFS ACL • BitLocker • Ed25519";
 
 pub const SECURITY_BOUNDARY_BANNER_VI: &str =
-    "USB AN TOÀN v3.3.0 (ĐƠN GIẢN 1-CHẠM & NÂNG CAO): Auto-Guard tự quét khi cắm USB + Bảo vệ chống giả mạo + Kho Cách Ly/Khôi phục + Lấy tài liệu sạch + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
+    "USB AN TOÀN v3.3.1 (ĐƠN GIẢN 1-CHẠM & NÂNG CAO): Auto-Guard tự quét khi cắm USB + Bảo vệ chống giả mạo + Kho Cách Ly/Khôi phục + Lấy tài liệu sạch + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
 
 pub fn format_window_title() -> String {
     format!("USB An Toàn v{TOOL_VERSION} — Bảo vệ USB Đơn giản & An toàn")
 }
 
 // ============================================================================
-// v3.3.0 Shared Simple (660x470) & Expanded Advanced (860x740) DIP Layout
+// v3.3.1 Shared Simple (660x470) & Expanded Advanced (860x740) DIP Layout
 // ============================================================================
 
 pub const SIMPLE_CLIENT_W: i32 = 660;
@@ -180,28 +181,28 @@ pub const fn compute_main_layout(advanced_expanded: bool) -> MainLayout {
         client_w,
         client_h,
 
-        // Khu 1: Chọn USB (y: 59..159)
-        grp_usb: DipRect::new(16, 59, grp_w, 100),
-        combo_drive: DipRect::new(28, 78, client_w - 160, 24),
-        btn_refresh: DipRect::new(client_w - 124, 77, 96, 26),
-        chk_auto_guard: DipRect::new(28, 108, 206, 20),
-        lbl_auto_guard_hint: DipRect::new(242, 109, client_w - 270, 18),
-        lbl_verdict: DipRect::new(28, 132, inner_w, 20),
+        // Khu 1: Chọn USB (y: 56..166)
+        grp_usb: DipRect::new(16, 56, grp_w, 110),
+        combo_drive: DipRect::new(28, 75, client_w - 160, 24),
+        btn_refresh: DipRect::new(client_w - 124, 74, 96, 26),
+        chk_auto_guard: DipRect::new(28, 103, 206, 20),
+        lbl_auto_guard_hint: DipRect::new(242, 104, client_w - 270, 20),
+        lbl_verdict: DipRect::new(28, 127, inner_w, 34),
 
-        // Khu 2: Thao tác 1 chạm (y: 167..275)
-        grp_actions: DipRect::new(16, 167, grp_w, 108),
-        btn_simple_clean: DipRect::new(28, 188, btn_w, 36),
-        btn_simple_protect: DipRect::new(right_col_x, 188, btn_w, 36),
-        btn_simple_safecopy: DipRect::new(28, 230, btn_w, 36),
-        btn_simple_format: DipRect::new(right_col_x, 230, btn_w, 36),
+        // Khu 2: Thao tác 1 chạm (y: 172..276)
+        grp_actions: DipRect::new(16, 172, grp_w, 104),
+        btn_simple_clean: DipRect::new(28, 191, btn_w, 36),
+        btn_simple_protect: DipRect::new(right_col_x, 191, btn_w, 36),
+        btn_simple_safecopy: DipRect::new(28, 232, btn_w, 36),
+        btn_simple_format: DipRect::new(right_col_x, 232, btn_w, 36),
 
-        // Khu 3: Tiến trình & Kết quả (y: 283..428) + Footer toggle (y: 434..462)
-        grp_result: DipRect::new(16, 283, grp_w, 145),
-        progress_bar: DipRect::new(28, 303, inner_w, 16),
-        lbl_stage: DipRect::new(28, 323, inner_w, 18),
-        edit_log: DipRect::new(28, 345, inner_w, 75),
-        lbl_simple_note: DipRect::new(16, 439, client_w - 218, 18),
-        btn_toggle_advanced: DipRect::new(client_w - 192, 434, 176, 28),
+        // Khu 3: Tiến trình & Kết quả (y: 282..424) + Footer toggle (y: 430..464)
+        grp_result: DipRect::new(16, 282, grp_w, 142),
+        progress_bar: DipRect::new(28, 302, inner_w, 15),
+        lbl_stage: DipRect::new(28, 321, inner_w, 19),
+        edit_log: DipRect::new(28, 343, inner_w, 73),
+        lbl_simple_note: DipRect::new(16, 430, client_w - 216, 34),
+        btn_toggle_advanced: DipRect::new(client_w - 192, 433, 176, 28),
 
         // Khu 4: Tùy chọn nâng cao (y: 470..686) + Security Banner (y: 692..732)
         grp_advanced: DipRect::new(16, 470, ADVANCED_CLIENT_W - 32, 216),
@@ -384,6 +385,7 @@ pub fn format_drive_verdict_banner(drive: &DriveInfo, verdict: &DriveSafetyVerdi
 }
 
 /// Formats the destructive 2-step confirmation summary shown before formatting.
+#[allow(clippy::too_many_arguments)]
 pub fn format_confirmation_summary(
     drive: &DriveInfo,
     verdict: &DriveSafetyVerdict,
@@ -589,7 +591,7 @@ pub fn format_provision_result_text(res: &ProvisionResult) -> String {
 }
 
 // ============================================================================
-// v3.2.0 Personal Cross-OS Shield, Auto-Guard & Quarantine Formatters
+// Personal Cross-OS Shield, Auto-Guard & Quarantine Formatters
 // ============================================================================
 
 pub fn threat_severity_vi(sev: ThreatSeverity) -> &'static str {
@@ -750,9 +752,7 @@ pub fn format_clean_report_text(report: &CleanReport) -> String {
 /// Formats a Personal Safe-Copy (CDR) report for log panel and popup dialog.
 pub fn format_safe_copy_report_text(report: &SafeCopyReport) -> String {
     let mut lines = Vec::new();
-    lines.push(format!(
-        "=== KẾT QUẢ CHÉP AN TOÀN VỀ MÁY (SAFE-COPY CDR) ==="
-    ));
+    lines.push("=== KẾT QUẢ CHÉP AN TOÀN VỀ MÁY (SAFE-COPY CDR) ===".to_string());
     lines.push(format!("USB nguồn        : {}", report.source_mount));
     lines.push(format!("Thư mục đích sạch: {}", report.dest_dir));
     lines.push(format!(
@@ -781,14 +781,6 @@ pub fn format_safe_copy_report_text(report: &SafeCopyReport) -> String {
     lines.join("\r\n")
 }
 
-/// Builds the safe-copy destination path `%USERPROFILE%\Desktop\USBAnToan_Clean_<YYYYMMDD_HHMMSS>`.
-#[allow(dead_code)]
-pub fn build_safe_copy_dest_dir(user_profile: &Path, timestamp: &str) -> PathBuf {
-    user_profile
-        .join("Desktop")
-        .join(format!("USBAnToan_Clean_{timestamp}"))
-}
-
 /// Resolves the Ed25519 verifying key from an explicit GUI input (hex or file path),
 /// falling back to `<key_dir>/personal.pub` (or `default_personal_key_dir()/personal.pub`) if present.
 pub fn resolve_personal_verifying_key(
@@ -811,8 +803,8 @@ pub fn resolve_personal_verifying_key(
     Ok(None)
 }
 
-/// Detects newly arrived non-system USB drives by comparing current enumerated drives
-/// against previously known uppercase drive letters.
+/// Detects newly arrived non-system USB drives (`bus_type == BusType::Usb`) by comparing
+/// current enumerated drives against previously known uppercase drive letters.
 pub fn detect_newly_arrived_drives(
     previous_letters: &[char],
     current_drives: &[(DriveInfo, DriveSafetyVerdict)],
@@ -820,7 +812,10 @@ pub fn detect_newly_arrived_drives(
     let mut arrived = Vec::new();
     let mut seen_new = Vec::new();
     for (drive, _verdict) in current_drives {
-        if drive.is_system_or_boot || drive.has_pagefile_or_hiber {
+        if drive.bus_type != BusType::Usb
+            || drive.is_system_or_boot
+            || drive.has_pagefile_or_hiber
+        {
             continue;
         }
         let letter = drive.drive_letter.to_ascii_uppercase();
@@ -833,6 +828,63 @@ pub fn detect_newly_arrived_drives(
         }
     }
     arrived
+}
+
+fn mounted_usb_identity_key(u: &MountedUsbInfo) -> (String, String, Option<u64>) {
+    (
+        u.mount_path
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_uppercase(),
+        u.label.clone(),
+        u.total_bytes,
+    )
+}
+
+/// Detects newly mounted USBs across `--watch-bg` snapshots keyed on `(mount_path, label, total_bytes)`.
+pub fn detect_newly_mounted_usbs(
+    previous: &[MountedUsbInfo],
+    current: &[MountedUsbInfo],
+) -> Vec<MountedUsbInfo> {
+    current
+        .iter()
+        .filter(|curr| {
+            let key = mounted_usb_identity_key(curr);
+            !previous
+                .iter()
+                .any(|prev| mounted_usb_identity_key(prev) == key)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Strips control characters and caps length for Win32 `Shell_NotifyIconW` balloon fields.
+pub fn sanitize_balloon_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Formats `(title, body, is_critical)` for Win32 `Shell_NotifyIconW` `NIF_INFO` balloon alerts.
+pub fn format_watch_bg_balloon(
+    usb: &MountedUsbInfo,
+    report: &ScanReport,
+) -> (String, String, bool) {
+    let is_critical = matches!(report.verdict, ScanVerdict::Infected | ScanVerdict::Tampered);
+    let title = sanitize_balloon_text(&format!("USB An Toàn — Cảnh báo {}", usb.label), 63);
+    let body = sanitize_balloon_text(
+        &format!(
+            "Phát hiện {} mối đe dọa ({}) trên {}. KHÔNG mở tệp trước khi Quét & Làm sạch USB!",
+            report.findings.len(),
+            scan_verdict_vi(report.verdict),
+            usb.mount_path
+        ),
+        255,
+    );
+    (title, body, is_critical)
 }
 
 /// Picks the most recently modified item inside `.usbat_quarantine` (deterministic tie-break by name).
@@ -914,7 +966,7 @@ pub fn format_restore_report_text(report: &RestoreReport) -> String {
     lines.push(format!("Đã khôi phục về  : {}", report.restored_to));
     lines.push(format!("Chi tiết         : {}", report.detail_vi));
     lines.push(
-        "Lưu ý an toàn    : Hãy chạy \"Quét & Diệt Virus\" hoặc \"Niêm phong (Seal)\" lại nếu cần cập nhật hồ sơ niêm phong.".to_string(),
+        "Lưu ý an toàn    : Hãy bấm \"Quét & Làm sạch USB\" hoặc \"Bảo vệ USB này\" lại nếu cần cập nhật hồ sơ bảo vệ.".to_string(),
     );
     lines.join("\r\n")
 }
@@ -953,14 +1005,14 @@ pub fn format_auto_guard_notification(report: &ScanReport) -> (String, String) {
             scan_verdict_vi(report.verdict)
         );
         let body = format!(
-            "AUTO-GUARD PHÁT HIỆN MỐI ĐE DỌA / DẤU HIỆU XÂM PHẠM NGAY KHI CẮM USB!\r\nKhông mở trực tiếp tệp lạ trên USB trước khi xử lý.\r\n\r\n{details}\r\n\r\nBạn có muốn nhấn YES để thực hiện \"Cách ly mã độc (Clean)\" ngay bây giờ không?"
+            "AUTO-GUARD PHÁT HIỆN MỐI ĐE DỌA / DẤU HIỆU XÂM PHẠM NGAY KHI CẮM USB!\r\nKhông mở trực tiếp tệp lạ trên USB trước khi xử lý.\r\n\r\n{details}\r\n\r\nBạn có muốn nhấn YES để thực hiện \"Quét & Làm sạch USB\" ngay bây giờ không?"
         );
         (title, body)
     }
 }
 
 // ============================================================================
-// v3.3.0 Simple 1-Click Mode Plain-Vietnamese Formatters & Provision Defaults
+// v3.3.1 Simple 1-Click Mode Plain-Vietnamese Formatters & Provision Defaults
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1449,18 +1501,10 @@ mod tests {
     }
 
     #[test]
-    fn safe_copy_report_and_dest_dir_format_cleanly() {
-        let dest = build_safe_copy_dest_dir(Path::new("/home/user"), "20261205_143000");
-        assert_eq!(
-            dest,
-            PathBuf::from("/home/user")
-                .join("Desktop")
-                .join("USBAnToan_Clean_20261205_143000")
-        );
-
+    fn safe_copy_report_formats_cleanly() {
         let report = SafeCopyReport {
             source_mount: "E:\\".to_string(),
-            dest_dir: r"C:\Users\User\Desktop\USBAnToan_Clean_20261205_143000".to_string(),
+            dest_dir: r"C:\Users\User\Desktop\USBAnToan_TaiLieuSach\20261205_143000".to_string(),
             copied_count: 3,
             disarmed_count: 1,
             blocked_count: 2,
@@ -1524,8 +1568,8 @@ mod tests {
     }
 
     #[test]
-    fn window_title_and_banner_reference_v330() {
-        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.3.0"));
+    fn window_title_and_banner_reference_v331() {
+        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.3.1"));
         assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Auto-Guard"));
         assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Kho Cách Ly"));
         assert_eq!(
@@ -1540,7 +1584,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_newly_arrived_drives_filters_known_and_system_drives() {
+    fn detect_newly_arrived_drives_filters_known_system_and_non_usb_drives() {
         let existing_e = sample_drive();
 
         let mut new_f = sample_drive();
@@ -1555,9 +1599,19 @@ mod tests {
         hiber_d.drive_letter = 'D';
         hiber_d.has_pagefile_or_hiber = true;
 
+        let mut sata_g = sample_drive();
+        sata_g.drive_letter = 'G';
+        sata_g.bus_type = BusType::Sata;
+
+        let mut virtual_h = sample_drive();
+        virtual_h.drive_letter = 'H';
+        virtual_h.bus_type = BusType::Virtual;
+
         let current = vec![
             (sys_c, DriveSafetyVerdict::Blocked { reasons: vec!["System".into()] }),
             (hiber_d, DriveSafetyVerdict::Blocked { reasons: vec!["Pagefile".into()] }),
+            (sata_g, DriveSafetyVerdict::Blocked { reasons: vec!["SATA".into()] }),
+            (virtual_h, DriveSafetyVerdict::Blocked { reasons: vec!["Virtual".into()] }),
             (existing_e, DriveSafetyVerdict::Allowed { warnings: vec![] }),
             (new_f.clone(), DriveSafetyVerdict::Allowed { warnings: vec![] }),
             (new_f, DriveSafetyVerdict::Allowed { warnings: vec![] }),
@@ -1570,6 +1624,67 @@ mod tests {
 
         // Once F is known (even uppercase), it is no longer reported as newly arrived.
         assert!(detect_newly_arrived_drives(&['E', 'F'], &current).is_empty());
+    }
+
+    #[test]
+    fn detect_newly_mounted_usbs_and_watch_bg_balloon_work() {
+        let usb_e1 = MountedUsbInfo {
+            mount_path: "E:\\".to_string(),
+            label: "USB_OLD".to_string(),
+            filesystem: "FAT32".to_string(),
+            total_bytes: Some(8_000_000_000),
+            free_bytes: Some(4_000_000_000),
+            removable: true,
+            sealed: false,
+            platform: "windows".to_string(),
+        };
+        let usb_e2_swapped = MountedUsbInfo {
+            mount_path: "E:\\".to_string(),
+            label: "USB_NEW\n\x1b[31m".to_string(),
+            filesystem: "exFAT".to_string(),
+            total_bytes: Some(32_000_000_000),
+            free_bytes: Some(16_000_000_000),
+            removable: true,
+            sealed: false,
+            platform: "windows".to_string(),
+        };
+        assert!(detect_newly_mounted_usbs(
+            std::slice::from_ref(&usb_e1),
+            std::slice::from_ref(&usb_e1),
+        )
+        .is_empty());
+        let swapped = detect_newly_mounted_usbs(
+            std::slice::from_ref(&usb_e1),
+            std::slice::from_ref(&usb_e2_swapped),
+        );
+        assert_eq!(swapped.len(), 1);
+
+        let infected = ScanReport {
+            mount_path: "E:\\".to_string(),
+            verdict: ScanVerdict::Infected,
+            scanned_at_utc: "2026-12-05T12:20:00Z".to_string(),
+            tool_version: TOOL_VERSION.to_string(),
+            total_files_scanned: 4,
+            manifest_present: false,
+            manifest_signature_valid: None,
+            findings: vec![ThreatFinding {
+                relative_path: "Virus.lnk".to_string(),
+                kind: ThreatKind::MaliciousShortcutLnk,
+                severity: ThreatSeverity::Critical,
+                detail_vi: "LNK độc hại.".to_string(),
+                detected_magic: None,
+                quarantine_recommended: true,
+                disarmable_ooxml: false,
+            }],
+            summary_vi: "Nhiễm mã độc.".to_string(),
+        };
+        let (title, body, is_critical) = format_watch_bg_balloon(&usb_e2_swapped, &infected);
+        assert!(is_critical);
+        assert!(!title.contains('\n'));
+        assert!(!title.contains('\x1b'));
+        assert!(title.chars().count() <= 63);
+        assert!(body.chars().count() <= 255);
+        assert!(body.contains("Quét & Làm sạch USB"));
     }
 
     #[test]
@@ -1624,6 +1739,8 @@ mod tests {
         assert!(txt.contains("20261205_113000_bbb_BaoCao.pdf.quarantined"));
         assert!(txt.contains("BaoCao.pdf"));
         assert!(txt.contains("Đã khôi phục an toàn về gốc USB."));
+        assert!(txt.contains("Quét & Làm sạch USB"));
+        assert!(txt.contains("Bảo vệ USB này"));
 
         let err = CoreError::new(
             ErrorCode::Err02InvalidInput,
@@ -1686,7 +1803,7 @@ mod tests {
         assert!(warn_title.contains("TAMPERED"));
         assert!(warn_body.contains("AUTO-GUARD PHÁT HIỆN MỐI ĐE DỌA"));
         assert!(warn_body.contains("Invoice.url"));
-        assert!(warn_body.contains("Cách ly mã độc (Clean)"));
+        assert!(warn_body.contains("Quét & Làm sạch USB"));
     }
 
     fn assert_no_crypto_jargon_or_hex(text: &str) {
@@ -2039,6 +2156,11 @@ mod tests {
                 }
             }
         };
+
+        assert!(simple.lbl_verdict.h >= 32);
+        assert!(simple.lbl_simple_note.h >= 32);
+        assert!(advanced.lbl_verdict.h >= 32);
+        assert!(advanced.lbl_simple_note.h >= 32);
 
         for dpi in [96u32, 120, 144, 168, 192] {
             check_layout(&simple, false, dpi);

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-    version="3.3.0.0"
+    version="3.3.1.0"
     processorArchitecture="amd64"
     name="USBAnToan.GUI"
     type="win32"
@@ -22,11 +22,11 @@
     </dependentAssembly>
   </dependency>
 
-  <!-- Provisioner GUI requires Administrator privilege for volume lock, native NTFS format, and canonical ACL -->
+  <!-- Run asInvoker so personal scan/clean/protect/safe-copy work zero-UAC; NTFS Format elevates on demand via runas -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
       </requestedPrivileges>
     </security>
   </trustInfo>
