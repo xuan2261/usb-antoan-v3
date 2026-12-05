@@ -5,6 +5,7 @@
 - **Target Provisioner OS:** Windows 10 LTSC (1809+) / Windows 11 `x64` (native PE32+, zero external runtime dependencies)
 - **Output USB Compatibility:** NTFS 3.1 + Well-Known Binary SIDs (`S-1-5-18`, `S-1-5-32-544`, `S-1-1-0`), read/write compatible down to Windows 7 SP1+
 - **Security Posture:** Tier-2 Hardened Commodity USB — read [`docs/SECURITY_BOUNDARY_CONTRACT.md`](docs/SECURITY_BOUNDARY_CONTRACT.md) before deployment.
+- **Repository & CI/Release:** [`github.com/xuan2261/usb-antoan-v3`](https://github.com/xuan2261/usb-antoan-v3) — Actions workflow [`ci-release.yml`](.github/workflows/ci-release.yml) runs verified Linux gates + native Windows `x64` MSVC EXEs + WiX v4 MSI + live VHDX Pilot ([Releases](https://github.com/xuan2261/usb-antoan-v3/releases) | [Changelog](CHANGELOG.md))
 - **Support Channel:** Đội ngũ phát triển USBAnToan (Cổng hỗ trợ kỹ thuật nội bộ / Hộp thư quản trị hệ thống).
 
 ---
@@ -151,6 +152,8 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ## Documentation & Deployment Links
 
+- **Release Notes (Changelog):** [`CHANGELOG.md`](CHANGELOG.md)
+- **GitHub Actions CI/Release Workflow:** [`.github/workflows/ci-release.yml`](.github/workflows/ci-release.yml)
 - **Security Boundary Contract:** [`docs/SECURITY_BOUNDARY_CONTRACT.md`](docs/SECURITY_BOUNDARY_CONTRACT.md)
 - **User & Admin Manual (Vietnamese):** [`docs/HDSD_USB_AnToan_v3.0.md`](docs/HDSD_USB_AnToan_v3.0.md)
 - **Endpoint Execution-Block Policy Baseline (GPO/WDAC/AppLocker/ASR/SIEM):** [`deploy/gpo-wdac/Apply-USBAnToan-Baseline.ps1`](deploy/gpo-wdac/Apply-USBAnToan-Baseline.ps1)
