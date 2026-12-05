@@ -1,7 +1,7 @@
-# Hướng dẫn Sử dụng & Quản trị — USB An Toàn v3.3.0
+# Hướng dẫn Sử dụng & Quản trị — USB An Toàn v3.3.1
 
-- **Phiên bản phần mềm & tài liệu:** `3.3.0` *(đồng nhất trên `USBAnToan_v3.exe`, `usbat-cli` Windows/Linux/macOS, `USB An Toan.app`, `USBAnToan_v3.msi` và `VS_VERSIONINFO` `3.3.0.0`)*
-- **Triết lý `v3.3.0` — Siêu Đơn Giản (1-Click Simple Edition):** **Bấm đúp là mở → Chọn USB → Bấm 1 nút → Xong!** Đơn giản như v2.6 cho người dùng hàng ngày, đồng thời giữ trọn 100% sức mạnh Deep Shield đa hệ điều hành, chống giả mạo Ed25519, Auto-Guard và NTFS Hardening gọn trong mục **Tùy chọn nâng cao**.
+- **Phiên bản phần mềm & tài liệu:** `3.3.1` *(đồng nhất trên `USBAnToan_v3.exe`, `usbat-cli` Windows/Linux/macOS Universal, `USB An Toan.app`, `USBAnToan_v3.msi` và `VS_VERSIONINFO` `3.3.1.0`)*
+- **Triết lý `v3.3.1` — Siêu Đơn Giản, Cứng Hóa Thực Chiến:** **Bấm đúp là mở (0 hộp thoại UAC thừa) → Chọn USB → Bấm 1 nút → Xong!** Đơn giản như v2.6 cho người dùng hàng ngày, đồng thời siết chặt toàn diện Deep Shield đa hệ điều hành, xác thực phiên Web cục bộ `HttpOnly`, bảo vệ phạm vi tệp hệ thống, Auto-Guard và NTFS Protected DACL (`D:P`) trong mục **Tùy chọn nâng cao**.
 - **Đầu mối hỗ trợ:** Đội ngũ phát triển USBAnToan (Cổng hỗ trợ kỹ thuật nội bộ / Hộp thư quản trị hệ thống). Đọc bắt buộc [Hợp đồng Ranh giới Bảo vệ](./SECURITY_BOUNDARY_CONTRACT.md).
 
 ---
@@ -12,53 +12,53 @@
 
 ### Bước 1 — Tải đúng bản cho máy của bạn & Bấm đúp để mở
 
-Tải bản `v3.3.0` từ mục **Releases** (đối chiếu nhanh mã băm trong `SHA256SUMS.txt`):
+Tải bản `v3.3.1` từ mục **Releases** (đối chiếu nhanh mã băm trong `SHA256SUMS.txt` trước khi mở):
 
-| Hệ điều hành | Tải tệp nào? | Cách mở (Bấm đúp — 0 dòng lệnh) |
+| Hệ điều hành | Tải tệp nào? | Cách mở thực tế & Lưu ý bảo mật HĐH |
 | :--- | :--- | :--- |
-| **Windows `x64`** *(Win 10/11)* | **`USBAnToan_v3.exe`** *(giao diện Windows gọn `660×470` như v2.6)*<br>hoặc **`usbat-cli.exe`** *(không cần quyền Admin)* | **Bấm đúp trực tiếp** `USBAnToan_v3.exe` (hoặc bấm đúp `usbat-cli.exe` để mở ngay Giao diện Web 3 nút trên trình duyệt cục bộ). |
-| **macOS Apple Silicon (`arm64`)** | **`USBAnToan_v3.3.0_macOS_arm64.zip`** | Giải nén rồi **bấm đúp `USB An Toan.app`**! *(Lần đầu nếu macOS hỏi xác nhận ứng dụng chưa công chứng, bấm chuột phải → **Open** → **Open**).* |
-| **Linux `x64`** | **`USBAnToan_v3.3.0_Linux_x64.tar.gz`** | Giải nén rồi **bấm đúp `USBAnToan.desktop`** hoặc **`Mo_USB_An_Toan.sh`**! |
+| **Windows `x64`** *(Win 10/11)* | **`USBAnToan_v3.exe`** *(giao diện gọn `660×470` như v2.6, quyền `asInvoker`)*<br>hoặc **`usbat-cli.exe`** *(không cần Admin)* | **Bấm đúp trực tiếp** `USBAnToan_v3.exe` để mở ngay với **0 hộp thoại UAC** (chỉ tự xin quyền Admin UAC theo nhu cầu khi bạn bấm *Tạo mới USB An Toàn (Format)*). Bấm đúp `usbat-cli.exe` sẽ mở Giao diện Web 3 nút và tự ẩn cửa sổ đen console.<br>*(Nếu Windows SmartScreen hiện cảnh báo trên bản chưa ký EV công cộng: sau khi kiểm tra `SHA256SUMS.txt`, bấm **More info** → **Run anyway**).* |
+| **macOS Universal** *(`arm64` + `x86_64`)* | **`USBAnToan_v3.3.1_macOS_Universal.zip`** | Giải nén rồi **bấm đúp `USB An Toan.app`** (chạy bản địa trên cả chip Apple Silicon và Intel, chạy nền gọn không kẹt biểu tượng Dock).<br>*(Lưu ý **macOS 15 Sequoia**: Apple đã bỏ tùy chọn chuột phải → Open cho ứng dụng chưa công chứng. Nếu macOS chặn lần đầu: bấm **Done**, mở **System Settings → Privacy & Security**, kéo xuống bấm **Open Anyway** cho `USB An Toan.app`).* |
+| **Linux `x64`** | **`USBAnToan_v3.3.1_Linux_x64.tar.gz`** | Giải nén rồi mở Terminal tại thư mục vừa giải nén và chạy **`./install.sh`** *(không cần `sudo` — tự cài `usbat-cli` vào `~/.local/bin/` và lối tắt `USBAnToan.desktop` vào `~/.local/share/applications/` để khắc phục việc GNOME Files mặc định mở tệp `.desktop` bằng trình soạn thảo)*, sau đó mở **`USB An Toan v3.3`** từ menu ứng dụng! Hoặc chuột phải **`Mo_USB_An_Toan.sh`** → *Run as a Program*. |
 
 ### Bước 2 — Cắm USB & Bấm đúng 1 trong 3 nút đơn giản
 
-Cắm USB vào máy — phần mềm **tự động nhận diện ngay** và gắn nhãn dễ hiểu (**✅ An toàn** / **🔴 Có virus** / **🟡 Chưa bảo vệ**):
+Cắm USB vào máy — phần mềm **tự động nhận diện ngay** và gắn nhãn trạng thái trung thực (**🔒 Đã niêm phong (chưa quét)** / **✅ An toàn** / **🔴 Có virus** / **🟡 Chưa bảo vệ**):
 
 1. **`🛡 Bảo vệ USB này`** — Dùng **trước khi mang USB đi in hoặc cắm máy lạ**.
-   - Tự tạo khóa bảo vệ cá nhân 1 lần duy nhất trên máy bạn (tại `~/.usbat/`, không bao giờ chép khóa bí mật lên USB), tự dọn rác độc nếu có và niêm phong mọi tệp sạch.
+   - Tự tạo khóa bảo vệ cá nhân 1 lần duy nhất trên máy bạn (tại `~/.usbat/`, quyền riêng tư `0600` / Owner-only DACL, không bao giờ chép khóa bí mật lên USB), tự dọn rác độc nếu có và niêm phong mọi tệp sạch. *(Từ chối tự đóng dấu nếu phát hiện USB đang bị giả mạo `Tampered` hoặc còn mối nguy mức `High`/`Critical` chưa thể xử lý).*
 2. **`🧹 Quét & Làm sạch`** — Dùng **khi cắm USB lạ hoặc mang USB từ tiệm in về**.
-   - **KHÔNG mở thẳng tệp trên USB!** Bấm nút này để tự quét sâu, cách ly ngay mã độc vào kho an toàn (`.usbat_quarantine/`) và tự hiện lại thư mục bị virus ẩn. Nếu USB đã sạch, phần mềm báo ngay và **không ghi thêm 1 byte nào**.
+   - **KHÔNG mở thẳng tệp trên USB!** Bấm nút này để tự quét sâu, cách ly ngay mã độc vào kho an toàn (`.usbat_quarantine/`) và tự hiện lại thư mục bị virus ẩn. Nếu USB đã sạch và khớp chữ ký, phần mềm báo ngay và **không ghi thêm 1 byte nào**.
 3. **`📂 Lấy tài liệu sạch`** — Dùng **để chép tài liệu về máy tính an toàn**.
-   - Tự loại bỏ tệp thực thi/shortcut/PDF chứa mã độc, tự tước Macro độc hại trong Word/Excel/PowerPoint, lưu tài liệu sạch vào **`Desktop/USBAnToan_TaiLieuSach/<ngày_giờ>/`** và **tự động mở ngay thư mục** để bạn dùng luôn!
+   - Tự loại bỏ tệp thực thi/shortcut/PDF chứa mã độc, tự tước Macro/XLM/ActiveX/OLE/DDE độc hại trong Word/Excel/PowerPoint, lưu tài liệu sạch vào **`Desktop/USBAnToan_TaiLieuSach/<ngày_giờ>/`** và **tự động mở ngay thư mục** để bạn dùng luôn!
 
-- **Riêng trên cửa sổ gọn `USBAnToan_v3.exe` (Windows `660×470` như v2.6):** Có thêm nút thứ 4 **`Tạo mới USB An Toàn (Format)`** — 1 chạm tạo USB cứng hóa NTFS (`USB_ANTOAN`, khóa gốc, chống chạy `.exe` trong `DATA_*`) chỉ với 1 bước xác nhận ký tự ổ, không cần tự điền nhãn hay chọn khóa kỹ thuật.
+- **Riêng trên cửa sổ gọn `USBAnToan_v3.exe` (Windows `660×470` như v2.6):** Có thêm nút thứ 4 **`Tạo mới USB An Toàn (Format)`** (có biểu tượng khiên UAC) — khi bấm, phần mềm xin nâng quyền UAC theo nhu cầu, mở lại đúng ổ USB đã chọn và tạo USB cứng hóa NTFS (`USB_ANTOAN`, khóa gốc `D:P`, chống chạy `.exe` trong `DATA_*`) chỉ với 1 bước xác nhận ký tự ổ.
 
 ### Bước 3 — Bật Tự chạy khi khởi động máy (1 công tắc, không cần Admin)
 
-- **Trên Giao diện Web (`USB An Toan.app` / Linux / `usbat-cli.exe`):** Gạt bật công tắc **`Tự chạy khi bật máy`** ngay thanh trên cùng. Phần mềm chỉ tạo mục khởi động đúng phạm vi người dùng hiện tại (không cần Admin/root) để **Auto-Guard** chạy ngầm siêu nhẹ và tự động quét chỉ đọc mỗi khi bạn cắm USB.
-- **Trên `USBAnToan_v3.exe` (Windows):** Hộp chọn **`[✓] Tự quét khi cắm USB`** được bật sẵn mặc định (quét chỉ đọc tức thì khi cắm USB mới qua `WM_DEVICECHANGE`).
+- **Trên Giao diện Web (`USB An Toan.app` / Linux / `usbat-cli.exe`):** Gạt bật công tắc **`Tự chạy khi bật máy`** ngay thanh trên cùng. Phần mềm chỉ tạo mục khởi động đúng phạm vi người dùng hiện tại (không cần Admin/root) để **Auto-Guard** chạy ngầm siêu nhẹ (kèm thông báo bong bóng trên Windows / thông báo hệ thống trên macOS & Linux) và tự động quét chỉ đọc mỗi khi bạn cắm USB.
+- **Trên `USBAnToan_v3.exe` (Windows):** Hộp chọn **`[✓] Tự quét khi cắm USB`** được bật sẵn mặc định (quét chỉ đọc tức thì khi cắm USB mới qua `WM_DEVICECHANGE` có chống dội nhịp 500ms và hàng đợi nhiều ổ); chế độ nền `--watch-bg` chạy không cửa sổ qua biểu tượng khay hệ thống.
 - **Mọi tính năng chuyên sâu đều được thu gọn sạch sẽ:** Khi cần dùng Kho Cách Ly / Khôi phục, kiểm tra công tắc chống ghi cứng, chọn đường dẫn thủ công, BitLocker hoặc khóa tổ chức, chỉ cần bấm **`⚙️ Tùy chọn nâng cao`** (hoặc **`Tùy chọn nâng cao ▸`** trên Windows để mở rộng cửa sổ `860×740`).
 
 ---
 
 ## 2. Kho Cách Ly, Khả năng Chặn Mã độc (Deep Shield) & Tùy chọn Nâng cao
 
-### 2.1. Deep Shield `v3.3.0` (Thuần Rust, không cần cài thêm phần mềm) tự động chặn gì?
+### 2.1. Deep Shield `v3.3.1` (Thuần Rust, không cần cài thêm phần mềm) tự động chặn gì?
 
-| Mối đe dọa phổ biến từ USB lạ / tiệm in / đa HĐH | Cách Deep Shield `v3.3.0` xử lý tự động |
+| Mối đe dọa phổ biến từ USB lạ / tiệm in / đa HĐH | Cách Deep Shield `v3.3.1` xử lý tự động |
 | :--- | :--- |
 | **Virus ẩn thư mục tạo shortcut `.lnk`** (gọi `cmd.exe`, `powershell`, `msiexec`, `mshta`, `wscript`, `regsvr32`, `rundll32`, `certutil`...) | Phát hiện tiêu đề `.lnk` thật + chuỗi lệnh LOLBin (ASCII & UTF-16LE), cô lập vào `.usbat_quarantine/` và **bỏ thuộc tính ẩn** để khôi phục thư mục gốc trên Windows. |
-| **Tệp rò rỉ NTLM/UNC & cướp giao thức** (`.url`, `.scf`, `desktop.ini`, `.webloc`, `.inetloc` chứa `\\`, `IconFile=\\`, `URL=file://`, `ms-msdt:`, `search-ms:`, `javascript:`) | Bắt trực tiếp hành vi rò rỉ thông tin đăng nhập UNC/NTLM và giao thức nguy hiểm (`Critical`/`High`), chặn & cách ly trước khi Explorer/Finder tải biểu tượng. |
-| **Mã độc giấu trong kho nén `.zip` & Zip-Slip (`../`)** | Mở kiểm tra bên trong `.zip` bằng lõi thuần Rust (giới hạn an toàn 256 mục / 4 KiB đầu mỗi mục để chống DoS): chặn **Zip-Slip** (`../`, `/`, `C:`) và bắt tệp thực thi PE/ELF/Mach-O, `.lnk`, script, BiDi `U+202E`, đuôi kép giấu trong `.zip`, cùng bẫy **Zip Bomb** (`> 50:1` hoặc `> 256 MiB`). |
-| **Mã độc đổi đuôi giả tài liệu** (`.exe`/ELF/Mach-O đổi tên thành `.pdf`/`.jpg`) | Đọc **Magic Bytes** thực tế: chặn cứng Windows **PE** (`MZ` + `PE\0\0`), Linux **ELF** (`\x7fELF`) và macOS **Mach-O** (`FEEDFACE`/`FEEDFACF`/`CAFEBABE`). |
-| **Container vượt MotW, kịch bản 3 HĐH, payload macOS & `.svg` chứa script** | Chặn `.iso`, `.img`, `.vhd`, `.vhdx`, `.chm`, `.scpt`, `.applescript`, `.workflow`, `.action`; chặn `.svg` chứa `<script`, `javascript:`, `onload=`, `onerror=`; chặn `.bat`/`.cmd`/`.ps1`/`.vbs`/`.js`/`.wsf`/`.hta`/`.sh`/`.command`/`.desktop`/`.app`, `#!` shebang, BiDi `U+202E` và tên đuôi kép. |
-| **Sâu USB lẩn trốn trong `$RECYCLE.BIN`** | Không niêm phong metadata thùng rác, nhưng khi quét sẽ tự động rà sâu bên trong `$RECYCLE.BIN` (tối đa độ sâu 3 / 200 mục) để tóm gọn tệp thực thi/shortcut/script giấu tại đó. |
-| **PDF chứa mã độc kích hoạt & Office chứa VBA Macro / OLE / ActiveX / Follina** | Chặn mặc định PDF chứa `/JavaScript`, `/JS`, `/OpenAction`, `/AA`, `/Launch`, `/EmbeddedFile`, `/RichMedia`, `/XFA`; tự động **Giải độc OOXML thuần Rust** trên `.docx`/`.xlsx`/`.pptx`/`.docm`/`.xlsm`/`.pptm` (tước `vbaProject.bin`, `activeX/`, `embeddings/`, `TargetMode="External"`, hạ đuôi `.docm`→`.docx`). |
-| **Ransomware / sâu lén sửa, mã hóa hoặc chèn tệp vào USB** | Đối chiếu toàn cây **SHA-256** với dấu niêm phong Ed25519 (`usbat-vault.sig`): phát hiện ngay tệp bị mã hóa/sửa/xóa/chèn trái phép (`Tampered`, exit code `3`). |
+| **Tệp rò rỉ NTLM/UNC & cướp giao thức** (`.url`, `.scf`, `desktop.ini`, `.webloc`, `.inetloc` chứa `\\`, `\\?\UNC\`, `IconFile=\\`, `URL = file://`, `ms-msdt:`, `search-ms:`, `javascript:`) | Bắt trực tiếp hành vi rò rỉ thông tin đăng nhập UNC/NTLM và giao thức nguy hiểm (`Critical`/`High`), chặn & cách ly trước khi Explorer/Finder tải biểu tượng. |
+| **Mã độc giấu trong kho nén `.zip`, mạo danh OOXML, chèn byte đầu & Zip-Slip (`../`)** | Chỉ coi là OOXML khi vừa đúng đuôi tài liệu vừa có `[Content_Types].xml`; quét mọi `.zip`/OOXML bất kể byte đầu hay kích thước `> 64 MiB` (fail-closed nếu hỏng); rà tên tới `10.000` mục, kiểm tra mã thực thi PE/ELF/Mach-O/script trong từng mục (gồm kho `.zip` lồng nhau độ sâu `<= 2`), chặn **Zip-Slip** (`../`, `/`, `C:`) và **Zip Bomb** (`> 50:1` hoặc `> 256 MiB`). |
+| **Mã độc đổi đuôi giả tài liệu** (`.exe`/ELF/Mach-O đổi tên thành `.pdf`/`.jpg`) | Đọc **Magic Bytes** thực tế: chặn cứng Windows **PE** (`MZ` + `PE\0\0`), Linux **ELF** (`\x7fELF`) và macOS **Mach-O** (`FEEDFACE`/`FEEDFACF`/`CAFEBABE`, phân biệt chuẩn với Java `.class`). |
+| **Container vượt MotW, thư mục bundle macOS & `.svg` chứa script** | Chặn tệp và **cả thư mục bundle macOS** (`.app`, `.workflow`, `.action`), `.iso`, `.img`, `.vhd`, `.vhdx`, `.chm`, `.scpt`, `.applescript`; chặn `.svg` chứa `<script`, `<foreignObject>`, `javascript:`, `onload=`, `onerror=`, `onbegin=`, `onclick=`, `onfocus=` (gồm thực thể XML & UTF-16); chặn kịch bản 3 HĐH, `#!` shebang, BiDi `U+202E` và tên đuôi kép. |
+| **Sâu USB lẩn trốn trong `$RECYCLE.BIN`, `RECYCLER`, `SVI`, `.Trashes`** | Không niêm phong metadata thùng rác, nhưng khi cả `scan` lẫn `seal` chạy sẽ tự động rà sâu bên trong `$RECYCLE.BIN`, `RECYCLER`, `System Volume Information` và `.Trashes` (tối đa độ sâu `6`) để tóm gọn bẫy sâu/mã độc giấu tại đó. |
+| **PDF chứa mã độc nén `/ObjStm` hoặc `/Encrypt` & Office cũ/mới (OOXML / OLE2 / RTF)** | Giải nén giới hạn luồng `/FlateDecode` (`/ObjStm`, tối đa `4 MiB` / `64` luồng) để bắt `/JavaScript`, `/JS`, `/OpenAction`, `/AA`, `/Launch`, `/EmbeddedFile`, `/RichMedia`, `/XFA`, `/GoToR`, `/GoToE`, `/SubmitForm`, `/ImportData` và cảnh báo `/Encrypt` (kiểm tra cả `64 KiB` cuối tệp `> 64 MiB`); tự động **Giải độc OOXML thuần Rust** trên `.docx`/`.xlsx`/`.pptx`/`.docm`/`.xlsm`/`.pptm` (hỗ trợ XML UTF-16LE/BE & thực thể số, tước `vbaProject.bin`, `xl/macrosheets/` XLM 4.0, `activeX/`, `embeddings/`, `TargetMode="External"`, `DDE`/`DDEAUTO`, hạ đuôi `.docm`→`.docx`) và bắt macro OLE2 (`D0 CF 11 E0`) / `.rtf` (`\objdata`/`\object`/`\template`). |
+| **Ransomware / sâu lén sửa, mã hóa hoặc chèn tệp vào USB** | Đối chiếu toàn cây **SHA-256** với dấu niêm phong Ed25519 (`usbat-vault.sig`); cảnh báo rõ nếu USB có `usbat-vault.json` nhưng không có khóa công khai đối chứng. |
 
 ### 2.2. Xem & Khôi phục An toàn từ Kho Cách Ly (`Quarantine Restore`)
 
-Mọi tệp nghi vấn bị cô lập đều nằm trong `.usbat_quarantine/` (đã gỡ đuôi gốc và bỏ quyền thực thi). Khi cần lấy lại một tệp bị nhận nhầm, mở **`⚙️ Tùy chọn nâng cao` → Kho Cách Ly / Khôi phục** trên giao diện hoặc dùng CLI. Hệ thống chặn tuyệt đối path traversal (`..`), đường dẫn tuyệt đối, symlink và **không bao giờ ghi đè** tệp hiện có (tự thêm `_restored_<n>` nếu trùng tên).
+Mọi tệp nghi vấn bị cô lập đều nằm trong `.usbat_quarantine/` (đã gỡ đuôi gốc, đặt `ReadOnly` trên Windows và bỏ quyền thực thi `0400` trên Unix). Khi cần lấy lại một tệp bị nhận nhầm, mở **`⚙️ Tùy chọn nâng cao` → Kho Cách Ly / Khôi phục** trên giao diện hoặc dùng CLI. Hệ thống chặn tuyệt đối path traversal (`..`), đường dẫn tuyệt đối, symlink (`O_NOFOLLOW` / kiểm tra canonicalize fail-closed) và **không bao giờ ghi đè** tệp hiện có (tự thêm `_restored_<n>` nếu trùng tên).
 
 ### 2.3. Giải độc Điểm ảnh Dangerzone (`--cdr dangerzone`) & Công tắc Chống ghi Vật lý (`selftest-ro`)
 
@@ -74,7 +74,7 @@ Mọi tệp nghi vấn bị cô lập đều nằm trong `.usbat_quarantine/` (�
 
 ### 2.4. Tham chiếu Dòng lệnh Cá nhân (`usbat-cli`) & Mã thoát (`Exit Codes`)
 
-Chạy `usbat-cli` **không truyền tham số** (hoặc bấm đúp tệp thực thi) sẽ tự động mở Giao diện Web cục bộ 3 nút (`127.0.0.1` + token ngẫu nhiên 256-bit). Khi máy chỉ cắm đúng 1 USB rời, tham số `[PATH]` là tùy chọn trên các lệnh bên dưới:
+Chạy `usbat-cli` **không truyền tham số** (hoặc bấm đúp tệp thực thi) sẽ tự động mở Giao diện Web cục bộ 3 nút (`127.0.0.1`, xác thực bootstrap nonce 1 lần `/?boot=` → cookie `HttpOnly` + `X-USBAT-Token` + CSP nonce, khóa phạm vi USB và tự tắt an toàn khi đóng tab trình duyệt). Khi máy chỉ cắm đúng 1 USB rời, tham số `[PATH]` là tùy chọn trên các lệnh bên dưới:
 
 ```bash
 usbat-cli                                    # Chạy không tham số = tự mở Giao diện Web 3 nút 1 chạm
@@ -108,7 +108,7 @@ Mục này dành cho quản trị viên hệ thống triển khai **USB NTFS c�
 
 ### 3.1. Xác thực Bộ cài & Triển khai (Không dùng mật khẩu bộ cài tĩnh)
 
-Phiên bản `3.3.0` biên dịch bản địa `PE32+` x64 với **0 phụ thuộc runtime ngoài hệ điều hành** (Static CRT + CFG + CET trên MSVC, `PerMonitorV2` HiDPI 100%–200%) và **loại bỏ hoàn toàn mật khẩu bộ cài tĩnh**. Bắt buộc đối chiếu `SHA256SUMS.txt` và chữ ký Authenticode trước khi chạy:
+Phiên bản `3.3.1` biên dịch bản địa `PE32+` x64 với **0 phụ thuộc runtime ngoài hệ điều hành** (Static CRT + `/GUARD:CF` + `/CETCOMPAT` trên MSVC, `PerMonitorV2` HiDPI 100%–200%, `asInvoker` cho cả 2 tệp thực thi) và **loại bỏ hoàn toàn mật khẩu bộ cài tĩnh**. Bắt buộc đối chiếu `SHA256SUMS.txt` và chữ ký Authenticode trước khi chạy:
 
 ```powershell
 Get-FileHash .\USBAnToan_v3.exe, .\usbat-cli.exe, .\USBAnToan_v3.msi -Algorithm SHA256
@@ -116,8 +116,8 @@ Get-AuthenticodeSignature .\USBAnToan_v3.exe, .\usbat-cli.exe, .\USBAnToan_v3.ms
     Format-Table Path, Status, SignerCertificate
 ```
 
-- **Bản Portable (khuyến nghị cho máy sạch air-gapped):** Chép `USBAnToan_v3.exe` (`requireAdministrator`) và `usbat-cli.exe` (`asInvoker`, không cần Admin cho `ui`/`autostart`/`watch`/`list-usb`/`seal`/`scan`/`clean`/`quarantine`/`restore`/`safe-copy`/`inspect`/`verify`) vào thư mục chỉ Admin được ghi (ví dụ `C:\Tools\USBAnToan\`). Không giải nén vào `%TEMP%`.
-- **Bản WiX MSI (`USBAnToan_v3.msi`):** Cài đặt x64 vào `%ProgramFiles%\USBAnToan\` từ [`deploy/wix/USBAnToan_v3.wxs`](../deploy/wix/USBAnToan_v3.wxs) (`Version="3.3.0.0"`) với `MajorUpgrade`, 1 bộ shortcut thống nhất và 0 khóa Registry dư thừa:
+- **Bản Portable (khuyến nghị cho máy sạch air-gapped):** Chép `USBAnToan_v3.exe` (`asInvoker` — tự gọi UAC theo nhu cầu qua `--elevated-format` chỉ khi Format/Provision NTFS) và `usbat-cli.exe` (`asInvoker`, không cần Admin cho `ui`/`autostart`/`watch`/`list-usb`/`seal`/`scan`/`clean`/`quarantine`/`restore`/`safe-copy`/`inspect`/`verify`) vào thư mục chỉ Admin được ghi (ví dụ `C:\Tools\USBAnToan\`). Không giải nén vào `%TEMP%`.
+- **Bản WiX MSI (`USBAnToan_v3.msi`):** Cài đặt x64 vào `%ProgramFiles%\USBAnToan\` từ [`deploy/wix/USBAnToan_v3.wxs`](../deploy/wix/USBAnToan_v3.wxs) (`Version="3.3.1.0"`, Registry `Version="3.3.1"`) với `MajorUpgrade` giữ nguyên tùy chọn `INSTALLDESKTOPSHORTCUT` qua `<RegistrySearch>`, 1 bộ shortcut thống nhất và 0 khóa Registry dư thừa:
   ```powershell
   msiexec /i USBAnToan_v3.msi /qn /l*v "%ProgramData%\USBAnToan\Logs\msi_install.log"
   ```
@@ -131,9 +131,9 @@ Get-AuthenticodeSignature .\USBAnToan_v3.exe, .\usbat-cli.exe, .\USBAnToan_v3.ms
    ```
    *(Giữ kín `usbat_org.key` trên máy cấp phát; phân phối `usbat_org.pub` để mọi Standard User kiểm định).*
 2. **Kiểm tra an toàn & Cấp phát (`Provision` — yêu cầu Local Administrator):**
-   - Bộ lọc **Pre-Flight Drive Safety Guard** tự động chặn cứng ổ OS/Boot/Pagefile, non-USB (SATA/NVMe), HDD quay (`incurs_seek_penalty`), thiết bị khóa ghi (`ERR-06`), và mặc định chặn Fixed USB / `> 256 GiB` (`ERR-03`); yêu cầu xác nhận 2 bước bằng ký tự ổ (`ERR-04`) và chống tráo ổ TOCTOU theo Volume GUID/Serial (`ERR-05`).
-   - Hỗ trợ 3 hồ sơ ACL Well-Known SIDs (`S-1-5-18`, `S-1-5-32-544`, `S-1-1-0`, 0 Orphan SID): `data-only-noexec` *(mặc định — khóa gốc, khóa `$RECYCLE.BIN` & `System Volume Information`, cấm tự xóa `DATA_*`, đặt `Deny FILE_EXECUTE` trong `DATA_*`)*, `standard`, và `read-only`.
-   - Hỗ trợ `quick` (~15s) hoặc `zero-fill`, tùy chọn **BitLocker To Go XTS-AES-256** (cổng Recovery Key `ERR-13`), và **Auto-Verify** bắt buộc sau cấp phát (`ERR-14`).
+   - Bộ lọc **Pre-Flight Drive Safety Guard** tự động chặn cứng ổ OS/Boot/Pagefile, non-USB (SATA/NVMe), HDD quay (`incurs_seek_penalty`), thiết bị khóa ghi (`ERR-06`), và mặc định chặn Fixed USB / `> 256 GiB` (`ERR-03`); yêu cầu xác nhận 2 bước bằng ký tự ổ (`ERR-04`), giữ khóa `ProvisionerMutexGuard` toàn chu trình và chống tráo ổ TOCTOU theo Volume GUID/Serial (`ERR-05`).
+   - Hỗ trợ 3 hồ sơ ACL Well-Known SIDs (`S-1-5-18`, `S-1-5-32-544`, `S-1-1-0`, 0 Orphan SID) dùng **Protected DACL (`D:P`)** không tự khóa `Administrators`/`SYSTEM` (`SetFileAttributesW` chạy trước `SetNamedSecurityInfoW`): `data-only-noexec` *(mặc định — chỉ cấp quyền đọc/duyệt gốc cho `Everyone`, bảo vệ `$RECYCLE.BIN` & `System Volume Information` chỉ đọc `READ_CONTROL` cho `Verify`, cấm tự xóa `DATA_*`, đặt `Deny FILE_EXECUTE` `OIIO` trên tệp trong `DATA_*`)*, `standard`, và `read-only`.
+   - Hỗ trợ `quick` (~15s) hoặc `zero-fill`, tùy chọn **BitLocker To Go XTS-AES-256** (xác thực 2 pha trích xuất đúng mã khôi phục 48 chữ số và lưu phiếu trước khi mã hóa `ERR-13`), và **Auto-Verify** bắt buộc sau cấp phát (`ERR-14`).
    ```powershell
    .\usbat-cli.exe inspect
    .\usbat-cli.exe provision --drive E --confirm-drive E --label USB_ANTOAN `
@@ -148,7 +148,7 @@ Get-AuthenticodeSignature .\USBAnToan_v3.exe, .\usbat-cli.exe, .\USBAnToan_v3.ms
    ```
 4. **Kiểm thử tiền triển khai (Pilot) & Chính sách điểm cuối (`deploy/gpo-wdac/`):**
    - Chạy kiểm thử tự động trên Windows sạch (VHDX 128 MB + Bước 8b Deep Shield `.lnk`/PE/`.url`/`.zip` + Quarantine/Restore + Bước 8d `autostart status --json`, `list-usb --json` & `ui --smoke-test`) bằng [`scripts/Run-WindowsVHDX-Pilot.ps1`](../scripts/Run-WindowsVHDX-Pilot.ps1).
-   - Triển khai chính sách chặn thực thi Removable Media & Defender ASR (`Audit` → `Enforce` / `Rollback`) bằng [`deploy/gpo-wdac/Apply-USBAnToan-Baseline.ps1`](../deploy/gpo-wdac/Apply-USBAnToan-Baseline.ps1) và nhập truy vấn SIEM [`deploy/gpo-wdac/SIEM_EventForwarding_Query.xml`](../deploy/gpo-wdac/SIEM_EventForwarding_Query.xml):
+   - Triển khai chính sách chặn thực thi Removable Media & Defender ASR (`Audit` → `Enforce` / `Rollback`) bằng [`deploy/gpo-wdac/Apply-USBAnToan-Baseline.ps1`](../deploy/gpo-wdac/Apply-USBAnToan-Baseline.ps1) (bắt buộc truyền `-CertPath` hoặc thay thế hash TBS mẫu trong [`WDAC_BlockRemovableExec_Supplemental.xml`](../deploy/gpo-wdac/WDAC_BlockRemovableExec_Supplemental.xml) trước khi biên dịch `.cip`) và nhập truy vấn SIEM [`deploy/gpo-wdac/SIEM_EventForwarding_Query.xml`](../deploy/gpo-wdac/SIEM_EventForwarding_Query.xml):
      ```powershell
      .\deploy\gpo-wdac\Apply-USBAnToan-Baseline.ps1 -Mode Audit -WhatIf
      .\deploy\gpo-wdac\Apply-USBAnToan-Baseline.ps1 -Mode Enforce -PolicyEngine Both -CertPath C:\PKI\USBAnToan-CodeSigning.cer
@@ -160,16 +160,16 @@ Get-AuthenticodeSignature .\USBAnToan_v3.exe, .\usbat-cli.exe, .\USBAnToan_v3.ms
 
 ### 4.1. Nguyên tắc Ranh giới Bảo vệ
 
-- **1 USB thường + `v3.3.0` Siêu Đơn Giản (\$0 phần cứng thêm):** Đảm bảo thao tác 1 chạm không cần gõ lệnh trên Windows/macOS/Linux, phát hiện giả mạo/ransomware toàn cây Ed25519, tự động quét ngay khi cắm USB (`Auto-Guard` + công tắc `Autostart` phạm vi người dùng), chặn & cách ly mã độc đa HĐH (gồm `.zip` nội tại, `.url` UNC, `.svg` script, `$RECYCLE.BIN` trap), giải độc Office OOXML thuần Rust và mở thư mục tài liệu sạch trực tiếp qua trình quản lý tệp HĐH không qua shell.
+- **1 USB thường + `v3.3.1` Siêu Đơn Giản (\$0 phần cứng thêm):** Đảm bảo thao tác 1 chạm không cần gõ lệnh hay hộp thoại UAC thừa trên Windows/macOS/Linux, phát hiện giả mạo/ransomware toàn cây Ed25519, tự động quét ngay khi cắm USB (`Auto-Guard` + công tắc `Autostart` phạm vi người dùng), chặn & cách ly mã độc đa HĐH (gồm `.zip` nội tại/lồng nhau/decoy, `.url` UNC, PDF `/ObjStm`, OOXML UTF-16/XLM 4.0, OLE2/RTF, `.svg` script, thư mục bundle macOS, `$RECYCLE.BIN`/`SVI`/`.Trashes` trap), giải độc Office OOXML thuần Rust và mở thư mục tài liệu sạch trực tiếp qua trình quản lý tệp HĐH không qua shell.
 - **Giới hạn vật lý trung thực:** Chỉ **công tắc chống ghi phần cứng (\$25–\$70)** mới ngăn vật lý máy lạ ghi lên USB; dùng thêm **Dangerzone (`--cdr dangerzone`)** khi mở PDF/Office từ nguồn rủi ro cao; không dùng USB phổ thông thay thế thiết bị phần cứng **FIPS 140-3** cho tài liệu Mật. Chi tiết đầy đủ xem [Hợp đồng Ranh giới Bảo vệ](./SECURITY_BOUNDARY_CONTRACT.md).
 
 ### 4.2. Bảng xử lý mã lỗi chuẩn hóa (`ERR-01` – `ERR-15`)
 
-Mọi mã lỗi dưới đây khớp chính xác với kiểu `ErrorCode` trong lõi `usbat-core` (`v3.3.0`) hiển thị trên GUI, CLI và nhật ký `audit.jsonl`:
+Mọi mã lỗi dưới đây khớp chính xác với kiểu `ErrorCode` trong lõi `usbat-core` (`v3.3.1`) hiển thị trên GUI, CLI và nhật ký `audit.jsonl`:
 
 | Mã lỗi | Biểu danh (`ErrorCode`) | Nguyên nhân chính | Cách xử lý cụ thể |
 | :--- | :--- | :--- | :--- |
-| **`ERR-01`** | `Err01InsufficientPrivilege` | Chạy tác vụ Cấp phát NTFS (`provision`) không có quyền Local Administrator. | Mở lại `USBAnToan_v3.exe` chọn **Yes** tại UAC, hoặc chạy PowerShell quyền Administrator. *(Các tác vụ cá nhân `ui`/`autostart`/`watch`/`list-usb`/`seal`/`scan`/`clean`/`quarantine`/`restore`/`safe-copy`/`verify` không cần Admin).* |
+| **`ERR-01`** | `Err01InsufficientPrivilege` | Chạy tác vụ Cấp phát NTFS (`provision`) không có quyền Local Administrator. | Trên `USBAnToan_v3.exe`, bấm **`Tạo mới USB An Toàn (Format)`** và chọn **Yes** tại hộp thoại UAC nâng quyền theo nhu cầu; hoặc chạy PowerShell quyền Administrator cho CLI `provision`. *(Các tác vụ cá nhân `ui`/`autostart`/`watch`/`list-usb`/`seal`/`scan`/`clean`/`quarantine`/`restore`/`safe-copy`/`verify` không cần Admin).* |
 | **`ERR-02`** | `Err02InvalidInput` | Thông số đầu vào sai chuẩn: chưa chọn ổ, nhãn USB `> 32` ký tự hoặc chứa ký tự điều khiển/shell (`& \| ; ^ % "`), tên `DATA_*` vi phạm whitelist/tên bảo lưu Windows, hoặc đường dẫn khôi phục vi phạm chống traversal (`..`). | Chọn lại ổ/tệp hợp lệ; đặt nhãn ngắn gọn `<= 32` ký tự chữ/số/gạch dưới; chỉ dùng đường dẫn tương đối sạch bên trong USB. |
 | **`ERR-03`** | `Err03UnsafeDriveBlocked` | **Pre-Flight Drive Safety Guard** chặn ổ không an toàn: ổ OS/Boot/Pagefile, non-USB (SATA/NVMe), HDD quay, hoặc Fixed USB / `> 256 GiB` chưa bật cờ ghi đè. | Kiểm tra đúng USB Flash mục tiêu. Không bao giờ định dạng nhầm ổ hệ thống hoặc ổ cứng sao lưu. |
 | **`ERR-04`** | `Err04ConfirmationMismatch` | Ký tự ổ nhập ở bước xác nhận phá hủy 2 bước không khớp với ổ đĩa mục tiêu. | Đối chiếu lại ký tự ổ, model, dung lượng rồi nhập chính xác ký tự ổ mục tiêu (ví dụ `E`). |
@@ -181,7 +181,7 @@ Mọi mã lỗi dưới đây khớp chính xác với kiểu `ErrorCode` trong 
 | **`ERR-10`** | `Err10ProvisionIoFailed` | Lỗi đọc/ghi khi tạo cấu trúc thư mục (`DATA_*`, `$RECYCLE.BIN`, `System Volume Information`), ghi tệp manifest hoặc thao tác khôi phục kho cách ly. | Kiểm tra kết nối USB, dung lượng trống và kiểm tra xem AV/EDR trên máy đã tin cậy chữ ký Authenticode của `USBAnToan` chưa. |
 | **`ERR-11`** | `Err11AclApplicationFailed` | Áp đặt NTFS Protected DACL thất bại; công cụ dừng fail-closed (USB **chưa được bảo vệ**). | Không bàn giao USB; kiểm tra mã Win32 đi kèm (quyền Admin, không bị AV/EDR chặn `SetNamedSecurityInfoW`) và cấp phát lại từ đầu. |
 | **`ERR-12`** | `Err12CryptoOrManifestFailed` | Khóa bí mật Ed25519 bị thiếu, sai định dạng hex 64 ký tự, lỗi quyền đọc hoặc lỗi ký manifest. | Kiểm tra lại đường dẫn khóa (`--signing-key-file` / `~/.usbat/personal.key`) hoặc tạo cặp khóa mới bằng `usbat-cli keygen`. |
-| **`ERR-13`** | `Err13BitLockerRecoveryGuard` | Cổng bảo vệ BitLocker chặn do thiếu đường dẫn lưu phiếu Recovery Key ngoài USB đích, nhập sai 4 ký tự cuối, hoặc HĐH không hỗ trợ (Windows Home / BDESVC tắt). | Chọn nơi lưu phiếu Recovery Key trên ổ khác USB đích, nhập đúng 4 ký tự cuối và kiểm tra dịch vụ BitLocker trên Windows Pro/Enterprise/LTSC. |
+| **`ERR-13`** | `Err13BitLockerRecoveryGuard` | Cổng bảo vệ BitLocker chặn do đường dẫn lưu phiếu Recovery Key không hợp lệ/nằm trên USB đích, sai định dạng `last4`, thiếu hỗ trợ Windows Pro/Enterprise/LTSC (BDESVC tắt), hoặc lỗi ghi phiếu trước khi mã hóa. | Chọn đường dẫn lưu phiếu Recovery Key trên ổ khác USB đích (không qua symlink/junction), xác nhận đúng 4 chữ số cuối khớp mã khôi phục thực tế và kiểm tra dịch vụ BitLocker. |
 | **`ERR-14`** | `Err14PostFlightVerifyFailed` | Pha hậu kiểm `Auto-Verify` ngay sau cấp phát trả về `FAIL` hoặc `TAMPERED`. | **Không bàn giao USB.** Xem mục kiểm tra thất bại (kiểm tra tiến trình thứ ba can thiệp khi mount) và cấp phát lại đến khi đạt `PASS`. |
 | **`ERR-15`** | `Err15AuditLogFailed` | Không ghi được `audit.jsonl` hoặc Windows Event Log (`USBAnToan`) do ổ đầy, thư mục Read-Only hoặc tệp log đứt chuỗi băm. | Kiểm tra dung lượng và quyền ghi tại `%ProgramData%\USBAnToan\Logs\`; chạy `usbat-cli audit-verify --log <tệp>` và xoay vòng tệp log mới nếu tệp cũ bị hỏng. |
 

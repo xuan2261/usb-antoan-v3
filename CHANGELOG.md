@@ -4,6 +4,44 @@ All notable changes to **USB An Toàn** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.3.1] - 2026-12-05
+
+**Hardening, Security & Real-World Reliability Release** — closes all Critical and High findings across `usbat-core`, `usbat-cli` Local Web UI/Autostart/Auto-Guard, `usbat-gui` Win32 UI, CI/CD double-click packaging, endpoint policies, WiX MSI, and release gates (`v3.3.1` / `3.3.1.0`).
+
+### Security
+
+- **Local Web UI Cookie Auth, Filesystem Scope Boundary & Zero `argv` Token Leak (`crates/usbat-cli/src/webui.rs`, `webui_html.rs`):**
+  - Replaced query-string token persistence with single-use 32-byte `OsRng` `boot_nonce` (`30s` TTL): `GET /?boot=<nonce>` consumes the nonce once (replay → `403`), redirects `303` to `/` with `Set-Cookie: usbat_session=...; HttpOnly; SameSite=Strict; Path=/`, and embeds `csrf_token` + per-response random `csp_nonce` (`script-src 'nonce-...'`, `form-action 'none'`). All `/api/*` calls enforce BOTH valid `usbat_session` cookie and matching `X-USBAT-Token`. Browser launch uses a `0600` temporary HTML redirect file cleaned up on exit so secrets never appear in OS `argv`/`ps`.
+  - Restricted mutating/scanning USB endpoints (`/api/oneclick-protect`, `/api/oneclick-clean`, `/api/scan`, `/api/quarantine`, `/api/restore`, `/api/selftest-ro`) to active removable USB paths from `discover_mounted_usbs()` unless `allow_non_usb: true` is passed AND passes a strict OS-root + sensitive-user-directory prefix blocklist; tightened `/api/oneclick-copy` source/dest validation, removed HTTP `key_dir`/`verifying_key_hex` overrides, and removed unused legacy routes (`/api/seal`, `/api/clean`, `/api/safe-copy`, `GET /api/quarantine`).
+  - Added `POST /api/heartbeat` + idle auto-shutdown (`45s` after `60s` startup grace), total `10s` request read deadline (`408 Request Timeout`), and `pollInFlight`/`scanEpoch` UI guards preventing stale silent-scan overwrites.
+- **NTFS Protected DACL Fix (`crates/usbat-core/src/acl.rs`, `backend/win32.rs`):**
+  - Eliminated self-locking `Deny S-1-1-0` ACEs that previously shadowed `Administrators`/`SYSTEM` under Protected DACLs (`D:P`): Root, `$RECYCLE.BIN`, `System Volume Information`, and locked root files now enforce least-privilege Protected DACL allow-lists (keeping `READ_CONTROL` for non-admin Verify on system dirs and `OIIO` `Deny FILE_EXECUTE` on `DATA_*` files), call `SetFileAttributesW` prior to `SetNamedSecurityInfoW`, and propagate `read_sddl` errors cleanly.
+- **Deep Shield Bypass Closures (`crates/usbat-core/src/shield.rs`, `vault.rs`):**
+  - Closed `.zip` OOXML-decoy bypass (requires both OOXML extension and `[Content_Types].xml`, plus scans all entries for PE/ELF/Mach-O/scripts/BiDi), prepended-byte prefix bypass (tail EOCD parsing + fail-closed corrupt `.zip`/OOXML), `>256` entry truncation (scans filenames up to `10,000` entries and recurses nested `.zip` depth `<= 2`), and `>64 MiB` fail-open (`ZipArchive::new(File)` + PDF 64 KiB tail scan).
+  - Hardened OOXML disarming with UTF-16LE/BE XML decoding, XML numeric entity decoding, whitespace-tolerant attribute parsing, `xl/macrosheets/` (XLM 4.0) removal, relationship `Type`/`ContentType` stripping, split `<w:instrText>` DDE detection, and OLE2 CFBF / `.rtf` macro detection.
+  - Added bounded `/FlateDecode` (`/ObjStm`) decompression via pure-Rust `flate2` + `/Encrypt`, `/GoToR`, `/GoToE`, `/SubmitForm`, `/ImportData` in PDF inspection; expanded `.url` (`\\?\UNC\`) and `.svg` triggers; distinguished Fat Mach-O (`nfat_arch <= 20`) from Java `.class`; flagged macOS bundle directories (`.app`/`.workflow`/`.action`) in `walk_recursive`; extended depth-6 worm-trap scanning across `$RECYCLE.BIN`, `RECYCLER`, `System Volume Information`, and `.Trashes` (including in `seal_usb`).
+- **Key Hygiene, BitLocker 2-Phase Guard, Symlink/TOCTOU & Audit Lock (`vault.rs`, `manifest.rs`, `pipeline.rs`, `audit.rs`):**
+  - Removed `.` CWD fallback in `default_personal_key_dir()`, enforced `0600` + `O_NOFOLLOW` on Unix and Owner-only Protected DACL on Windows for `personal.key`, and wrapped key material in `zeroize::Zeroizing`.
+  - Refused auto-seal (`NEEDS_ATTENTION`) on `Tampered` or non-disarmable `High`/`Critical` findings in `oneclick_protect`, converted `clean_usb` per-file move failures into `SKIPPED`, added unverified-manifest warning in `scan_usb` / fail-closed `CHK-02` in `VerifyEngine::verify`, hardened `safe_copy_from_usb` & `restore_from_quarantine` against symlink/TOCTOU races, implemented 2-phase BitLocker recovery verification extracting the real 48-digit key (`ERR-13`), held `ProvisionerMutexGuard` across Stages 3–9, and added OS file locking on `AuditLogger` (`0600`).
+- **Release Gate Hardening (`scripts/verify_pe_hardening.py`, `scripts/docs_release_gate.py`, `.github/workflows/ci-release.yml`):**
+  - Added `--expected-uac` enforcement in `PE-07` and `--require-cfg` (`DLLCHAR_GUARD_CF` `0x4000`) as `PE-12` in `verify_pe_hardening.py` (default `3.3.1.0`).
+  - Closed the line-360 blind spot in `docs_release_gate.py` (default `3.3.1`) to catch stale active product-name and structured version drift across `deploy/`, `scripts/`, `.github/`, and code/config files, while exempting `contract_v33.md` & `contract_v331.md`.
+  - Pinned every GitHub Action `uses:` in `.github/workflows/ci-release.yml` to immutable 40-char commit SHAs and added `cargo clippy -- -D warnings` (Linux, GNU, macOS, MSVC) and `node --check` over embedded `webui_html.rs` JS.
+
+### Changed & Fixed
+
+- **Zero-UAC Personal Launch & Win32 Reliability (`crates/usbat-gui` → `USBAnToan_v3.exe`):**
+  - Switched `app.manifest` from `requireAdministrator` to **`asInvoker`** so personal workflows open immediately with zero UAC prompt; added `BCM_SETSHIELD` and on-demand `ShellExecuteW("runas", ... --elevated-format <X>)` only for NTFS formatting/provisioning, plus headless `--watch-bg` tray Auto-Guard mode.
+  - Eliminated `&'static mut AppState` aliasing & modal UAF via `RefCell<AppState>`, `modal_depth` re-entrancy guards, and a single `Arc<Mutex<VecDeque<UiEvent>>>` + `WM_APP_DRAIN`; fixed GDI brush/font leaks, `WM_DEVICECHANGE` 500ms debounce + multi-drive queue, `AdjustWindowRectExForDpi` multi-monitor positioning, and Simple Mode forced safe Format defaults.
+- **Cross-OS Launchers & Packaging (`crates/usbat-cli`, `.github/workflows/ci-release.yml`):**
+  - Filtered macOS `-psn_*` args and added Windows `FreeConsole()` on zero-arg double-click in `main.rs`; fixed XDG `.desktop` escaping, `launchctl bootstrap/bootout`, and Windows `@echo off` / `--watch-bg` preference in `autostart.rs`; added Windows `Shell_NotifyIconW` balloon alerts, lockfile, and safer `--auto-clean` in `watch.rs`.
+  - **macOS Universal (`USBAnToan_v3.3.1_macOS_Universal.zip`):** Combines `aarch64-apple-darwin` + `x86_64-apple-darwin` via `lipo` (`usbat-cli-macos-universal`), places the Mach-O binary directly at `USB An Toan.app/Contents/MacOS/USBAnToan`, adds `AppIcon.icns`, sets `LSUIElement=true`, and ad-hoc signs via `codesign`.
+  - **Linux (`USBAnToan_v3.3.1_Linux_x64.tar.gz`):** Fixed `USBAnToan.desktop` (`StartupNotify=false`, `Categories=System;Security;Utility;`, valid XDG quoting verified with `desktop-file-validate`) and added `./install.sh` installing `usbat-cli` + absolute-path `.desktop` into `~/.local/share/applications/`.
+- **Endpoint Policies, WiX MSI & Docs (`deploy/`, `scripts/`, `docs/`, `README.md`, `plans/v3-upgrade/QA_CHECKLIST.md`):**
+  - Updated `deploy/gpo-wdac/AppLocker_BlockRemovableExec.xml` (`ProductName="USB An Toan v3.3"`, `LowSection="3.3.0.0"`), synced `Apply-USBAnToan-Baseline.ps1`, `WDAC_BlockRemovableExec_Supplemental.xml` (template placeholder TBS warning), and `SIEM_EventForwarding_Query.xml` to `3.3.1`.
+  - Bumped `deploy/wix/USBAnToan_v3.wxs` to `Version="3.3.1.0"`, parameterized Registry `Version="3.3.1"`, and preserved `INSTALLDESKTOPSHORTCUT` across `MajorUpgrade` via `<RegistrySearch>`.
+  - Updated `scripts/sign_release.ps1` (removed stale `sign-file` probe, includes `PilotBundle.zip` in `SHA256SUMS.txt`), `scripts/Run-WindowsVHDX-Pilot.ps1`, `docs/HDSD_USB_AnToan_v3.3.md` (honest Windows SmartScreen, macOS 15 Sequoia, and Linux `./install.sh` guidance), `docs/SECURITY_BOUNDARY_CONTRACT.md`, `README.md`, and expanded `plans/v3-upgrade/QA_CHECKLIST.md` to 64 scenarios (`SC-01`–`SC-64`).
+
 ## [3.3.0] - 2026-12-05
 
 **Siêu Đơn Giản (1-Click Simple Edition)** — **Bấm đúp là chạy · 3 nút đơn giản như v2.6** across Windows, macOS, and Linux! Combines effortless double-click Cross-OS packaging (`USBAnToan_v3.exe` compact 660×470 Simple Mode, macOS `USB An Toan.app`, Linux `USBAnToan.desktop` / `Mo_USB_An_Toan.sh`, zero-arg `usbat-cli`), 1-click composite core workflows, plain-Vietnamese everyday language, and 1-click user-scope Autostart while preserving 100% of v3.2.0 Deep Shield, Ed25519 anti-tamper, Loopback UI hardening, and Tier-2 Windows NTFS Hardening tucked cleanly under **Tùy chọn nâng cao** with **zero new external crates**.
@@ -130,6 +168,7 @@ Initial **3.0.0** release of **USB An Toàn** — a native 64-bit Rust Tier-2 co
 - **Automated OPSEC / Brand / Version-Drift Release Gate** (`scripts/docs_release_gate.py`): Enforces zero PII/phone patterns, zero hardcoded credentials, zero legacy org/brand leaks, and strict `3.0.0` version consistency across documentation and code.
 - **CI/CD & Reproducible Release Pipeline** (`.github/workflows/ci-release.yml`): Runs verified Linux gates, native Windows `x64` MSVC builds, WiX v4 MSI packaging, live VHDX Pilot execution, and tagged GitHub Releases with least-privilege workflow permissions.
 
+[3.3.1]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.1
 [3.3.0]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.0
 [3.2.0]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.2.0
 [3.1.0]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.1.0
