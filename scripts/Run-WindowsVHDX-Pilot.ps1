@@ -2,7 +2,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Turnkey Gate G5 Windows Pilot Validation Script for USB An Toan v3.2.0 (VHDX, Physical USB, Deep Shield & Local Web UI E2E).
+    Turnkey Gate G5 Windows Pilot Validation Script for USB An Toan v3.3.0 (VHDX, Physical USB, Deep Shield, Autostart & Local Web UI E2E).
 
 .DESCRIPTION
     Automates end-to-end Gate G5 release validation on a clean Windows 10 (1809+/LTSC) or Windows 11 x64
@@ -33,7 +33,7 @@
                 preserving canonical Root SDDL) and assert `usbat-cli.exe verify` returns exit code 3
                 (Tampered), then restore clean state.
       Step 8a : Verify audit log hash-chain via `usbat-cli.exe audit-verify --log ... --json` (exit 0).
-      Step 8b : Execute live v3.2.0 Deep Shield & Quarantine Restore E2E Test on an isolated temp sandbox dir:
+      Step 8b : Execute live v3.3.0 Deep Shield & Quarantine Restore E2E Test on an isolated temp sandbox dir:
                 `usbat-cli.exe seal` -> drop synthetic malicious `.lnk` calling `cmd.exe` + fake PE (`MZ`)
                 `.pdf` + `.url` UNC leak + `.zip` containing disguised `MZ` executable -> assert
                 `usbat-cli.exe scan` returns Infected/Tampered (exit 2/3) catching all threats -> assert
@@ -41,8 +41,9 @@
                 the clean document -> assert `usbat-cli.exe quarantine --json` + `usbat-cli.exe restore`
                 round-trip succeeds cleanly.
       Step 8c : Run `deploy\gpo-wdac\Apply-USBAnToan-Baseline.ps1 -Mode Audit -WhatIf`.
-      Step 8d : Execute `usbat-cli.exe list-usb --json` and `usbat-cli.exe ui --smoke-test` loopback
-                security (Host/Origin/Token 403 + API health/workflow 200) gate on Windows (exit 0).
+      Step 8d : Execute read-only `usbat-cli.exe autostart status --json` (zero Startup folder mutation),
+                `usbat-cli.exe list-usb --json`, and `usbat-cli.exe ui --smoke-test` loopback security
+                (Host/Origin/Token 403 + 1-click API health/workflow 200) gate on Windows (exit 0).
       Step 9  : Always detach & delete temporary VHDX, delete Personal Shield sandbox dir, and zeroize
                 ephemeral private keys in `finally {}`, then emit a structured `pilot-report.json` summary.
 
@@ -150,8 +151,8 @@ $ErrorActionPreference = 'Stop'
 # ==============================================================================
 # Constants & State Tracking
 # ==============================================================================
-$Script:ProductName    = 'USB An Toan v3.2'
-$Script:ProductVersion = '3.2.0'
+$Script:ProductName    = 'USB An Toan v3.3'
+$Script:ProductVersion = '3.3.0'
 $Script:RepoRoot       = Split-Path $PSScriptRoot -Parent
 $Script:StartUtc       = (Get-Date).ToUniversalTime()
 $Script:Steps          = New-Object System.Collections.Generic.List[object]
@@ -840,7 +841,7 @@ try {
     }
 
     # --------------------------------------------------------------------------
-    # STEP 8b: Deep Shield v3.2 & Quarantine Restore E2E Test (REAL Windows!)
+    # STEP 8b: Deep Shield v3.3 & Quarantine Restore E2E Test (REAL Windows!)
     # --------------------------------------------------------------------------
     try {
         $shieldUsbDir      = Join-Path $shieldSandboxDir 'mock_usb'
@@ -1077,10 +1078,25 @@ try {
     }
 
     # --------------------------------------------------------------------------
-    # STEP 8d: Cross-OS USB Discovery (list-usb) & Local Web UI Security Smoke-Test
+    # STEP 8d: Cross-OS Autostart Status (Read-Only), USB Discovery & Local Web UI Smoke-Test
     # --------------------------------------------------------------------------
     try {
         $uiIssues = New-Object System.Collections.Generic.List[string]
+
+        # Read-only status check ONLY — never mutates runner Startup folder
+        $autostartRes = Invoke-CliJson -ExePath $cliExe -Arguments @('autostart', 'status', '--json')
+        $autostartJsonValid = $false
+        if (-not [string]::IsNullOrWhiteSpace($autostartRes.Stdout)) {
+            try {
+                $null = ($autostartRes.Stdout | ConvertFrom-Json)
+                $autostartJsonValid = $true
+            } catch {
+                $autostartJsonValid = $false
+            }
+        }
+        if ($autostartRes.ExitCode -ne 0 -or -not $autostartJsonValid) {
+            $uiIssues.Add("autostart status --json failed (exit=$($autostartRes.ExitCode), jsonValid=$autostartJsonValid): $($autostartRes.Stdout) $($autostartRes.Stderr)")
+        }
 
         $listUsbRes = Invoke-CliJson -ExePath $cliExe -Arguments @('list-usb', '--json')
         $listUsbJsonValid = $false
@@ -1111,25 +1127,28 @@ try {
         }
 
         $uiEvidence = [ordered]@{
-            list_usb_exit       = $listUsbRes.ExitCode
-            list_usb_json_valid = $listUsbJsonValid
-            ui_smoke_exit       = $uiSmokeRes.ExitCode
-            ui_smoke_json_valid = $uiSmokeJsonValid
-            ui_smoke_report     = $uiSmokeRes.Json
+            autostart_exit       = $autostartRes.ExitCode
+            autostart_json_valid = $autostartJsonValid
+            autostart_report     = $autostartRes.Json
+            list_usb_exit        = $listUsbRes.ExitCode
+            list_usb_json_valid  = $listUsbJsonValid
+            ui_smoke_exit        = $uiSmokeRes.ExitCode
+            ui_smoke_json_valid  = $uiSmokeJsonValid
+            ui_smoke_report      = $uiSmokeRes.Json
         }
 
         if ($uiIssues.Count -eq 0) {
-            Record-Step -StepId 'G5-08d' -Name 'Local Web UI & List-USB Smoke' -Status 'PASS' `
-                -Detail "usbat-cli.exe list-usb --json (exit 0) and ui --smoke-test loopback security & API health gate (exit 0) passed on Windows." `
+            Record-Step -StepId 'G5-08d' -Name 'Autostart, List-USB & UI Smoke' -Status 'PASS' `
+                -Detail "usbat-cli.exe autostart status --json (read-only, exit 0), list-usb --json (exit 0), and ui --smoke-test loopback security & 1-click API gate (exit 0) passed on Windows." `
                 -Evidence $uiEvidence
         } else {
-            Record-Step -StepId 'G5-08d' -Name 'Local Web UI & List-USB Smoke' -Status 'FAIL' `
+            Record-Step -StepId 'G5-08d' -Name 'Autostart, List-USB & UI Smoke' -Status 'FAIL' `
                 -Detail ($uiIssues -join '; ') `
                 -Evidence $uiEvidence
         }
     } catch {
-        Record-Step -StepId 'G5-08d' -Name 'Local Web UI & List-USB Smoke' -Status 'FAIL' `
-            -Detail "Local Web UI / list-usb smoke exception: $($_.Exception.Message)"
+        Record-Step -StepId 'G5-08d' -Name 'Autostart, List-USB & UI Smoke' -Status 'FAIL' `
+            -Detail "Autostart / Local Web UI / list-usb smoke exception: $($_.Exception.Message)"
     }
 } catch {
     $Script:HasFailure = $true
@@ -1188,9 +1207,9 @@ try {
         target_drive   = $driveMeta
         cleanup_status = $cleanupStatus
         guidance       = if ($Script:PartialVirtual) {
-            'VHDX validated binary execution, keygen, Pre-Flight Safety Guard non-USB block (ERR-03), audit-verify, live Deep Shield v3.2 E2E (seal/scan .lnk+MZ+.url+.zip/clean/safe-copy/quarantine/restore), list-usb + ui --smoke-test loopback security gate, and baseline -WhatIf. Re-run with -PhysicalDriveLetter <X> on a dedicated test USB flash drive (or VM USB-controller passthrough) to complete full Gate G5 NTFS provisioning + ACL + tamper checks.'
+            'VHDX validated binary execution, keygen, Pre-Flight Safety Guard non-USB block (ERR-03), audit-verify, live Deep Shield v3.3 E2E (seal/scan .lnk+MZ+.url+.zip/clean/safe-copy/quarantine/restore), read-only autostart status + list-usb + ui --smoke-test loopback security & 1-click API gate, and baseline -WhatIf. Re-run with -PhysicalDriveLetter <X> on a dedicated test USB flash drive (or VM USB-controller passthrough) to complete full Gate G5 NTFS provisioning + ACL + tamper checks.'
         } else {
-            'Full Gate G5 validation executed (including Deep Shield v3.2, Quarantine Restore, and Local Web UI smoke-test E2E).'
+            'Full Gate G5 validation executed (including Deep Shield v3.3, Quarantine Restore, read-only Autostart status, and Local Web UI 1-click smoke-test E2E).'
         }
         steps          = $Script:Steps.ToArray()
     }

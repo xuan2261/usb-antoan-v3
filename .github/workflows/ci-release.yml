@@ -1,4 +1,4 @@
-name: CI & Cross-OS Release (USB An Toan v3.2.0)
+name: CI & Cross-OS Release (USB An Toan v3.3.0)
 
 on:
   push:
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   linux-gates:
-    name: Linux Gates & x64 CLI (Tests, UI Smoke, OPSEC, XML/WXS, Native Linux + GNU Cross-Build)
+    name: Linux Gates, x64 CLI & Double-Click Bundle (Tests, UI/Autostart Smoke, OPSEC, XML/WXS, GNU Cross-Build)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -45,21 +45,58 @@ jobs:
             mingw-w64-tools \
             python3-pefile
 
-      - name: Run workspace tests on Linux (Gate G1 — v3.0 + v3.1 + v3.2 Deep Shield, Mount & UI)
+      - name: Run workspace tests on Linux (Gate G1 — v3.0..v3.3 One-Click, Autostart, Deep Shield, Mount & UI)
         run: cargo test --workspace
 
-      - name: Build native Linux x64 release CLI & stage artifact
+      - name: Build native Linux x64 release CLI & double-click tarball (USBAnToan_v3.3.0_Linux_x64.tar.gz)
         run: |
           set -euo pipefail
           cargo build --release -p usbat-cli
           mkdir -p dist
           cp target/release/usbat-cli dist/usbat-cli-linux-x86_64
-          chmod +x dist/usbat-cli-linux-x86_64
+          chmod 0755 dist/usbat-cli-linux-x86_64
           ./dist/usbat-cli-linux-x86_64 --version
 
-      - name: Smoke-test Linux x64 CLI (list-usb --json & ui --smoke-test)
+          PKG_ROOT="dist/linux-pkg/USBAnToan_v3.3.0_Linux_x64"
+          rm -rf dist/linux-pkg
+          mkdir -p "$PKG_ROOT"
+          cp dist/usbat-cli-linux-x86_64 "$PKG_ROOT/usbat-cli"
+          chmod 0755 "$PKG_ROOT/usbat-cli"
+
+          cat <<'EOF' > "$PKG_ROOT/Mo_USB_An_Toan.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          cd "$SCRIPT_DIR"
+          exec ./usbat-cli ui "$@"
+          EOF
+          chmod 0755 "$PKG_ROOT/Mo_USB_An_Toan.sh"
+          bash -n "$PKG_ROOT/Mo_USB_An_Toan.sh"
+
+          cat <<'EOF' > "$PKG_ROOT/USBAnToan.desktop"
+          [Desktop Entry]
+          Type=Application
+          Version=1.0
+          Name=USB An Toan v3.3
+          GenericName=USB Security Shield
+          Comment=Bao ve USB 1 cham (Quet & Lam sach, Bao ve USB, Lay tai lieu sach)
+          Exec=sh -c 'f="${1#file://}"; cd "$(dirname "$f")" && exec ./Mo_USB_An_Toan.sh' _ %k
+          Icon=drive-removable-media
+          Terminal=false
+          Categories=Utility;Security;
+          StartupNotify=true
+          EOF
+          chmod 0755 "$PKG_ROOT/USBAnToan.desktop"
+
+          tar -C dist/linux-pkg -czf dist/USBAnToan_v3.3.0_Linux_x64.tar.gz USBAnToan_v3.3.0_Linux_x64
+          rm -rf dist/linux-pkg
+          tar -tzf dist/USBAnToan_v3.3.0_Linux_x64.tar.gz
+
+      - name: Smoke-test Linux x64 CLI (autostart status --json, list-usb --json & ui --smoke-test)
         run: |
           set -euo pipefail
+          ./dist/usbat-cli-linux-x86_64 autostart status --json | tee /tmp/linux_autostart.json
+          /usr/bin/python3 -m json.tool /tmp/linux_autostart.json > /dev/null
           ./dist/usbat-cli-linux-x86_64 list-usb --json | tee /tmp/linux_list_usb.json
           /usr/bin/python3 -m json.tool /tmp/linux_list_usb.json > /dev/null
           ./dist/usbat-cli-linux-x86_64 ui --smoke-test | tee /tmp/linux_ui_smoke.json
@@ -72,7 +109,7 @@ jobs:
           /usr/bin/python3 scripts/docs_release_gate.py \
             --strict \
             --include-code \
-            --expected-version 3.2.0 \
+            --expected-version 3.3.0 \
             Cargo.toml crates/ deploy/ docs/ plans/ scripts/ README.md CHANGELOG.md .github/
 
       - name: Validate GPO/WDAC/AppLocker/SIEM XML and WiX v4 WXS well-formedness (Gate G4)
@@ -97,22 +134,24 @@ jobs:
       - name: Verify PE32+ hardening and brand sanitization (x86_64-pc-windows-gnu)
         run: |
           /usr/bin/python3 scripts/verify_pe_hardening.py \
-            --expected-version 3.2.0.0 \
+            --expected-version 3.3.0.0 \
             --expected-company USBAnToan \
-            --expected-product "USB An Toan v3.2" \
+            --expected-product "USB An Toan v3.3" \
             target/x86_64-pc-windows-gnu/release/usbat-cli.exe \
             target/x86_64-pc-windows-gnu/release/USBAnToan_v3.exe
 
-      - name: Upload Linux x64 CLI artifact
+      - name: Upload Linux x64 CLI & double-click bundle artifacts
         uses: actions/upload-artifact@v4
         with:
           name: linux-x64-cli
           if-no-files-found: error
           retention-days: 30
-          path: dist/usbat-cli-linux-x86_64
+          path: |
+            dist/usbat-cli-linux-x86_64
+            dist/USBAnToan_v3.3.0_Linux_x64.tar.gz
 
   macos-build-test:
-    name: macOS ARM64 Native Build, Tests & UI Smoke (Apple Silicon)
+    name: macOS ARM64 Native Build, Double-Click .app Bundle, Tests & UI/Autostart Smoke (Apple Silicon)
     runs-on: macos-latest
     timeout-minutes: 25
     steps:
@@ -130,35 +169,90 @@ jobs:
       - name: Run usbat-core & usbat-cli tests natively on macOS ARM64
         run: cargo test -p usbat-core -p usbat-cli
 
-      - name: Build native macOS ARM64 release CLI & stage artifact
+      - name: Build native macOS ARM64 release CLI & double-click USB An Toan.app bundle
         run: |
           set -euo pipefail
           uname -m
           cargo build --release -p usbat-cli
           mkdir -p dist
           cp target/release/usbat-cli dist/usbat-cli-macos-arm64
-          chmod +x dist/usbat-cli-macos-arm64
+          chmod 0755 dist/usbat-cli-macos-arm64
           file dist/usbat-cli-macos-arm64
           ./dist/usbat-cli-macos-arm64 --version
 
-      - name: Smoke-test macOS ARM64 CLI (list-usb --json & ui --smoke-test)
+          APP_BUNDLE="dist/macos-app/USB An Toan.app"
+          rm -rf dist/macos-app
+          mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+          cp dist/usbat-cli-macos-arm64 "$APP_BUNDLE/Contents/MacOS/usbat-cli"
+          chmod 0755 "$APP_BUNDLE/Contents/MacOS/usbat-cli"
+
+          cat <<'EOF' > "$APP_BUNDLE/Contents/MacOS/USBAnToan"
+          #!/bin/bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          exec "$DIR/usbat-cli" ui "$@"
+          EOF
+          chmod 0755 "$APP_BUNDLE/Contents/MacOS/USBAnToan"
+          bash -n "$APP_BUNDLE/Contents/MacOS/USBAnToan"
+
+          cat <<'EOF' > "$APP_BUNDLE/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>vi</string>
+            <key>CFBundleDisplayName</key>
+            <string>USB An Toan</string>
+            <key>CFBundleName</key>
+            <string>USB An Toan</string>
+            <key>CFBundleIdentifier</key>
+            <string>vn.usbantoan.app</string>
+            <key>CFBundleVersion</key>
+            <string>3.3.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>3.3.0</string>
+            <key>CFBundleExecutable</key>
+            <string>USBAnToan</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>LSUIElement</key>
+            <false/>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$APP_BUNDLE/Contents/Info.plist"
+
+          (cd dist/macos-app && ditto -c -k --sequesterRsrc --keepParent "USB An Toan.app" "../USBAnToan_v3.3.0_macOS_arm64.zip")
+          rm -rf dist/macos-app
+          unzip -l dist/USBAnToan_v3.3.0_macOS_arm64.zip
+
+      - name: Smoke-test macOS ARM64 CLI (autostart status --json, list-usb --json & ui --smoke-test)
         run: |
           set -euo pipefail
+          ./dist/usbat-cli-macos-arm64 autostart status --json | tee /tmp/macos_autostart.json
+          python3 -m json.tool /tmp/macos_autostart.json > /dev/null
           ./dist/usbat-cli-macos-arm64 list-usb --json | tee /tmp/macos_list_usb.json
           python3 -m json.tool /tmp/macos_list_usb.json > /dev/null
           ./dist/usbat-cli-macos-arm64 ui --smoke-test | tee /tmp/macos_ui_smoke.json
           python3 -m json.tool /tmp/macos_ui_smoke.json > /dev/null
 
-      - name: Upload macOS ARM64 CLI artifact
+      - name: Upload macOS ARM64 CLI & double-click .app bundle artifacts
         uses: actions/upload-artifact@v4
         with:
           name: macos-arm64-cli
           if-no-files-found: error
           retention-days: 30
-          path: dist/usbat-cli-macos-arm64
+          path: |
+            dist/usbat-cli-macos-arm64
+            dist/USBAnToan_v3.3.0_macOS_arm64.zip
 
   windows-msvc-build-pilot:
-    name: Windows x64 MSVC Build, UI Smoke, WiX v4 MSI & Live VHDX + Shield Pilot
+    name: Windows x64 MSVC Build, UI/Autostart Smoke, WiX v4 MSI & Live VHDX + Shield Pilot
     runs-on: windows-latest
     timeout-minutes: 35
     defaults:
@@ -225,9 +319,9 @@ jobs:
       - name: Verify PE32+ hardening, Static CRT, CFG & brand sanitization (MSVC)
         run: |
           python scripts/verify_pe_hardening.py `
-            --expected-version 3.2.0.0 `
+            --expected-version 3.3.0.0 `
             --expected-company USBAnToan `
-            --expected-product "USB An Toan v3.2" `
+            --expected-product "USB An Toan v3.3" `
             target/x86_64-pc-windows-msvc/release/usbat-cli.exe `
             target/x86_64-pc-windows-msvc/release/USBAnToan_v3.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -237,11 +331,17 @@ jobs:
             target/x86_64-pc-windows-msvc/release/USBAnToan_v3.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Smoke-test Windows x64 CLI (list-usb --json & ui --smoke-test)
+      - name: Smoke-test Windows x64 CLI (autostart status --json, list-usb --json & ui --smoke-test)
         run: |
           $cli = 'target\x86_64-pc-windows-msvc\release\usbat-cli.exe'
           & $cli --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $autoOut = (& $cli autostart status --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "=== Windows autostart status --json ==="
+          Write-Host $autoOut
+          $null = ($autoOut | ConvertFrom-Json)
 
           $listOut = (& $cli list-usb --json) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -302,7 +402,7 @@ jobs:
           Copy-Item -LiteralPath target\x86_64-pc-windows-msvc\release\usbat-cli.exe -Destination dist\usbat-cli.exe -Force
 
           $stageRoot = Join-Path $env:RUNNER_TEMP 'usbat_pilot_bundle_stage'
-          $bundleDir = Join-Path $stageRoot 'USBAnToan_v3.2.0'
+          $bundleDir = Join-Path $stageRoot 'USBAnToan_v3.3.0'
           if (Test-Path -LiteralPath $stageRoot) {
             Remove-Item -LiteralPath $stageRoot -Recurse -Force
           }
@@ -317,7 +417,7 @@ jobs:
           Copy-Item -LiteralPath README.md -Destination (Join-Path $bundleDir 'README.md') -Force
           Copy-Item -LiteralPath plans\v3-upgrade\QA_CHECKLIST.md -Destination (Join-Path $bundleDir 'QA_CHECKLIST.md') -Force
 
-          $zipPath = Join-Path (Resolve-Path 'dist').Path 'USBAnToan_v3.2.0_Windows_x64_PilotBundle.zip'
+          $zipPath = Join-Path (Resolve-Path 'dist').Path 'USBAnToan_v3.3.0_Windows_x64_PilotBundle.zip'
           if (Test-Path -LiteralPath $zipPath) {
             Remove-Item -LiteralPath $zipPath -Force
           }
@@ -328,7 +428,7 @@ jobs:
             'USBAnToan_v3.exe',
             'usbat-cli.exe',
             'USBAnToan_v3.msi',
-            'USBAnToan_v3.2.0_Windows_x64_PilotBundle.zip',
+            'USBAnToan_v3.3.0_Windows_x64_PilotBundle.zip',
             'pilot-report.json'
           )
           $sumLines = foreach ($name in $hashTargets) {
@@ -359,7 +459,7 @@ jobs:
             dist/USBAnToan_v3.exe
             dist/usbat-cli.exe
             dist/USBAnToan_v3.msi
-            dist/USBAnToan_v3.2.0_Windows_x64_PilotBundle.zip
+            dist/USBAnToan_v3.3.0_Windows_x64_PilotBundle.zip
             dist/SHA256SUMS.txt
             dist/pilot-report.json
 
@@ -384,13 +484,13 @@ jobs:
           name: windows-x64-release
           path: release-assets
 
-      - name: Download verified Linux x64 CLI artifact
+      - name: Download verified Linux x64 CLI & bundle artifacts
         uses: actions/download-artifact@v4
         with:
           name: linux-x64-cli
           path: release-assets
 
-      - name: Download verified macOS ARM64 CLI artifact
+      - name: Download verified macOS ARM64 CLI & .app bundle artifacts
         uses: actions/download-artifact@v4
         with:
           name: macos-arm64-cli
@@ -407,9 +507,11 @@ jobs:
             USBAnToan_v3.exe
             usbat-cli.exe
             USBAnToan_v3.msi
-            USBAnToan_v3.2.0_Windows_x64_PilotBundle.zip
-            usbat-cli-linux-x86_64
+            USBAnToan_v3.3.0_Windows_x64_PilotBundle.zip
+            USBAnToan_v3.3.0_macOS_arm64.zip
             usbat-cli-macos-arm64
+            USBAnToan_v3.3.0_Linux_x64.tar.gz
+            usbat-cli-linux-x86_64
             pilot-report.json
           )
           for f in "${ASSETS_TO_HASH[@]}"; do
@@ -430,20 +532,43 @@ jobs:
             release-assets/USBAnToan_v3.exe
             release-assets/usbat-cli.exe
             release-assets/USBAnToan_v3.msi
-            release-assets/USBAnToan_v3.2.0_Windows_x64_PilotBundle.zip
-            release-assets/usbat-cli-linux-x86_64
+            release-assets/USBAnToan_v3.3.0_Windows_x64_PilotBundle.zip
+            release-assets/USBAnToan_v3.3.0_macOS_arm64.zip
             release-assets/usbat-cli-macos-arm64
+            release-assets/USBAnToan_v3.3.0_Linux_x64.tar.gz
+            release-assets/usbat-cli-linux-x86_64
             release-assets/SHA256SUMS.txt
             release-assets/pilot-report.json
           )
           for asset in "${ASSETS[@]}"; do
             test -f "$asset"
           done
+
+          RELEASE_NOTES="$(cat <<'EOF'
+          ## USB An Toàn v3.3.0 — Siêu Đơn Giản: Bấm đúp là chạy — 3 nút đơn giản như v2.6
+
+          **Mở lên → Chọn USB → Bấm 1 nút → Xong!** Không cần gõ lệnh, không cần máy chủ, không cần quyền Admin cho nhu cầu cá nhân — giữ trọn sức mạnh Deep Shield đa hệ điều hành, chống giả mạo Ed25519, Auto-Guard và NTFS Hardening gọn trong mục **Tùy chọn nâng cao**.
+
+          ### Tải đúng bản cho máy của bạn (Bấm đúp mở ngay)
+          - **Windows `x64`:** `USBAnToan_v3.exe` (cửa sổ gọn 660×470 kiểu v2.6, 4 nút 1 chạm + *Tùy chọn nâng cao* thu gọn), `usbat-cli.exe` (bấm đúp tự mở Giao diện Web 3 nút không cần Admin), `USBAnToan_v3.msi`, hoặc `USBAnToan_v3.3.0_Windows_x64_PilotBundle.zip`.
+          - **macOS Apple Silicon (`arm64`):** `USBAnToan_v3.3.0_macOS_arm64.zip` — giải nén rồi bấm đúp **`USB An Toan.app`**! *(Hoặc CLI rời `usbat-cli-macos-arm64`).*
+          - **Linux `x64`:** `USBAnToan_v3.3.0_Linux_x64.tar.gz` — giải nén rồi bấm đúp **`USBAnToan.desktop`** hoặc **`Mo_USB_An_Toan.sh`**! *(Hoặc CLI rời `usbat-cli-linux-x86_64`).*
+
+          ### 3 nút siêu đơn giản (Cross-OS Simple Edition)
+          1. **🛡 Bảo vệ USB này** — Tự tạo khóa cá nhân, tự dọn rác độc nếu có và niêm phong tệp sạch trước khi mang đi in/cắm máy lạ.
+          2. **🧹 Quét & Làm sạch** — Tự quét Deep Shield (`.lnk`, PE/ELF/Mach-O giả dạng, `.url` UNC, `.zip` nội tại/Zip-Slip, `.svg`, `$RECYCLE.BIN`), cách ly an toàn và tự hiện lại thư mục bị virus ẩn.
+          3. **📂 Lấy tài liệu sạch** — Tự tước VBA Macro/ActiveX/OLE/External Link trong Office, chặn PDF nguy hiểm, lưu về `Desktop/USBAnToan_TaiLieuSach/` và **tự động mở ngay thư mục** để dùng.
+          - **1 công tắc Tự chạy khi bật máy (`autostart`):** Không cần Admin/root (chỉ ghi đúng phạm vi người dùng hiện tại) để Auto-Guard tự quét chỉ đọc mỗi khi cắm USB.
+
+          > **English Summary:** Double-click to run across Windows (`USBAnToan_v3.exe` compact 660×470 v2.6-style UI / zero-arg `usbat-cli.exe`), macOS (`USB An Toan.app`), and Linux (`USBAnToan.desktop` / `Mo_USB_An_Toan.sh`). Features 3 simple 1-click actions, plain-language status, 1-click user-scope Autostart, hardened `127.0.0.1` loopback UI, Deep Shield, OOXML disarming, and Tier-2 Windows NTFS Hardening tucked cleanly under Advanced Options. Always verify downloads against `SHA256SUMS.txt`.
+          EOF
+          )"
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
             gh release create "$TAG" "${ASSETS[@]}" \
-              --title "USB An Toan ${TAG} — 1-Click Cross-OS UI, Auto-Guard & Deep Shield (Windows + Linux + macOS)" \
-              --notes "USB An Toan v3.2.0 Cross-OS Release: 1-Click Local Web UI (usbat-cli ui), Real-Time Auto-Guard (usbat-cli watch & Windows WM_DEVICECHANGE), Cross-OS USB Auto-Discovery (list-usb), Deep Shield v3.2 (.zip/.url/.svg/\$RECYCLE.BIN), Safe Quarantine Restore, and Tier-2 Windows NTFS Hardening. Verify all binaries against SHA256SUMS.txt." \
+              --title "USB An Toan ${TAG} — Bấm đúp là chạy · 3 nút đơn giản (Windows + macOS .app + Linux)" \
+              --notes "$RELEASE_NOTES" \
               --generate-notes
           fi

@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """
-USB An Toan v3.2 — Automated OPSEC, PII, Brand Sanitization & Version-Drift Release Gate
+USB An Toan v3.3 — Automated OPSEC, PII, Brand Sanitization & Version-Drift Release Gate
 
 Scans Markdown (.md), plain text (.txt), Word (.docx — body + XML metadata), and optional
 source/config files (`--include-code` or explicit file paths) and fails closed if any OPSEC
@@ -17,7 +17,7 @@ Rules enforced:
   - OPSEC-DOCX-META    : DOCX metadata leaks (dc:creator / cp:lastModifiedBy / Office 2010 EOL AppVersion 14.x)
   - LEGACY-WIN7-32BIT  : Banned provisioner claim requiring Windows 7 32-bit
   - LEGACY-RECYCLER    : Banned recommendation of WinXP RECYCLER folder instead of $RECYCLE.BIN
-  - VERSION-DRIFT      : Mismatched product version strings vs Single Source of Truth (default: 3.2.0)
+  - VERSION-DRIFT      : Mismatched product version strings vs Single Source of Truth (default: 3.3.0)
 
 Exit codes:
   0 = PASS (0 violations)
@@ -156,6 +156,13 @@ RE_MIGRATION_CTX = re.compile(
     re.IGNORECASE,
 )
 
+# Explicit UX-benchmark/style comparisons referencing bare `v2.6` (never product-version claims)
+RE_V26_BENCHMARK_CTX = re.compile(
+    r"(?:legacy\s+v2\.6|v2\.6[\s\-]+(?:style|inspired)|"
+    r"(?:like|nh[uư]|gi[oố]ng|so\s+v[oớ]i)\s+v2\.6)",
+    re.IGNORECASE,
+)
+
 RE_HISTORICAL_V3_CTX = re.compile(
     r"(?:n[aâ]ng\s+c[aấ]p\s+t[uừ]|t[uừ]\s+(?:phi[eê]n\s+b[aả]n\s+)?v?3\.|"
     r"so\s+v[oớ]i\s+(?:phi[eê]n\s+b[aả]n\s+)?v?3\.|t[uươ]ng\s+th[ií]ch\s+ng[uươ]c|"
@@ -182,13 +189,13 @@ def _is_historical_doc(fpath: Path) -> bool:
     if "plans" in parts_low:
         if "v4-research" in parts_low:
             return True
-        if name_low in {"plan.md", "contract.md", "contract_v31.md"}:
+        if name_low in {"plan.md", "contract.md", "contract_v31.md", "contract_v32.md"}:
             return True
     return False
 
 
 def _matches_canonical_version(text: str, expected_version: str) -> bool:
-    """Return True if text contains exact expected_version (e.g. 3.2.0) or canonical product major.minor (e.g. v3.2)."""
+    """Return True if text contains exact expected_version (e.g. 3.3.0) or canonical product major.minor (e.g. v3.3)."""
     if expected_version in text:
         return True
     parts = expected_version.split(".")
@@ -363,7 +370,7 @@ def _scan_line(
                     rule_id="LEGACY-WIN7-32BIT",
                     severity="ERROR",
                     match=m.group(0),
-                    message="Banned legacy claim (`Windows 7 32 bit`) — v3.2 provisioner requires Windows 10 (1809+) / Windows 11 x64",
+                    message="Banned legacy claim (`Windows 7 32 bit`) — v3.3 provisioner requires Windows 10 (1809+) / Windows 11 x64",
                 )
             )
 
@@ -379,11 +386,11 @@ def _scan_line(
                     rule_id="LEGACY-RECYCLER",
                     severity="ERROR",
                     match=m.group(0),
-                    message="Banned legacy WinXP `RECYCLER` folder reference — v3.2 hardens `$RECYCLE.BIN` and `System Volume Information`",
+                    message="Banned legacy WinXP `RECYCLER` folder reference — v3.3 hardens `$RECYCLE.BIN` and `System Volume Information`",
                 )
             )
 
-    # 8. Version drift against Single Source of Truth (default 3.2.0)
+    # 8. Version drift against Single Source of Truth (default 3.3.0)
     for m in RE_V24_BUILD.finditer(line):
         violations.append(
             Violation(
@@ -398,6 +405,10 @@ def _scan_line(
 
     for m in RE_LEGACY_VER_TOKEN.finditer(line):
         ver = m.group(1)
+        token = m.group(0).strip()
+        is_bare_v26 = ver == "2.6" and token.lower() == "v2.6"
+        if is_bare_v26 and RE_V26_BENCHMARK_CTX.search(line):
+            continue
         is_v26_migration = ver == "2.6" and bool(RE_MIGRATION_CTX.search(line))
         if strict or not is_v26_migration:
             violations.append(
@@ -406,7 +417,7 @@ def _scan_line(
                     line=line_ref,
                     rule_id="VERSION-DRIFT",
                     severity="ERROR",
-                    match=m.group(0).strip(),
+                    match=token,
                     message=f"Mismatched legacy version '{ver}' detected (expected {expected_version})",
                 )
             )
@@ -619,7 +630,7 @@ def _scan_docx_file(
 
 def run_gate(
     paths: List[str],
-    expected_version: str = "3.2.0",
+    expected_version: str = "3.3.0",
     strict: bool = False,
     include_code: bool = False,
 ) -> Tuple[List[Path], List[Violation]]:
@@ -660,7 +671,7 @@ def run_gate(
         any_expected_version = any_expected_version or found_ver
 
     # When scanning a docs/ directory in strict mode, enforce that the canonical
-    # HDSD_USB_AnToan_v<major>.<minor>.md manual (e.g. docs/HDSD_USB_AnToan_v3.2.md)
+    # HDSD_USB_AnToan_v<major>.<minor>.md manual (e.g. docs/HDSD_USB_AnToan_v3.3.md)
     # exists, was scanned, and no stale older HDSD_USB_AnToan_v*.md manual lingers.
     if strict and expected_version:
         ver_parts = expected_version.split(".")
@@ -736,7 +747,7 @@ def print_text_report(
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="USB An Toan v3.2 — OPSEC / Brand Sanitization / PII / Version-Drift Release Gate"
+        description="USB An Toan v3.3 — OPSEC / Brand Sanitization / PII / Version-Drift Release Gate"
     )
     parser.add_argument(
         "paths",
@@ -745,8 +756,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--expected-version",
-        default="3.2.0",
-        help="Single Source of Truth version string (default: 3.2.0)",
+        default="3.3.0",
+        help="Single Source of Truth version string (default: 3.3.0)",
     )
     parser.add_argument(
         "--strict",
