@@ -4,6 +4,33 @@ All notable changes to **USB An Toàn** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.3.0] - 2026-12-05
+
+**Siêu Đơn Giản (1-Click Simple Edition)** — **Bấm đúp là chạy · 3 nút đơn giản như v2.6** across Windows, macOS, and Linux! Combines effortless double-click Cross-OS packaging (`USBAnToan_v3.exe` compact 660×470 Simple Mode, macOS `USB An Toan.app`, Linux `USBAnToan.desktop` / `Mo_USB_An_Toan.sh`, zero-arg `usbat-cli`), 1-click composite core workflows, plain-Vietnamese everyday language, and 1-click user-scope Autostart while preserving 100% of v3.2.0 Deep Shield, Ed25519 anti-tamper, Loopback UI hardening, and Tier-2 Windows NTFS Hardening tucked cleanly under **Tùy chọn nâng cao** with **zero new external crates**.
+
+### Added
+
+- **1-Click Composite Core Workflows & Plain-Vietnamese Helpers (`crates/usbat-core/src/vault.rs`, `tests/oneclick_v33_test.rs`):**
+  - Added `oneclick_protect` (silently ensures personal Ed25519 keypair, scans, auto-cleans if threats exist, seals clean files), `oneclick_scan_and_clean` (zero writes on clean USB; auto-quarantines & unhides on infected/tampered USB with everyday Vietnamese `friendly_findings`), and `oneclick_safe_copy` (OOXML disarm + active-PDF block to `<Desktop>/USBAnToan_TaiLieuSach/<YYYYMMDD_HHMMSS>` with optional `open_folder`).
+  - Added `friendly_threat_label_vi`, `default_safe_copy_dest_dir`, and shell-free `open_folder_in_file_manager` (`explorer.exe` / `open` / `xdg-open` via direct `argv` with safe `Ok(false)` headless fallback).
+- **Zero-Arg Double-Click Launch, 3-Button v2.6-Inspired Local Web UI & Cross-OS Autostart (`crates/usbat-cli`):**
+  - Running `usbat-cli` with **zero arguments** (double-clicking the binary) now automatically launches the 1-Click Local Web UI (`run_ui`).
+  - Added `crates/usbat-cli/src/autostart.rs` and `usbat-cli autostart status|enable|disable [--json]` managing strictly user-scope startup entries with zero Admin/root (`%APPDATA%\...\Startup\USBAnToan_AutoGuard.cmd`, `~/Library/LaunchAgents/vn.usbantoan.guard.plist`, `~/.config/autostart/usb-antoan-guard.desktop`).
+  - Redesigned `webui_html.rs` into a calm `max-width: 680px` single-column v2.6-inspired layout: top `Tự chạy khi bật máy` toggle, auto-detected USB cards with plain badges (**✅ An toàn** / **🔴 Có virus** / **🟡 Chưa bảo vệ**), **3 primary 1-click buttons** (`🛡 Bảo vệ USB này`, `🧹 Quét & Làm sạch`, `📂 Lấy tài liệu sạch`), plain-Vietnamese result card, and a collapsed-by-default `<details>` drawer (`⚙️ Tùy chọn nâng cao`).
+  - Added authenticated loopback endpoints `POST /api/oneclick-protect`, `POST /api/oneclick-clean`, `POST /api/oneclick-copy`, and `GET`/`POST /api/autostart`, and extended `ui --smoke-test` to verify all of them end-to-end (`open_folder: false`).
+- **Compact v2.6-Style Simple Mode + Collapsible Advanced Mode on Windows GUI (`crates/usbat-gui` → `USBAnToan_v3.exe`):**
+  - Opens in a compact `660×470` DIPs Simple Mode matching legacy v2.6 ease of use: USB picker + `Làm mới` + `[✓] Tự quét khi cắm USB` + **4 clear 1-click buttons** (`Quét & Làm sạch USB`, `Bảo vệ USB này`, `Lấy tài liệu sạch`, `Tạo mới USB An Toàn (Format)` with automatic safe defaults and single drive-letter confirmation) + plain-Vietnamese result box.
+  - Clicking **`Tùy chọn nâng cao ▸`** smoothly expands to `860×740` DIPs revealing Quarantine Restore, Profiles, Zero-Fill, BitLocker, Organization Ed25519 keys, Dry-Run, Verify, and full diagnostic log.
+- **Double-Click Cross-OS Packaging, CI/CD, Pilot & Docs (`3.3.0` / `3.3.0.0`):**
+  - Added macOS double-click **`USB An Toan.app`** bundle (`USBAnToan_v3.3.0_macOS_arm64.zip` with `CFBundleIdentifier=vn.usbantoan.app`, `plutil -lint`, `ditto`) and Linux double-click bundle **`USBAnToan_v3.3.0_Linux_x64.tar.gz`** (`usbat-cli`, `Mo_USB_An_Toan.sh`, `USBAnToan.desktop`) alongside Windows `USBAnToan_v3.3.0_Windows_x64_PilotBundle.zip` and WiX v4 MSI (`3.3.0.0`) in `.github/workflows/ci-release.yml` with combined `SHA256SUMS.txt`.
+  - Added read-only `autostart status --json` verification across all 3 OS CI jobs and `scripts/Run-WindowsVHDX-Pilot.ps1` Step `G5-08d` (zero runner Startup mutation).
+  - Replaced manual with ultra-short 30-second quick-start [`docs/HDSD_USB_AnToan_v3.3.md`](docs/HDSD_USB_AnToan_v3.3.md), documented User-Scope Autostart & Zero-Shell File-Manager Open boundaries in [`docs/SECURITY_BOUNDARY_CONTRACT.md`](docs/SECURITY_BOUNDARY_CONTRACT.md), froze [`plans/v3-upgrade/CONTRACT_V33.md`](plans/v3-upgrade/CONTRACT_V33.md), and expanded [`plans/v3-upgrade/QA_CHECKLIST.md`](plans/v3-upgrade/QA_CHECKLIST.md) to 54 scenarios (`SC-01`–`SC-54`).
+
+### Security
+
+- **User-Scope Zero-Admin Autostart Boundary:** `autostart` touches only the signed-in user's own startup file (`Startup`, `~/Library/LaunchAgents`, `~/.config/autostart`) with properly quoted/XML-escaped local executable paths running read-only `watch` — zero `HKLM`, zero root/Admin, zero system services.
+- **Zero-Shell File-Manager Launch (`open_folder_in_file_manager`):** Spawns `explorer.exe` / `open` / `xdg-open` directly via `std::process::Command` `argv` on a verified destination directory (`dir.is_dir()`) with zero shell invocation and safe headless fallback (`Ok(false)`), preserving all v3.2.0 loopback `127.0.0.1`, 256-bit constant-time token, `Host`/`Origin`/`Sec-Fetch-Site` `403`, strict CSP, and zero-`innerHTML` guarantees.
+
 ## [3.2.0] - 2026-12-05
 
 Personal Cross-OS 1-Click Local UI, Real-Time Auto-Guard & Deep Shield Edition (**Windows / macOS / Linux**) — introduces a hardened zero-dependency loopback Web UI (`usbat-cli ui`), real-time USB Auto-Guard (`usbat-cli watch` + Windows `WM_DEVICECHANGE`), Cross-OS removable USB auto-discovery (`mount.rs` & `list-usb`), Deep Shield v3.2 (`.zip` inner payload/Zip-Slip, `.url`/`.scf`/`desktop.ini` UNC/NTLM leak, `.svg` script, `.iso`/`.chm`/macOS payloads, `$RECYCLE.BIN` worm trap), and safe Quarantine Restore (`quarantine` / `restore`) with **zero new external crates**.
@@ -30,7 +57,7 @@ Personal Cross-OS 1-Click Local UI, Real-Time Auto-Guard & Deep Shield Edition (
 - **Cross-OS CI/CD, WiX MSI, Pilot & Documentation (`3.2.0` / `3.2.0.0`):**
   - Added live `usbat-cli list-usb --json` and `usbat-cli ui --smoke-test` verification steps across all 3 OS CI jobs (`linux-gates`, `macos-build-test`, `windows-msvc-build-pilot`) and updated release bundle to `USBAnToan_v3.2.0_Windows_x64_PilotBundle.zip`.
   - Extended `scripts/Run-WindowsVHDX-Pilot.ps1` Step `G5-08b` to test `.url` UNC leak, `.zip` inner disguised `MZ`, and `quarantine`/`restore` round-trip, and added Step `G5-08d` for `list-usb --json` + `ui --smoke-test` on Windows.
-  - Replaced manual with [`docs/HDSD_USB_AnToan_v3.2.md`](docs/HDSD_USB_AnToan_v3.2.md), added the **Local Web UI Security Boundary** section to [`docs/SECURITY_BOUNDARY_CONTRACT.md`](docs/SECURITY_BOUNDARY_CONTRACT.md), froze [`plans/v3-upgrade/CONTRACT_V32.md`](plans/v3-upgrade/CONTRACT_V32.md), and expanded [`plans/v3-upgrade/QA_CHECKLIST.md`](plans/v3-upgrade/QA_CHECKLIST.md) to 48 scenarios (`SC-01`–`SC-48`).
+  - Replaced manual with `docs/HDSD_USB_AnToan_v3.2.md` (superseded by [`docs/HDSD_USB_AnToan_v3.3.md`](docs/HDSD_USB_AnToan_v3.3.md)), added the **Local Web UI Security Boundary** section to [`docs/SECURITY_BOUNDARY_CONTRACT.md`](docs/SECURITY_BOUNDARY_CONTRACT.md), froze [`plans/v3-upgrade/CONTRACT_V32.md`](plans/v3-upgrade/CONTRACT_V32.md), and expanded [`plans/v3-upgrade/QA_CHECKLIST.md`](plans/v3-upgrade/QA_CHECKLIST.md) to 48 scenarios (`SC-01`–`SC-48`).
 
 ### Security
 
@@ -59,7 +86,7 @@ Personal Cross-OS Edition (**Windows / Linux / macOS**) — adds a zero-admin, p
   - Added native Linux `x64` (`usbat-cli-linux-x86_64`) and real macOS Apple Silicon (`usbat-cli-macos-arm64`) build/test jobs alongside Windows `x64` MSVC (`USBAnToan_v3.exe`, `usbat-cli.exe`, `USBAnToan_v3.msi`, `USBAnToan_v3.1.0_Windows_x64_PilotBundle.zip`) with combined `SHA256SUMS.txt`.
   - Added live Windows Pilot **Step 8b (Personal Shield E2E)** testing `seal`, malicious `.lnk` + disguised PE `.pdf` detection, `clean` quarantine, and `safe-copy` on real Windows.
 - **Documentation, Contract & Adversarial QA Suite:**
-  - Replaced manual with personal-first `docs/HDSD_USB_AnToan_v3.1.md` (superseded by [`docs/HDSD_USB_AnToan_v3.2.md`](docs/HDSD_USB_AnToan_v3.2.md)), updated honest Personal vs Hardware-RO vs Dangerzone boundaries in [`docs/SECURITY_BOUNDARY_CONTRACT.md`](docs/SECURITY_BOUNDARY_CONTRACT.md), froze [`plans/v3-upgrade/CONTRACT_V31.md`](plans/v3-upgrade/CONTRACT_V31.md), and expanded [`plans/v3-upgrade/QA_CHECKLIST.md`](plans/v3-upgrade/QA_CHECKLIST.md) with adversarial scenarios `SC-35`–`SC-40` backed by `crates/usbat-core/tests/shield_adversarial_test.rs`.
+  - Replaced manual with personal-first `docs/HDSD_USB_AnToan_v3.1.md` (superseded by [`docs/HDSD_USB_AnToan_v3.3.md`](docs/HDSD_USB_AnToan_v3.3.md)), updated honest Personal vs Hardware-RO vs Dangerzone boundaries in [`docs/SECURITY_BOUNDARY_CONTRACT.md`](docs/SECURITY_BOUNDARY_CONTRACT.md), froze [`plans/v3-upgrade/CONTRACT_V31.md`](plans/v3-upgrade/CONTRACT_V31.md), and expanded [`plans/v3-upgrade/QA_CHECKLIST.md`](plans/v3-upgrade/QA_CHECKLIST.md) with adversarial scenarios `SC-35`–`SC-40` backed by `crates/usbat-core/tests/shield_adversarial_test.rs`.
 
 ## [3.0.0] - 2026-12-05
 
@@ -95,7 +122,7 @@ Initial **3.0.0** release of **USB An Toàn** — a native 64-bit Rust Tier-2 co
 - **Turnkey Gate G5 Windows VHDX Pilot Script** (`scripts/Run-WindowsVHDX-Pilot.ps1`):
   - Automates Windows 10/11 `x64` validation using either an ephemeral 128 MB VHDX (default) or `-PhysicalDriveLetter` hardware mode, outputting structured `pilot-report.json`.
 - **Documentation & 34-Scenario QA Traceability** (`docs/`, `plans/v3-upgrade/`):
-  - Tier-2 vs Tier-3 [`docs/SECURITY_BOUNDARY_CONTRACT.md`](docs/SECURITY_BOUNDARY_CONTRACT.md), 4-section Vietnamese manual (`docs/HDSD_USB_AnToan_v3.0.md`, superseded by [`docs/HDSD_USB_AnToan_v3.2.md`](docs/HDSD_USB_AnToan_v3.2.md)), frozen Rust API contract (`plans/v3-upgrade/CONTRACT.md`), and 34-scenario QA matrix (`SC-01`–`SC-34`, `plans/v3-upgrade/QA_CHECKLIST.md`).
+  - Tier-2 vs Tier-3 [`docs/SECURITY_BOUNDARY_CONTRACT.md`](docs/SECURITY_BOUNDARY_CONTRACT.md), 4-section Vietnamese manual (`docs/HDSD_USB_AnToan_v3.0.md`, superseded by [`docs/HDSD_USB_AnToan_v3.3.md`](docs/HDSD_USB_AnToan_v3.3.md)), frozen Rust API contract (`plans/v3-upgrade/CONTRACT.md`), and 34-scenario QA matrix (`SC-01`–`SC-34`, `plans/v3-upgrade/QA_CHECKLIST.md`).
 
 ### Security
 
@@ -103,6 +130,7 @@ Initial **3.0.0** release of **USB An Toàn** — a native 64-bit Rust Tier-2 co
 - **Automated OPSEC / Brand / Version-Drift Release Gate** (`scripts/docs_release_gate.py`): Enforces zero PII/phone patterns, zero hardcoded credentials, zero legacy org/brand leaks, and strict `3.0.0` version consistency across documentation and code.
 - **CI/CD & Reproducible Release Pipeline** (`.github/workflows/ci-release.yml`): Runs verified Linux gates, native Windows `x64` MSVC builds, WiX v4 MSI packaging, live VHDX Pilot execution, and tagged GitHub Releases with least-privilege workflow permissions.
 
+[3.3.0]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.0
 [3.2.0]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.2.0
 [3.1.0]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.1.0
 [3.0.0]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.0.0
