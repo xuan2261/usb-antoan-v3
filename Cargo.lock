@@ -827,11 +827,12 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "usbat-cli"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "chrono",
  "clap",
  "hex",
+ "rand",
  "serde",
  "serde_json",
  "tempfile",
@@ -840,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "usbat-core"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -857,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "usbat-gui"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "chrono",
  "serde",

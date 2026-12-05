@@ -1,7 +1,11 @@
-//! Cross-OS Pure-Rust Personal Anti-Virus Shield & OOXML Structural Disarmer (`USB An Toàn v3.1.0`).
+//! Cross-OS Pure-Rust Personal Anti-Virus Shield & OOXML Structural Disarmer (`USB An Toàn v3.2.0`).
 //!
 //! Zero external binaries required. Inspects filenames, executable magic bytes (Windows PE,
 //! Linux ELF, macOS Mach-O, Windows Shell Link `.lnk` with LOLBin escalation, Unix shebangs),
+//! `.url`/`.scf`/`desktop.ini`/`.webloc`/`.inetloc` UNC/NTLM/protocol-hijack vectors,
+//! modern MotW-bypass containers & macOS automation payloads (`.iso`, `.img`, `.vhd`, `.vhdx`,
+//! `.chm`, `.scpt`, `.applescript`, `.workflow`, `.action`), active `.svg` scripts,
+//! non-OOXML `.zip` inner-archive payloads & Zip-Slip traversal (bounded inspection),
 //! OOXML Office archives (VBA macros, ActiveX, OLE embeddings, external relationships, DDEAUTO,
 //! zip bombs, encrypted archives), and PDF active content (`/JavaScript`, `/JS`, `/OpenAction`,
 //! `/AA`, `/Launch`, `/EmbeddedFile`, `/RichMedia`, `/XFA`).
@@ -29,6 +33,10 @@ pub const ZIP_BOMB_MIN_UNCOMPRESSED_FOR_RATIO: u64 = 10 * 1024 * 1024;
 pub const ZIP_BOMB_RATIO_THRESHOLD: u64 = 50;
 /// Maximum bytes read when inspecting a single XML/RELS entry inside OOXML (16 MiB).
 const MAX_XML_ENTRY_READ_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum non-OOXML `.zip` inner entries inspected for hidden malware/scripts (DoS cap).
+const MAX_ZIP_INNER_INSPECT_ENTRIES: usize = 256;
+/// Maximum header bytes read per non-OOXML `.zip` entry (4 KiB DoS cap).
+const MAX_ZIP_INNER_HEADER_READ_BYTES: u64 = 4096;
 /// Maximum allowed clean root `AUTORUN.INF` size (4 KiB).
 const MAX_CLEAN_AUTORUN_BYTES: usize = 4096;
 
@@ -83,6 +91,22 @@ const DANGEROUS_SCRIPT_EXTENSIONS: &[&str] = &[
     "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "sh", "bash",
     "zsh", "command", "desktop", "app", "pkg", "dmg", "reg", "inf",
 ];
+
+/// Modern MotW-bypass disk containers, Windows CHM help payloads, and macOS automation bundles.
+const MOTW_AND_MACOS_PAYLOAD_EXTENSIONS: &[&str] = &[
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+    "chm",
+    "scpt",
+    "applescript",
+    "workflow",
+    "action",
+];
+
+/// Shortcut/internet-location files inspected for UNC/NTLM leaks and protocol hijacking.
+const SHORTCUT_VECTOR_EXTENSIONS: &[&str] = &["url", "scf", "webloc", "inetloc"];
 
 const DECOY_EXTENSIONS: &[&str] = &[
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "odt", "ods", "odp", "txt", "csv",
@@ -169,6 +193,8 @@ fn is_dangerous_extension(ext: &str) -> bool {
     ext == "lnk"
         || EXECUTABLE_EXTENSIONS.contains(&ext)
         || DANGEROUS_SCRIPT_EXTENSIONS.contains(&ext)
+        || MOTW_AND_MACOS_PAYLOAD_EXTENSIONS.contains(&ext)
+        || SHORTCUT_VECTOR_EXTENSIONS.contains(&ext)
 }
 
 /// Return true if `path` has an OOXML Office file extension (`.docx`, `.xlsx`, `.pptx`, `.docm`, etc.).
@@ -202,7 +228,7 @@ pub fn clean_ooxml_filename(filename: &str) -> String {
 }
 
 /// Inspect a relative path/filename for Unicode BiDi spoofing, double-extension spoofing,
-/// and cross-OS dangerous executable/script/shortcut extensions.
+/// and cross-OS dangerous executable/script/shortcut/MotW-container extensions.
 pub fn inspect_filename(rel_path: &str) -> Vec<ThreatFinding> {
     let norm = normalize_rel(rel_path);
     let mut findings = Vec::new();
@@ -241,7 +267,7 @@ pub fn inspect_filename(rel_path: &str) -> Vec<ThreatFinding> {
         .filter(|s| !s.is_empty())
         .collect();
 
-    // 2. Double-extension spoofing (e.g. HopDong.pdf.exe, ThuMuc.docx.lnk, Anh.jpg.scr)
+    // 2. Double-extension spoofing (e.g. HopDong.pdf.exe, ThuMuc.docx.lnk, Anh.jpg.scr, BaoCao.pdf.iso)
     if parts.len() >= 3 {
         let last_ext = parts[parts.len() - 1].trim().to_ascii_lowercase();
         let prev_ext = parts[parts.len() - 2].trim().to_ascii_lowercase();
@@ -276,6 +302,18 @@ pub fn inspect_filename(rel_path: &str) -> Vec<ThreatFinding> {
                 quarantine_recommended: true,
                 disarmable_ooxml: false,
             });
+        } else if last_ext == "scf" {
+            findings.push(ThreatFinding {
+                relative_path: norm.clone(),
+                kind: ThreatKind::MaliciousShortcutLnk,
+                severity: ThreatSeverity::High,
+                detail_vi:
+                    "Phát hiện tệp lệnh vỏ Windows Explorer (.scf) — vector đánh cắp xác thực NTLM/UNC phổ biến trên USB."
+                        .to_string(),
+                detected_magic: Some("SCF/Shortcut".to_string()),
+                quarantine_recommended: true,
+                disarmable_ooxml: false,
+            });
         } else if EXECUTABLE_EXTENSIONS.contains(&last_ext.as_str()) {
             findings.push(ThreatFinding {
                 relative_path: norm.clone(),
@@ -305,6 +343,19 @@ pub fn inspect_filename(rel_path: &str) -> Vec<ThreatFinding> {
                     disarmable_ooxml: false,
                 });
             }
+        } else if MOTW_AND_MACOS_PAYLOAD_EXTENSIONS.contains(&last_ext.as_str()) {
+            findings.push(ThreatFinding {
+                relative_path: norm.clone(),
+                kind: ThreatKind::DangerousScript,
+                severity: ThreatSeverity::High,
+                detail_vi: format!(
+                    "Phát hiện tệp ảnh đĩa vượt MotW / CHM / kịch bản tự động hóa macOS nguy hiểm (.{}).",
+                    last_ext
+                ),
+                detected_magic: Some(format!("Payload/.{}", last_ext)),
+                quarantine_recommended: true,
+                disarmable_ooxml: false,
+            });
         } else if MACRO_ENABLED_OOXML_EXTENSIONS.contains(&last_ext.as_str()) {
             findings.push(ThreatFinding {
                 relative_path: norm.clone(),
@@ -324,8 +375,9 @@ pub fn inspect_filename(rel_path: &str) -> Vec<ThreatFinding> {
     findings
 }
 
-/// Inspect both filename and raw file bytes (magic bytes, LNK LOLBins, OOXML macros/OLE/DDE/external rels,
-/// ZIP bombs/encryption, PDF active tokens, and root `AUTORUN.INF` hygiene).
+/// Inspect both filename and raw file bytes (magic bytes, LNK LOLBins, `.url`/`.scf`/`desktop.ini`/`.webloc`/`.inetloc`
+/// UNC/NTLM/protocol hijacks, active `.svg` scripts, non-OOXML `.zip` inner-archive & Zip-Slip checks,
+/// OOXML macros/OLE/DDE/external rels, ZIP bombs/encryption, PDF active tokens, and root `AUTORUN.INF` hygiene).
 pub fn inspect_file_bytes(rel_path: &str, bytes: &[u8]) -> Vec<ThreatFinding> {
     let norm = normalize_rel(rel_path);
     let mut findings = inspect_filename(&norm);
@@ -421,6 +473,31 @@ pub fn inspect_file_bytes(rel_path: &str, bytes: &[u8]) -> Vec<ThreatFinding> {
         }
     }
 
+    // 3b. .url / .scf / desktop.ini / .webloc / .inetloc UNC/NTLM/protocol-hijack inspection
+    if let Some((sev, magic_tag, detail)) = inspect_shortcut_vector_bytes(&norm, bytes) {
+        if let Some(existing) = findings
+            .iter_mut()
+            .find(|f| f.kind == ThreatKind::MaliciousShortcutLnk)
+        {
+            if sev == ThreatSeverity::Critical {
+                existing.severity = ThreatSeverity::Critical;
+            }
+            existing.detail_vi = detail;
+            existing.detected_magic = Some(magic_tag);
+            existing.quarantine_recommended = true;
+        } else {
+            findings.push(ThreatFinding {
+                relative_path: norm.clone(),
+                kind: ThreatKind::MaliciousShortcutLnk,
+                severity: sev,
+                detail_vi: detail,
+                detected_magic: Some(magic_tag),
+                quarantine_recommended: true,
+                disarmable_ooxml: false,
+            });
+        }
+    }
+
     // 4. Unix Shebang script (`#!`)
     if is_shebang_script(bytes) {
         if let Some(existing) = findings
@@ -443,7 +520,25 @@ pub fn inspect_file_bytes(rel_path: &str, bytes: &[u8]) -> Vec<ThreatFinding> {
         }
     }
 
-    // 5. ZIP / OOXML Office Active-Content & Zip-Bomb / Encrypted Archive Inspector
+    // 4b. Active SVG script/event-handler inspection (<script, javascript:, onload=, onerror=)
+    if let Some(svg_hits) = detect_svg_active_scripts(&norm, bytes) {
+        if !findings.iter().any(|f| f.kind == ThreatKind::DangerousScript) {
+            findings.push(ThreatFinding {
+                relative_path: norm.clone(),
+                kind: ThreatKind::DangerousScript,
+                severity: ThreatSeverity::High,
+                detail_vi: format!(
+                    "Phát hiện mã kịch bản nhúng nguy hiểm bên trong tệp SVG ({}).",
+                    svg_hits.join(", ")
+                ),
+                detected_magic: Some("SVG/Script".to_string()),
+                quarantine_recommended: true,
+                disarmable_ooxml: false,
+            });
+        }
+    }
+
+    // 5. ZIP / OOXML Office Active-Content, Zip-Slip & Inner-Archive Deep Inspector
     let path_obj = Path::new(&norm);
     let is_zip_ext = path_obj
         .extension()
@@ -778,6 +873,435 @@ fn check_zip_safety(archive: &mut ZipArchive<Cursor<&[u8]>>) -> ZipSafetyCheck {
     ZipSafetyCheck::Safe
 }
 
+/// Detect UNC paths (`\\host\share`), `file:////host`, or remote `file://host` NTLM leak vectors.
+fn has_unc_or_remote_file_uri(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i] == b'\\' && bytes[i + 1] == b'\\' {
+            let next = bytes[i + 2];
+            if next.is_ascii_alphanumeric() || next == b'[' {
+                return true;
+            }
+        }
+    }
+
+    if lower.contains("file:////") {
+        return true;
+    }
+
+    // Check `file://<host>` where `<host>` is not `/` (e.g. `file://10.0.0.1/share` or `file://evil/x`)
+    let mut offset = 0usize;
+    while let Some(pos) = lower[offset..].find("file://") {
+        let after = offset + pos + "file://".len();
+        if let Some(&b) = bytes.get(after) {
+            if b != b'/' && !b.is_ascii_whitespace() && b != b'"' && b != b'\'' && b != b'<' {
+                return true;
+            }
+        }
+        offset = after;
+    }
+
+    false
+}
+
+/// Inspect `.url`, `.scf`, `desktop.ini`, `.webloc`, and `.inetloc` payloads for UNC/NTLM
+/// credential-theft leaks, dangerous protocol handlers (`ms-msdt:`, `search-ms:`, `javascript:`,
+/// `vbscript:`, `file:///`), and suspicious shortcut directives (supports both UTF-8 and UTF-16LE).
+fn inspect_shortcut_vector_bytes(
+    norm_path: &str,
+    bytes: &[u8],
+) -> Option<(ThreatSeverity, String, String)> {
+    let fname_lower = basename(norm_path).to_ascii_lowercase();
+    let is_desktop_ini = fname_lower == "desktop.ini";
+    let ext = Path::new(&fname_lower)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let is_url = ext == "url";
+    let is_scf = ext == "scf";
+    let is_mac_loc = ext == "webloc" || ext == "inetloc";
+
+    if !is_desktop_ini && !is_url && !is_scf && !is_mac_loc {
+        return None;
+    }
+
+    let tag = if is_desktop_ini {
+        "DesktopIni"
+    } else if is_scf {
+        "SCF"
+    } else if is_url {
+        "URL"
+    } else if ext == "webloc" {
+        "WEBLOC"
+    } else {
+        "INETLOC"
+    };
+
+    let slice = &bytes[..bytes.len().min(64 * 1024)];
+    let utf8_lower = String::from_utf8_lossy(slice).to_ascii_lowercase();
+    let has_nul = slice.contains(&0);
+    let utf16_even = if has_nul {
+        decode_utf16le_ascii_lower(slice)
+    } else {
+        String::new()
+    };
+    let utf16_odd = if has_nul && slice.len() > 1 {
+        decode_utf16le_ascii_lower(&slice[1..])
+    } else {
+        String::new()
+    };
+
+    let streams = [&utf8_lower, &utf16_even, &utf16_odd];
+    let contains_any = |needle: &str| streams.iter().any(|s| s.contains(needle));
+
+    let mut critical_hits: Vec<&'static str> = Vec::new();
+    let mut high_hits: Vec<&'static str> = Vec::new();
+
+    if streams.iter().any(|s| has_unc_or_remote_file_uri(s)) {
+        critical_hits.push("UNC/NTLM (\\\\ hoặc file://host)");
+    }
+    if contains_any("ms-msdt:") {
+        critical_hits.push("ms-msdt:");
+    }
+    if contains_any("search-ms:") {
+        critical_hits.push("search-ms:");
+    }
+    if contains_any("javascript:") {
+        critical_hits.push("javascript:");
+    }
+    if contains_any("vbscript:") {
+        critical_hits.push("vbscript:");
+    }
+
+    if contains_any("file:///") {
+        high_hits.push("file:///");
+    }
+    if contains_any("ms-appinstaller:") {
+        high_hits.push("ms-appinstaller:");
+    }
+    if is_mac_loc && (contains_any("smb://") || contains_any("cifs://") || contains_any("afp://")) {
+        high_hits.push("smb/cifs/afp://");
+    }
+
+    if is_url {
+        for s in streams {
+            for raw_line in s.lines() {
+                let line = raw_line.trim();
+                if let Some(val) = line.strip_prefix("url=") {
+                    let v = val.trim();
+                    if !v.is_empty() && !v.starts_with("http://") && !v.starts_with("https://") {
+                        if !high_hits.contains(&"URL=non-http") {
+                            high_hits.push("URL=non-http");
+                        }
+                    }
+                } else if line.starts_with("iconfile=")
+                    || line.starts_with("iconresource=")
+                    || line.starts_with("workingdirectory=")
+                {
+                    if let Some((_, val)) = line.split_once('=') {
+                        let v = val.trim();
+                        if !v.is_empty()
+                            && (v.contains(".exe")
+                                || v.contains(".dll")
+                                || v.contains(".bat")
+                                || v.contains(".cmd")
+                                || v.contains(".ps1")
+                                || v.contains("\\\\")
+                                || v.starts_with("http://")
+                                || v.starts_with("https://"))
+                        {
+                            if !high_hits.contains(&"IconFile/WorkingDirectory") {
+                                high_hits.push("IconFile/WorkingDirectory");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if is_desktop_ini {
+        for s in streams {
+            for raw_line in s.lines() {
+                let line = raw_line.trim();
+                if (line.starts_with("iconresource=") || line.starts_with("iconfile="))
+                    && (line.contains("http://") || line.contains("https://"))
+                {
+                    if !high_hits.contains(&"Remote IconResource") {
+                        high_hits.push("Remote IconResource");
+                    }
+                }
+            }
+        }
+    }
+
+    if !critical_hits.is_empty() {
+        return Some((
+            ThreatSeverity::Critical,
+            format!("{}/UNC-Hijack", tag),
+            format!(
+                "Phát hiện tệp lối tắt/cấu hình {} chứa vector rò rỉ NTLM/UNC hoặc chiếm quyền giao thức nguy hiểm ({}).",
+                tag,
+                critical_hits.join(", ")
+            ),
+        ));
+    }
+
+    if !high_hits.is_empty() {
+        return Some((
+            ThreatSeverity::High,
+            format!("{}/Suspicious", tag),
+            format!(
+                "Phát hiện tệp lối tắt/cấu hình {} chứa đường dẫn hoặc giao thức đáng ngờ ({}).",
+                tag,
+                high_hits.join(", ")
+            ),
+        ));
+    }
+
+    None
+}
+
+/// Match an HTML/SVG event handler attribute like `onload=` or `onerror=` with word-boundary safety.
+fn has_svg_event_attr(lower: &str, attr: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find(attr) {
+        let pos = offset + rel;
+        let boundary_before = pos == 0
+            || matches!(
+                bytes[pos - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'/' | b'"' | b'\''
+            );
+        let mut after = pos + attr.len();
+        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+            after += 1;
+        }
+        if boundary_before && bytes.get(after) == Some(&b'=') {
+            return true;
+        }
+        offset = pos + attr.len();
+    }
+    false
+}
+
+/// Inspect `.svg` files (or raw `<svg` XML payloads) for embedded `<script`, `javascript:`,
+/// `onload=`, and `onerror=` active content.
+fn detect_svg_active_scripts(norm_path: &str, bytes: &[u8]) -> Option<Vec<&'static str>> {
+    let is_svg_ext = Path::new(norm_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("svg"))
+        .unwrap_or(false);
+
+    if !is_svg_ext {
+        if bytes.starts_with(b"PK\x03\x04")
+            || bytes.starts_with(b"%PDF-")
+            || bytes.starts_with(b"\x89PNG")
+            || bytes.starts_with(b"\xFF\xD8\xFF")
+            || bytes.starts_with(b"GIF8")
+        {
+            return None;
+        }
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_ascii_lowercase();
+        if !head.contains("<svg") {
+            return None;
+        }
+    }
+
+    let scan_slice = &bytes[..bytes.len().min(2 * 1024 * 1024)];
+    let lower = String::from_utf8_lossy(scan_slice).to_ascii_lowercase();
+    let mut hits = Vec::new();
+    if lower.contains("<script") {
+        hits.push("<script");
+    }
+    if lower.contains("javascript:") {
+        hits.push("javascript:");
+    }
+    if has_svg_event_attr(&lower, "onload") {
+        hits.push("onload=");
+    }
+    if has_svg_event_attr(&lower, "onerror") {
+        hits.push("onerror=");
+    }
+
+    if hits.is_empty() {
+        None
+    } else {
+        Some(hits)
+    }
+}
+
+/// Check whether a raw ZIP archive entry path attempts Zip-Slip path traversal
+/// (`..` segment, leading `/` or `\`, NUL byte, or Windows drive prefix like `C:`).
+fn is_zip_slip_path(raw_name: &str) -> bool {
+    if raw_name.contains('\0') || raw_name.starts_with('/') || raw_name.starts_with('\\') {
+        return true;
+    }
+    let bytes = raw_name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    raw_name.replace('\\', "/").split('/').any(|seg| seg == "..")
+}
+
+/// Bounded pure-Rust deep inspection of non-OOXML `.zip` archives:
+/// checks up to `MAX_ZIP_INNER_INSPECT_ENTRIES` (256) entries and reads up to
+/// `MAX_ZIP_INNER_HEADER_READ_BYTES` (4 KiB) per entry to catch disguised executables
+/// (PE/ELF/Mach-O magic or extension), `.lnk` shortcuts, dangerous scripts, Unicode BiDi
+/// (`U+202E`), double-extension spoofs, `.url`/`.scf`/`desktop.ini` hijacks, and `.svg` scripts.
+fn inspect_non_ooxml_zip_entries(
+    norm_path: &str,
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    findings: &mut Vec<ThreatFinding>,
+) {
+    let mut inner_execs: Vec<String> = Vec::new();
+    let mut inner_scripts: Vec<String> = Vec::new();
+    let inspect_limit = archive.len().min(MAX_ZIP_INNER_INSPECT_ENTRIES);
+
+    for idx in 0..inspect_limit {
+        let (raw_name, is_dir_entry) = match archive.by_index_raw(idx) {
+            Ok(raw) => {
+                let name = raw.name().to_string();
+                let is_dir = name.ends_with('/') || name.ends_with('\\');
+                (name, is_dir)
+            }
+            Err(_) => continue,
+        };
+
+        let inner_norm = raw_name
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_string();
+        let synthetic_path = format!("__zip__/{}", inner_norm);
+        let name_findings = inspect_filename(&synthetic_path);
+
+        let mut is_exec_entry = false;
+        let mut is_script_entry = false;
+        let mut reasons: Vec<String> = Vec::new();
+
+        for nf in &name_findings {
+            match nf.kind {
+                ThreatKind::ExecutableBinary => {
+                    is_exec_entry = true;
+                    reasons.push("tệp thực thi".to_string());
+                }
+                ThreatKind::DoubleExtensionSpoof => {
+                    let last_ext = basename(&inner_norm)
+                        .rsplit_once('.')
+                        .map(|(_, e)| e.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if EXECUTABLE_EXTENSIONS.contains(&last_ext.as_str()) {
+                        is_exec_entry = true;
+                    } else {
+                        is_script_entry = true;
+                    }
+                    reasons.push("giả mạo đuôi kép".to_string());
+                }
+                ThreatKind::BidiFilenameSpoof => {
+                    is_script_entry = true;
+                    reasons.push("BiDi U+202E".to_string());
+                }
+                ThreatKind::MaliciousShortcutLnk => {
+                    is_script_entry = true;
+                    reasons.push("lối tắt nguy hiểm".to_string());
+                }
+                ThreatKind::DangerousScript => {
+                    is_script_entry = true;
+                    reasons.push("kịch bản nguy hiểm".to_string());
+                }
+                _ => {}
+            }
+        }
+
+        if !is_dir_entry {
+            if let Ok(mut entry) = archive.by_index(idx) {
+                let mut header = Vec::new();
+                if (&mut entry)
+                    .take(MAX_ZIP_INNER_HEADER_READ_BYTES)
+                    .read_to_end(&mut header)
+                    .is_ok()
+                {
+                    if let Some(magic) = detect_executable_magic(&header) {
+                        is_exec_entry = true;
+                        reasons.push(format!("magic {}", magic));
+                    }
+                    if is_lnk_magic(&header) {
+                        is_script_entry = true;
+                        let lolbins = detect_lnk_lolbins(&header);
+                        if !lolbins.is_empty() {
+                            reasons.push(format!("LNK LOLBin ({})", lolbins.join("/")));
+                        } else {
+                            reasons.push("LNK magic".to_string());
+                        }
+                    }
+                    if is_shebang_script(&header) {
+                        is_script_entry = true;
+                        reasons.push("Shebang #!".to_string());
+                    }
+                    if let Some((_, magic_tag, _)) =
+                        inspect_shortcut_vector_bytes(&inner_norm, &header)
+                    {
+                        is_script_entry = true;
+                        reasons.push(magic_tag);
+                    }
+                    if detect_svg_active_scripts(&inner_norm, &header).is_some() {
+                        is_script_entry = true;
+                        reasons.push("SVG/Script".to_string());
+                    }
+                }
+            }
+        }
+
+        if is_exec_entry {
+            if inner_execs.len() < 8 {
+                let safe_display: String = raw_name
+                    .chars()
+                    .filter(|c| !is_bidi_control_char(*c))
+                    .collect();
+                inner_execs.push(format!("{} [{}]", safe_display, reasons.join(", ")));
+            }
+        } else if is_script_entry && inner_scripts.len() < 8 {
+            let safe_display: String = raw_name
+                .chars()
+                .filter(|c| !is_bidi_control_char(*c))
+                .collect();
+            inner_scripts.push(format!("{} [{}]", safe_display, reasons.join(", ")));
+        }
+    }
+
+    if !inner_execs.is_empty() {
+        findings.push(ThreatFinding {
+            relative_path: norm_path.to_string(),
+            kind: ThreatKind::ExecutableBinary,
+            severity: ThreatSeverity::Critical,
+            detail_vi: format!(
+                "Phát hiện tệp thực thi nguy hiểm ẩn bên trong tệp nén ZIP: {}.",
+                inner_execs.join("; ")
+            ),
+            detected_magic: Some("ZIP/Executable".to_string()),
+            quarantine_recommended: true,
+            disarmable_ooxml: false,
+        });
+    }
+
+    if !inner_scripts.is_empty() {
+        findings.push(ThreatFinding {
+            relative_path: norm_path.to_string(),
+            kind: ThreatKind::DangerousScript,
+            severity: ThreatSeverity::High,
+            detail_vi: format!(
+                "Phát hiện kịch bản/lối tắt/tên tệp giả mạo nguy hiểm bên trong tệp nén ZIP: {}.",
+                inner_scripts.join("; ")
+            ),
+            detected_magic: Some("ZIP/Script".to_string()),
+            quarantine_recommended: true,
+            disarmable_ooxml: false,
+        });
+    }
+}
+
 fn inspect_zip_and_ooxml(norm_path: &str, bytes: &[u8], findings: &mut Vec<ThreatFinding>) {
     let mut archive = match ZipArchive::new(Cursor::new(bytes)) {
         Ok(a) => a,
@@ -827,6 +1351,31 @@ fn inspect_zip_and_ooxml(norm_path: &str, bytes: &[u8], findings: &mut Vec<Threa
         ZipSafetyCheck::Safe => {}
     }
 
+    // Detect Zip-Slip path traversal across archive entries (metadata-only, bounded by MAX_ZIP_ENTRIES)
+    let mut zip_slip_entries: Vec<String> = Vec::new();
+    for idx in 0..archive.len() {
+        if let Ok(raw) = archive.by_index_raw(idx) {
+            let raw_name = raw.name();
+            if is_zip_slip_path(raw_name) && zip_slip_entries.len() < 8 {
+                zip_slip_entries.push(raw_name.to_string());
+            }
+        }
+    }
+    if !zip_slip_entries.is_empty() {
+        findings.push(ThreatFinding {
+            relative_path: norm_path.to_string(),
+            kind: ThreatKind::ZipBombOrEncrypted,
+            severity: ThreatSeverity::Critical,
+            detail_vi: format!(
+                "Phát hiện tấn công Zip-Slip (vượt thư mục giải nén Path Traversal) trong tệp nén: {}.",
+                zip_slip_entries.join(", ")
+            ),
+            detected_magic: Some("ZIP/ZipSlip".to_string()),
+            quarantine_recommended: true,
+            disarmable_ooxml: false,
+        });
+    }
+
     let mut looks_like_ooxml = is_ooxml_extension(Path::new(norm_path));
     if !looks_like_ooxml {
         for idx in 0..archive.len() {
@@ -845,6 +1394,7 @@ fn inspect_zip_and_ooxml(norm_path: &str, bytes: &[u8], findings: &mut Vec<Threa
     }
 
     if !looks_like_ooxml {
+        inspect_non_ooxml_zip_entries(norm_path, &mut archive, findings);
         return;
     }
 

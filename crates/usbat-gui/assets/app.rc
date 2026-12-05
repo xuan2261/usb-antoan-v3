@@ -1,11 +1,11 @@
-/* USB An Toan v3.1 — Windows Resource Script for USBAnToan_v3.exe */
+/* USB An Toan v3.2 — Windows Resource Script for USBAnToan_v3.exe */
 
 1 ICON "usbat_v3.ico"
 1 24 "app.manifest"
 
 1 VERSIONINFO
- FILEVERSION 3,1,0,0
- PRODUCTVERSION 3,1,0,0
+ FILEVERSION 3,2,0,0
+ PRODUCTVERSION 3,2,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -17,13 +17,13 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName",      "USBAnToan\0"
-            VALUE "FileDescription",  "Cong cu bao ve, tao va giam dinh USB An Toan v3.1\0"
-            VALUE "FileVersion",      "3.1.0.0\0"
+            VALUE "FileDescription",  "Cong cu bao ve, tao va giam dinh USB An Toan v3.2\0"
+            VALUE "FileVersion",      "3.2.0.0\0"
             VALUE "InternalName",     "USBAnToan_v3\0"
             VALUE "LegalCopyright",   "Copyright (c) USBAnToan Project\0"
             VALUE "OriginalFilename", "USBAnToan_v3.exe\0"
-            VALUE "ProductName",      "USB An Toan v3.1\0"
-            VALUE "ProductVersion",   "3.1.0.0\0"
+            VALUE "ProductName",      "USB An Toan v3.2\0"
+            VALUE "ProductVersion",   "3.2.0.0\0"
         END
     END
     BLOCK "VarFileInfo"

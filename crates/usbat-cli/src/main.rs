@@ -1,3 +1,7 @@
+mod watch;
+mod webui;
+mod webui_html;
+
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -14,31 +18,33 @@ use usbat_core::model::{
     BitLockerConfig, BusType, CoreError, DriveInfo, ErrorCode, FormatMode, ProvisionProfile,
     ProvisionRequest, ProvisionResult, StageId, StageProgress, VerifyReport, VerifyStatus,
 };
+use usbat_core::mount::{discover_mounted_usbs, resolve_target_usb_path, MountedUsbInfo};
 use usbat_core::pipeline::{ProvisionPipeline, VerifyEngine};
 use usbat_core::safety::{filter_safe_drives, DriveSafetyVerdict, SafetyPolicy};
 use usbat_core::shield::{ThreatFinding, ThreatKind, ThreatSeverity};
 use usbat_core::validation::generate_data_dir_name;
 use usbat_core::vault::{
-    clean_usb, default_personal_key_dir, ensure_personal_keypair, safe_copy_from_usb, scan_usb,
-    seal_usb, selftest_hardware_ro, CdrMode, CleanReport, HardwareRoTestReport, SafeCopyOptions,
+    clean_usb, default_personal_key_dir, ensure_personal_keypair, list_quarantine,
+    restore_from_quarantine, safe_copy_from_usb, scan_usb, seal_usb, selftest_hardware_ro,
+    CdrMode, CleanReport, HardwareRoTestReport, QuarantinedItem, RestoreReport, SafeCopyOptions,
     SafeCopyReport, ScanReport, ScanVerdict, SealReport,
 };
 use usbat_core::{PUBLISHER, TOOL_VERSION};
 
 // Standardized process exit codes for automation & SIEM/PowerShell scripts.
-const EXIT_OK: u8 = 0;
-const EXIT_ERROR: u8 = 1;
-const EXIT_VERIFY_FAIL: u8 = 2;
-const EXIT_TAMPERED: u8 = 3;
-const EXIT_POLICY_OR_PREFLIGHT: u8 = 4;
-const EXIT_VOLUME_LOCKED: u8 = 5;
+pub(crate) const EXIT_OK: u8 = 0;
+pub(crate) const EXIT_ERROR: u8 = 1;
+pub(crate) const EXIT_VERIFY_FAIL: u8 = 2;
+pub(crate) const EXIT_TAMPERED: u8 = 3;
+pub(crate) const EXIT_POLICY_OR_PREFLIGHT: u8 = 4;
+pub(crate) const EXIT_VOLUME_LOCKED: u8 = 5;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "usbat-cli",
     version = TOOL_VERSION,
     author = "USBAnToan Project",
-    about = "USB An Toàn v3.1 — Bảo vệ USB Cá nhân Đa hệ điều hành (Seal/Scan/Clean/Safe-Copy) & Cấp phát/Giám định NTFS ACL",
+    about = "USB An Toàn v3.2 — Bảo vệ USB Cá nhân Đa hệ điều hành (Web UI 1 chạm, Auto-Guard, Seal/Scan/Clean/Safe-Copy) & Cấp phát/Giám định NTFS ACL",
     after_help = "MÃ THOÁT CHUẨN (EXIT CODES):\n  0  Thành công / Đạt kiểm định (PASS) / USB sạch (Clean)\n  1  Lỗi hệ thống / tham số / IO\n  2  Không đạt / Nghi ngờ / Nhiễm mã độc (FAIL / Suspicious / Infected / ERR-14)\n  3  Phát hiện giả mạo / xâm phạm toàn vẹn (TAMPERED)\n  4  Bị chặn bởi Safety Guard / thiếu quyền / sai xác nhận (ERR-01..06, ERR-13)\n  5  Ổ đĩa đang bị tiến trình khác khóa (ERR-07)"
 )]
 struct Cli {
@@ -48,14 +54,24 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Khởi chạy Bảng điều khiển Web 1 chạm cục bộ (127.0.0.1, Windows/macOS/Linux, không cần quyền Admin)
+    Ui(webui::UiArgs),
+    /// Giám sát & tự động quét chỉ đọc khi cắm USB mới (Auto-Guard thời gian thực đa hệ điều hành)
+    Watch(watch::WatchArgs),
+    /// Liệt kê các ổ USB rời tự động nhận diện (không cần quyền Admin)
+    ListUsb(ListUsbArgs),
     /// Niêm phong toàn bộ tệp trên USB cá nhân (exFAT/NTFS/FAT32, Win/Linux/macOS) bằng chữ ký Ed25519
     Seal(SealArgs),
-    /// Quét mã độc (PE/ELF/Mach-O, .lnk, BiDi, Office Macro, PDF JS, Zip Bomb) và kiểm tra niêm phong USB
+    /// Quét mã độc (PE/ELF/Mach-O, .lnk/.url/.scf, .zip ẩn, BiDi, Office Macro, PDF JS, $RECYCLE.BIN) và kiểm tra niêm phong
     Scan(ScanArgs),
     /// Cách ly mã độc vào .usbat_quarantine (vô hiệu hóa thực thi) và khôi phục tệp/thư mục bị ẩn
     Clean(CleanArgs),
     /// Chép an toàn tài liệu từ USB về máy, chặn mã độc và tự động tước bỏ Office Macro/OLE (CDR)
     SafeCopy(SafeCopyArgs),
+    /// Liệt kê các tệp đang cách ly trong Kho Cách Ly (.usbat_quarantine)
+    Quarantine(QuarantineArgs),
+    /// Khôi phục an toàn một tệp cụ thể từ Kho Cách Ly (.usbat_quarantine)
+    Restore(RestoreArgs),
     /// Kiểm thử phần cứng/HĐH của USB có thực sự cưỡng chế chống ghi (Read-Only) hay không
     SelftestRo(SelftestRoArgs),
     /// Liệt kê các thiết bị lưu trữ và đánh giá Pre-Flight Drive Safety Guard
@@ -259,9 +275,16 @@ struct AuditVerifyArgs {
 }
 
 #[derive(Args, Debug)]
+struct ListUsbArgs {
+    /// Xuất kết quả dạng JSON chuẩn máy đọc
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
 struct SealArgs {
-    /// Đường dẫn thư mục gốc ổ đĩa USB (ví dụ: E:\, /media/user/USB, /Volumes/USB)
-    path: PathBuf,
+    /// Đường dẫn thư mục gốc ổ đĩa USB (bỏ trống để tự chọn nếu chỉ cắm 1 USB rời)
+    path: Option<PathBuf>,
 
     /// Nhãn nhận diện lưu trong hồ sơ niêm phong usbat-vault.json
     #[arg(long, default_value = "USB_ANTOAN")]
@@ -282,8 +305,8 @@ struct SealArgs {
 
 #[derive(Args, Debug)]
 struct ScanArgs {
-    /// Đường dẫn thư mục gốc ổ đĩa USB cần quét virus và kiểm tra niêm phong
-    path: PathBuf,
+    /// Đường dẫn thư mục gốc ổ đĩa USB cần quét virus (bỏ trống để tự chọn nếu chỉ cắm 1 USB rời)
+    path: Option<PathBuf>,
 
     /// Thư mục chứa khóa cá nhân Ed25519 (mặc định tự nạp personal.pub nếu có)
     #[arg(long)]
@@ -300,8 +323,8 @@ struct ScanArgs {
 
 #[derive(Args, Debug)]
 struct CleanArgs {
-    /// Đường dẫn thư mục gốc ổ đĩa USB cần cách ly mã độc và khôi phục tệp bị ẩn
-    path: PathBuf,
+    /// Đường dẫn thư mục gốc ổ đĩa USB cần cách ly mã độc (bỏ trống để tự chọn nếu chỉ cắm 1 USB rời)
+    path: Option<PathBuf>,
 
     /// Thư mục chứa khóa cá nhân Ed25519 (mặc định tự nạp personal.pub nếu có)
     #[arg(long)]
@@ -362,13 +385,55 @@ struct SafeCopyArgs {
 }
 
 #[derive(Args, Debug)]
-struct SelftestRoArgs {
-    /// Đường dẫn thư mục gốc ổ đĩa USB cần kiểm thử chống ghi phần cứng/HĐH (Read-Only)
-    path: PathBuf,
+struct QuarantineArgs {
+    /// Đường dẫn thư mục gốc ổ đĩa USB (bỏ trống để tự chọn nếu chỉ cắm 1 USB rời)
+    path: Option<PathBuf>,
 
     /// Xuất kết quả dạng JSON chuẩn máy đọc
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Args, Debug)]
+struct RestoreArgs {
+    /// Tên tệp nằm trong thư mục .usbat_quarantine cần khôi phục
+    quarantine_name: String,
+
+    /// Đường dẫn thư mục gốc ổ đĩa USB (bỏ trống để tự chọn nếu chỉ cắm 1 USB rời)
+    path: Option<PathBuf>,
+
+    /// Đường dẫn tương đối đích trên USB (mặc định khôi phục về tên gốc tại thư mục gốc USB)
+    #[arg(long)]
+    dest: Option<String>,
+
+    /// Xuất kết quả dạng JSON chuẩn máy đọc
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct SelftestRoArgs {
+    /// Đường dẫn thư mục gốc ổ đĩa USB cần kiểm thử chống ghi phần cứng/HĐH (bỏ trống để tự chọn nếu chỉ cắm 1 USB rời)
+    path: Option<PathBuf>,
+
+    /// Xuất kết quả dạng JSON chuẩn máy đọc
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Serialize)]
+struct ListUsbOutput {
+    tool_version: String,
+    publisher: String,
+    count: usize,
+    usbs: Vec<MountedUsbInfo>,
+}
+
+#[derive(Serialize)]
+struct QuarantineListOutput {
+    mount_path: String,
+    count: usize,
+    items: Vec<QuarantinedItem>,
 }
 
 #[derive(Serialize)]
@@ -415,10 +480,15 @@ struct SimpleErrorOutput {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let code = match cli.command {
+        Commands::Ui(args) => webui::run_ui(args),
+        Commands::Watch(args) => watch::run_watch(args),
+        Commands::ListUsb(args) => run_list_usb(args),
         Commands::Seal(args) => run_seal(args),
         Commands::Scan(args) => run_scan(args),
         Commands::Clean(args) => run_clean(args),
         Commands::SafeCopy(args) => run_safe_copy(args),
+        Commands::Quarantine(args) => run_quarantine(args),
+        Commands::Restore(args) => run_restore(args),
         Commands::SelftestRo(args) => run_selftest_ro(args),
         Commands::Inspect(args) => run_inspect(args),
         Commands::Provision(args) => run_provision(args),
@@ -567,7 +637,7 @@ fn exit_code_for_verify_status(status: &VerifyStatus) -> u8 {
     }
 }
 
-fn emit_simple_error(json: bool, message: &str) {
+pub(crate) fn emit_simple_error(json: bool, message: &str) {
     if json {
         let out = SimpleErrorOutput {
             ok: false,
@@ -1158,7 +1228,7 @@ fn run_audit_verify(args: AuditVerifyArgs) -> u8 {
     }
 }
 
-fn exit_code_for_scan_verdict(verdict: ScanVerdict) -> u8 {
+pub(crate) fn exit_code_for_scan_verdict(verdict: ScanVerdict) -> u8 {
     match verdict {
         ScanVerdict::Clean => EXIT_OK,
         ScanVerdict::Suspicious | ScanVerdict::Infected => EXIT_VERIFY_FAIL,
@@ -1166,7 +1236,7 @@ fn exit_code_for_scan_verdict(verdict: ScanVerdict) -> u8 {
     }
 }
 
-fn resolve_personal_verifying_key(
+pub(crate) fn resolve_personal_verifying_key(
     explicit_hex: Option<&str>,
     key_dir: Option<&Path>,
 ) -> Result<Option<String>, String> {
@@ -1194,13 +1264,13 @@ fn threat_severity_badge(sev: ThreatSeverity) -> &'static str {
 fn threat_kind_label(kind: ThreatKind) -> &'static str {
     match kind {
         ThreatKind::ExecutableBinary => "Tệp thực thi (PE/ELF/Mach-O)",
-        ThreatKind::MaliciousShortcutLnk => "Shortcut độc hại (.lnk)",
-        ThreatKind::DangerousScript => "Kịch bản thực thi nguy hiểm",
+        ThreatKind::MaliciousShortcutLnk => "Shortcut / liên kết độc hại (.lnk/.url/.scf)",
+        ThreatKind::DangerousScript => "Kịch bản / container nguy hiểm",
         ThreatKind::BidiFilenameSpoof => "Giả mạo tên tệp Unicode BiDi (RLO)",
         ThreatKind::DoubleExtensionSpoof => "Giả mạo phần mở rộng kép",
         ThreatKind::OfficeMacroOrActive => "Office chứa Macro/VBA/OLE/External Link",
         ThreatKind::PdfActiveContent => "PDF chứa nội dung chủ động (/JS /Launch)",
-        ThreatKind::ZipBombOrEncrypted => "Zip Bomb hoặc tệp nén đặt mật khẩu",
+        ThreatKind::ZipBombOrEncrypted => "Zip Bomb / Zip-Slip hoặc tệp nén đặt mật khẩu",
         ThreatKind::HiddenSuspiciousFile => "Tệp/thư mục bị ẩn đáng ngờ",
         ThreatKind::InjectedUnauthorizedFile => "Tệp lạ chèn ngoài hồ sơ niêm phong",
         ThreatKind::ModifiedOrRansomwareFile => "Tệp bị sửa đổi sai lệch SHA-256",
@@ -1209,7 +1279,7 @@ fn threat_kind_label(kind: ThreatKind) -> &'static str {
     }
 }
 
-fn scan_verdict_badge(verdict: ScanVerdict) -> &'static str {
+pub(crate) fn scan_verdict_badge(verdict: ScanVerdict) -> &'static str {
     match verdict {
         ScanVerdict::Clean => "SẠCH (CLEAN)",
         ScanVerdict::Suspicious => "NGHI NGỜ (SUSPICIOUS)",
@@ -1218,7 +1288,7 @@ fn scan_verdict_badge(verdict: ScanVerdict) -> &'static str {
     }
 }
 
-fn print_threat_findings(findings: &[ThreatFinding]) {
+pub(crate) fn print_threat_findings(findings: &[ThreatFinding]) {
     if findings.is_empty() {
         return;
     }
@@ -1246,6 +1316,52 @@ fn print_threat_findings(findings: &[ThreatFinding]) {
         );
         println!("        Chi tiết: {}", f.detail_vi);
     }
+}
+
+fn run_list_usb(args: ListUsbArgs) -> u8 {
+    let usbs = discover_mounted_usbs();
+    if args.json {
+        let out = ListUsbOutput {
+            tool_version: TOOL_VERSION.to_string(),
+            publisher: PUBLISHER.to_string(),
+            count: usbs.len(),
+            usbs,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).expect("serialize ListUsbOutput JSON")
+        );
+        return EXIT_OK;
+    }
+
+    println!("=== USB An Toàn v{TOOL_VERSION} — Danh sách USB rời tự động nhận diện (Zero-Admin) ===");
+    if usbs.is_empty() {
+        println!("  Không phát hiện ổ USB rời nào đang gắn trên hệ thống.");
+        println!("  Gợi ý: Cắm USB vào máy hoặc truyền đường dẫn thủ công (ví dụ: usbat-cli scan <ĐƯỜNG_DẪN>).");
+        return EXIT_OK;
+    }
+
+    println!("  Tổng số ổ USB phát hiện: {}", usbs.len());
+    for (idx, usb) in usbs.iter().enumerate() {
+        let cap = match (usb.free_bytes, usb.total_bytes) {
+            (Some(free), Some(total)) => {
+                format!("{} trống / {}", format_bytes_human(free), format_bytes_human(total))
+            }
+            (None, Some(total)) => format_bytes_human(total),
+            _ => "N/A".to_string(),
+        };
+        println!(
+            "  {:>2}. {} | Nhãn: '{}' | FS: {} | {} | Niêm phong: {} | HĐH: {}",
+            idx + 1,
+            usb.mount_path,
+            usb.label,
+            usb.filesystem,
+            cap,
+            if usb.sealed { "ĐÃ NIÊM PHONG" } else { "Chưa niêm phong" },
+            usb.platform
+        );
+    }
+    EXIT_OK
 }
 
 fn print_seal_human(report: &SealReport, newly_created: bool, pub_key_path: &Path) {
@@ -1276,6 +1392,14 @@ fn print_seal_human(report: &SealReport, newly_created: bool, pub_key_path: &Pat
 }
 
 fn run_seal(args: SealArgs) -> u8 {
+    let target_path = match resolve_target_usb_path(args.path) {
+        Ok(p) => p,
+        Err(err) => {
+            emit_simple_error(args.json, &err);
+            return EXIT_ERROR;
+        }
+    };
+
     let keypaths = match ensure_personal_keypair(args.key_dir.as_deref()) {
         Ok(k) => k,
         Err(err) => {
@@ -1287,7 +1411,12 @@ fn run_seal(args: SealArgs) -> u8 {
         }
     };
 
-    let report = match seal_usb(&args.path, &keypaths.signing_key_hex, &args.label, args.force) {
+    let report = match seal_usb(
+        &target_path,
+        &keypaths.signing_key_hex,
+        &args.label,
+        args.force,
+    ) {
         Ok(r) => r,
         Err(err) => {
             emit_simple_error(args.json, &format!("Niêm phong USB thất bại: {err}"));
@@ -1331,6 +1460,14 @@ fn print_scan_human(report: &ScanReport) {
 }
 
 fn run_scan(args: ScanArgs) -> u8 {
+    let target_path = match resolve_target_usb_path(args.path) {
+        Ok(p) => p,
+        Err(err) => {
+            emit_simple_error(args.json, &err);
+            return EXIT_ERROR;
+        }
+    };
+
     let verifying_key = match resolve_personal_verifying_key(
         args.verifying_key_hex.as_deref(),
         args.key_dir.as_deref(),
@@ -1342,7 +1479,7 @@ fn run_scan(args: ScanArgs) -> u8 {
         }
     };
 
-    let report = match scan_usb(&args.path, verifying_key.as_deref()) {
+    let report = match scan_usb(&target_path, verifying_key.as_deref()) {
         Ok(r) => r,
         Err(err) => {
             emit_simple_error(args.json, &format!("Quét USB thất bại: {err}"));
@@ -1393,6 +1530,14 @@ fn print_clean_human(report: &CleanReport) {
 }
 
 fn run_clean(args: CleanArgs) -> u8 {
+    let target_path = match resolve_target_usb_path(args.path) {
+        Ok(p) => p,
+        Err(err) => {
+            emit_simple_error(args.json, &err);
+            return EXIT_ERROR;
+        }
+    };
+
     let verifying_key = match resolve_personal_verifying_key(
         args.verifying_key_hex.as_deref(),
         args.key_dir.as_deref(),
@@ -1404,7 +1549,7 @@ fn run_clean(args: CleanArgs) -> u8 {
         }
     };
 
-    let report = match clean_usb(&args.path, verifying_key.as_deref()) {
+    let report = match clean_usb(&target_path, verifying_key.as_deref()) {
         Ok(r) => r,
         Err(err) => {
             emit_simple_error(args.json, &format!("Cách ly mã độc thất bại: {err}"));
@@ -1488,6 +1633,105 @@ fn run_safe_copy(args: SafeCopyArgs) -> u8 {
     EXIT_OK
 }
 
+fn run_quarantine(args: QuarantineArgs) -> u8 {
+    let target_path = match resolve_target_usb_path(args.path) {
+        Ok(p) => p,
+        Err(err) => {
+            emit_simple_error(args.json, &err);
+            return EXIT_ERROR;
+        }
+    };
+
+    let items = match list_quarantine(&target_path) {
+        Ok(list) => list,
+        Err(err) => {
+            emit_simple_error(args.json, &format!("Không thể liệt kê Kho Cách Ly: {err}"));
+            return EXIT_ERROR;
+        }
+    };
+
+    if args.json {
+        let out = QuarantineListOutput {
+            mount_path: target_path.to_string_lossy().into_owned(),
+            count: items.len(),
+            items,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).expect("serialize QuarantineListOutput JSON")
+        );
+    } else {
+        println!(
+            "=== USB An Toàn v{TOOL_VERSION} — Kho Cách Ly (.usbat_quarantine) ==="
+        );
+        println!("  Đường dẫn USB  : {}", target_path.display());
+        println!("  Số tệp cách ly : {}", items.len());
+        if items.is_empty() {
+            println!("  Kho Cách Ly hiện đang trống.");
+        } else {
+            for (idx, item) in items.iter().enumerate() {
+                println!(
+                    "  {:>2}. {} ({})",
+                    idx + 1,
+                    item.quarantine_name,
+                    format_bytes_human(item.size_bytes)
+                );
+                println!(
+                    "      Tên khôi phục dự kiến: {} | Cập nhật: {}",
+                    item.suggested_restore_name, item.modified_utc
+                );
+                println!("      SHA-256: {}", item.sha256);
+            }
+        }
+    }
+
+    EXIT_OK
+}
+
+fn print_restore_human(report: &RestoreReport) {
+    println!("=== USB An Toàn v{TOOL_VERSION} — Khôi phục từ Kho Cách Ly (Restore) ===");
+    println!("  Đường dẫn USB    : {}", report.mount_path);
+    println!("  Tệp cách ly      : {}", report.quarantine_name);
+    println!("  Đã khôi phục về  : {}", report.restored_to);
+    println!("  Chi tiết         : {}", report.detail_vi);
+}
+
+fn run_restore(args: RestoreArgs) -> u8 {
+    let target_path = match resolve_target_usb_path(args.path) {
+        Ok(p) => p,
+        Err(err) => {
+            emit_simple_error(args.json, &err);
+            return EXIT_ERROR;
+        }
+    };
+
+    let report = match restore_from_quarantine(
+        &target_path,
+        &args.quarantine_name,
+        args.dest.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            emit_simple_error(
+                args.json,
+                &format!("Khôi phục từ Kho Cách Ly thất bại: {err}"),
+            );
+            return EXIT_ERROR;
+        }
+    };
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialize RestoreReport JSON")
+        );
+    } else {
+        print_restore_human(&report);
+    }
+
+    EXIT_OK
+}
+
 fn print_selftest_ro_human(report: &HardwareRoTestReport) {
     println!("=== USB An Toàn v{TOOL_VERSION} — Kiểm thử Chống ghi Phần cứng/HĐH (Read-Only Self-Test) ===");
     println!("  Đường dẫn USB  : {}", report.mount_path);
@@ -1503,15 +1747,23 @@ fn print_selftest_ro_human(report: &HardwareRoTestReport) {
 }
 
 fn run_selftest_ro(args: SelftestRoArgs) -> u8 {
-    if !args.path.exists() {
+    let target_path = match resolve_target_usb_path(args.path) {
+        Ok(p) => p,
+        Err(err) => {
+            emit_simple_error(args.json, &err);
+            return EXIT_ERROR;
+        }
+    };
+
+    if !target_path.exists() {
         emit_simple_error(
             args.json,
-            &format!("Đường dẫn '{}' không tồn tại.", args.path.display()),
+            &format!("Đường dẫn '{}' không tồn tại.", target_path.display()),
         );
         return EXIT_ERROR;
     }
 
-    let report = selftest_hardware_ro(&args.path);
+    let report = selftest_hardware_ro(&target_path);
 
     if args.json {
         println!(
@@ -1626,8 +1878,8 @@ mod tests {
     }
 
     #[test]
-    fn clap_parses_all_v31_personal_subcommands_cleanly() {
-        // 1. seal
+    fn clap_parses_all_personal_subcommands_cleanly() {
+        // 1. seal (explicit path)
         let cli = Cli::try_parse_from([
             "usbat-cli",
             "seal",
@@ -1642,7 +1894,7 @@ mod tests {
         .expect("seal parse");
         match cli.command {
             Commands::Seal(s) => {
-                assert_eq!(s.path, PathBuf::from("/mnt/usb"));
+                assert_eq!(s.path, Some(PathBuf::from("/mnt/usb")));
                 assert_eq!(s.label, "MY_USB");
                 assert_eq!(s.key_dir, Some(PathBuf::from("/tmp/keys")));
                 assert!(s.force);
@@ -1651,10 +1903,11 @@ mod tests {
             _ => panic!("expected seal"),
         }
 
-        // seal default label
-        let cli = Cli::try_parse_from(["usbat-cli", "seal", "E:\\"]).expect("seal defaults");
+        // seal default label + omitted optional path
+        let cli = Cli::try_parse_from(["usbat-cli", "seal"]).expect("seal omitted path");
         match cli.command {
             Commands::Seal(s) => {
+                assert!(s.path.is_none());
                 assert_eq!(s.label, "USB_ANTOAN");
                 assert!(!s.force);
                 assert!(!s.json);
@@ -1663,7 +1916,7 @@ mod tests {
             _ => panic!("expected seal"),
         }
 
-        // 2. scan
+        // 2. scan (explicit + omitted path)
         let pub_hex = "bb".repeat(32);
         let cli = Cli::try_parse_from([
             "usbat-cli",
@@ -1678,15 +1931,23 @@ mod tests {
         .expect("scan parse");
         match cli.command {
             Commands::Scan(s) => {
-                assert_eq!(s.path, PathBuf::from("/Volumes/USB"));
+                assert_eq!(s.path, Some(PathBuf::from("/Volumes/USB")));
                 assert_eq!(s.key_dir, Some(PathBuf::from("/tmp/k")));
                 assert_eq!(s.verifying_key_hex.as_deref(), Some(pub_hex.as_str()));
                 assert!(s.json);
             }
             _ => panic!("expected scan"),
         }
+        let cli = Cli::try_parse_from(["usbat-cli", "scan", "--json"]).expect("scan omitted path");
+        match cli.command {
+            Commands::Scan(s) => {
+                assert!(s.path.is_none());
+                assert!(s.json);
+            }
+            _ => panic!("expected scan"),
+        }
 
-        // 3. clean
+        // 3. clean (explicit + omitted path)
         let cli = Cli::try_parse_from([
             "usbat-cli",
             "clean",
@@ -1700,13 +1961,15 @@ mod tests {
         .expect("clean parse");
         match cli.command {
             Commands::Clean(c) => {
-                assert_eq!(c.path, PathBuf::from("/media/user/USB"));
+                assert_eq!(c.path, Some(PathBuf::from("/media/user/USB")));
                 assert_eq!(c.key_dir, Some(PathBuf::from("/tmp/k")));
                 assert_eq!(c.verifying_key_hex.as_deref(), Some(pub_hex.as_str()));
                 assert!(c.json);
             }
             _ => panic!("expected clean"),
         }
+        let cli = Cli::try_parse_from(["usbat-cli", "clean"]).expect("clean omitted path");
+        assert!(matches!(cli.command, Commands::Clean(CleanArgs { path: None, .. })));
 
         // 4. safe-copy (defaults + explicit options)
         let cli = Cli::try_parse_from(["usbat-cli", "safe-copy", "/mnt/usb", "/tmp/clean_out"])
@@ -1764,15 +2027,104 @@ mod tests {
             _ => panic!("expected safe-copy"),
         }
 
-        // 5. selftest-ro
+        // 5. selftest-ro (explicit + omitted path)
         let cli = Cli::try_parse_from(["usbat-cli", "selftest-ro", "/mnt/usb", "--json"])
             .expect("selftest-ro parse");
         match cli.command {
             Commands::SelftestRo(ro) => {
-                assert_eq!(ro.path, PathBuf::from("/mnt/usb"));
+                assert_eq!(ro.path, Some(PathBuf::from("/mnt/usb")));
                 assert!(ro.json);
             }
             _ => panic!("expected selftest-ro"),
+        }
+        let cli = Cli::try_parse_from(["usbat-cli", "selftest-ro"]).expect("selftest-ro omitted");
+        assert!(matches!(
+            cli.command,
+            Commands::SelftestRo(SelftestRoArgs { path: None, .. })
+        ));
+
+        // 6. list-usb
+        let cli = Cli::try_parse_from(["usbat-cli", "list-usb", "--json"]).expect("list-usb parse");
+        assert!(matches!(
+            cli.command,
+            Commands::ListUsb(ListUsbArgs { json: true })
+        ));
+
+        // 7. watch
+        let cli = Cli::try_parse_from([
+            "usbat-cli",
+            "watch",
+            "--interval-ms",
+            "2000",
+            "--once",
+            "--auto-clean",
+            "--json",
+        ])
+        .expect("watch parse");
+        match cli.command {
+            Commands::Watch(w) => {
+                assert_eq!(w.interval_ms, 2000);
+                assert!(w.once);
+                assert!(w.auto_clean);
+                assert!(w.json);
+            }
+            _ => panic!("expected watch"),
+        }
+
+        // 8. quarantine
+        let cli = Cli::try_parse_from(["usbat-cli", "quarantine", "/mnt/usb", "--json"])
+            .expect("quarantine parse");
+        match cli.command {
+            Commands::Quarantine(q) => {
+                assert_eq!(q.path, Some(PathBuf::from("/mnt/usb")));
+                assert!(q.json);
+            }
+            _ => panic!("expected quarantine"),
+        }
+        let cli = Cli::try_parse_from(["usbat-cli", "quarantine"]).expect("quarantine omitted");
+        assert!(matches!(
+            cli.command,
+            Commands::Quarantine(QuarantineArgs { path: None, json: false })
+        ));
+
+        // 9. restore
+        let cli = Cli::try_parse_from([
+            "usbat-cli",
+            "restore",
+            "Doc.pdf.quarantined",
+            "/mnt/usb",
+            "--dest",
+            "Recovered/Doc.pdf",
+            "--json",
+        ])
+        .expect("restore parse");
+        match cli.command {
+            Commands::Restore(r) => {
+                assert_eq!(r.quarantine_name, "Doc.pdf.quarantined");
+                assert_eq!(r.path, Some(PathBuf::from("/mnt/usb")));
+                assert_eq!(r.dest.as_deref(), Some("Recovered/Doc.pdf"));
+                assert!(r.json);
+            }
+            _ => panic!("expected restore"),
+        }
+
+        // 10. ui
+        let cli = Cli::try_parse_from([
+            "usbat-cli",
+            "ui",
+            "--port",
+            "8765",
+            "--no-open",
+            "--smoke-test",
+        ])
+        .expect("ui parse");
+        match cli.command {
+            Commands::Ui(u) => {
+                assert_eq!(u.port, 8765);
+                assert!(u.no_open);
+                assert!(u.smoke_test);
+            }
+            _ => panic!("expected ui"),
         }
     }
 
@@ -1885,7 +2237,7 @@ mod tests {
 
     #[test]
     fn verify_and_scan_exit_codes_match_contract() {
-        assert_eq!(TOOL_VERSION, "3.1.0");
+        assert_eq!(TOOL_VERSION, "3.2.0");
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Pass), 0);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Fail), 2);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Tampered), 3);
@@ -1898,7 +2250,7 @@ mod tests {
     }
 
     #[test]
-    fn personal_cli_lifecycle_seal_scan_clean_safecopy_selftest() {
+    fn personal_cli_lifecycle_seal_scan_clean_quarantine_restore_safecopy_selftest() {
         let usb_dir = tempdir().expect("usb tempdir");
         let key_dir = tempdir().expect("key tempdir");
         let dest_dir = tempdir().expect("dest tempdir");
@@ -1906,9 +2258,12 @@ mod tests {
         fs::write(usb_dir.path().join("BaoCao.txt"), b"Noi dung tai lieu sach")
             .expect("write clean file");
 
+        // 0. list-usb runs cleanly zero-admin
+        assert_eq!(run_list_usb(ListUsbArgs { json: true }), EXIT_OK);
+
         // 1. Seal clean USB
         let seal_code = run_seal(SealArgs {
-            path: usb_dir.path().to_path_buf(),
+            path: Some(usb_dir.path().to_path_buf()),
             label: "USB_PERSONAL".to_string(),
             key_dir: Some(key_dir.path().to_path_buf()),
             force: false,
@@ -1918,7 +2273,7 @@ mod tests {
 
         // 2. Scan clean sealed USB -> 0
         let scan_clean = run_scan(ScanArgs {
-            path: usb_dir.path().to_path_buf(),
+            path: Some(usb_dir.path().to_path_buf()),
             key_dir: Some(key_dir.path().to_path_buf()),
             verifying_key_hex: None,
             json: true,
@@ -1937,7 +2292,7 @@ mod tests {
 
         // 4. Scan detects infection/tampering (exit 2 or 3)
         let scan_bad = run_scan(ScanArgs {
-            path: usb_dir.path().to_path_buf(),
+            path: Some(usb_dir.path().to_path_buf()),
             key_dir: Some(key_dir.path().to_path_buf()),
             verifying_key_hex: None,
             json: true,
@@ -1960,7 +2315,7 @@ mod tests {
 
         // 6. Clean quarantines threats
         let clean_code = run_clean(CleanArgs {
-            path: usb_dir.path().to_path_buf(),
+            path: Some(usb_dir.path().to_path_buf()),
             key_dir: Some(key_dir.path().to_path_buf()),
             verifying_key_hex: None,
             json: true,
@@ -1970,12 +2325,31 @@ mod tests {
         assert!(!usb_dir.path().join("FakeDoc.pdf").exists());
         assert!(usb_dir.path().join("BaoCao.txt").is_file());
 
-        // 7. Selftest-RO runs cleanly on writable dir
+        // 7. Quarantine list & restore round-trip
+        let q_code = run_quarantine(QuarantineArgs {
+            path: Some(usb_dir.path().to_path_buf()),
+            json: true,
+        });
+        assert_eq!(q_code, EXIT_OK);
+        let q_items = list_quarantine(usb_dir.path()).expect("list_quarantine");
+        assert!(q_items.len() >= 2);
+
+        let restore_code = run_restore(RestoreArgs {
+            quarantine_name: q_items[0].quarantine_name.clone(),
+            path: Some(usb_dir.path().to_path_buf()),
+            dest: Some("Restored/item.bin".to_string()),
+            json: true,
+        });
+        assert_eq!(restore_code, EXIT_OK);
+        assert!(usb_dir.path().join("Restored/item.bin").is_file());
+
+        // 8. Selftest-RO runs cleanly on writable dir
         let ro_code = run_selftest_ro(SelftestRoArgs {
-            path: usb_dir.path().to_path_buf(),
+            path: Some(usb_dir.path().to_path_buf()),
             json: true,
         });
         assert_eq!(ro_code, EXIT_OK);
     }
 }
+
 

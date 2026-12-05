@@ -8,12 +8,17 @@ use usbat_core::model::{
 use usbat_core::safety::DriveSafetyVerdict;
 use usbat_core::shield::{ThreatFinding, ThreatKind, ThreatSeverity};
 use usbat_core::vault::{
-    default_personal_key_dir, CleanReport, SafeCopyReport, ScanReport, ScanVerdict, SealReport,
+    default_personal_key_dir, CleanReport, QuarantinedItem, RestoreReport, SafeCopyReport,
+    ScanReport, ScanVerdict, SealReport,
 };
 use usbat_core::TOOL_VERSION;
 
 pub const SECURITY_BOUNDARY_BANNER_VI: &str =
-    "USB AN TOÀN v3.1 (CÁ NHÂN & ĐA HĐH): 1-Chạm Niêm phong Ed25519 + Quét/Cách ly mã độc (.lnk, PE/ELF/Mach-O, BiDi, PDF JS) + Chép An Toàn tự tước Office Macro (exFAT/NTFS) + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
+    "USB AN TOÀN v3.2.0 (CÁ NHÂN & ĐA HĐH): Auto-Guard tự quét khi cắm USB + Niêm phong Ed25519 + Quét sâu (.lnk/.url/.zip/.svg/PE/Office/PDF) + Kho Cách Ly/Khôi phục + Chép An Toàn CDR. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
+
+pub fn format_window_title() -> String {
+    format!("USB An Toàn v{TOOL_VERSION} — Bảo vệ USB Cá nhân & Đa hệ điều hành")
+}
 
 pub fn format_bytes_human(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -362,7 +367,7 @@ pub fn format_provision_result_text(res: &ProvisionResult) -> String {
 }
 
 // ============================================================================
-// v3.1.0 Personal Cross-OS Shield Formatters & Pure Helpers
+// v3.2.0 Personal Cross-OS Shield, Auto-Guard & Quarantine Formatters
 // ============================================================================
 
 pub fn threat_severity_vi(sev: ThreatSeverity) -> &'static str {
@@ -581,6 +586,154 @@ pub fn resolve_personal_verifying_key(
         );
     }
     Ok(None)
+}
+
+/// Detects newly arrived non-system USB drives by comparing current enumerated drives
+/// against previously known uppercase drive letters.
+pub fn detect_newly_arrived_drives(
+    previous_letters: &[char],
+    current_drives: &[(DriveInfo, DriveSafetyVerdict)],
+) -> Vec<DriveInfo> {
+    let mut arrived = Vec::new();
+    let mut seen_new = Vec::new();
+    for (drive, _verdict) in current_drives {
+        if drive.is_system_or_boot || drive.has_pagefile_or_hiber {
+            continue;
+        }
+        let letter = drive.drive_letter.to_ascii_uppercase();
+        let was_known = previous_letters
+            .iter()
+            .any(|p| p.to_ascii_uppercase() == letter);
+        if !was_known && !seen_new.contains(&letter) {
+            seen_new.push(letter);
+            arrived.push(drive.clone());
+        }
+    }
+    arrived
+}
+
+/// Picks the most recently modified item inside `.usbat_quarantine` (deterministic tie-break by name).
+pub fn select_most_recent_quarantined_item(items: &[QuarantinedItem]) -> Option<&QuarantinedItem> {
+    items.iter().max_by(|a, b| {
+        a.modified_utc
+            .cmp(&b.modified_utc)
+            .then_with(|| a.quarantine_name.cmp(&b.quarantine_name))
+    })
+}
+
+/// Formats the contents of `.usbat_quarantine` for log panel and dialog display.
+pub fn format_quarantine_list_text(mount_path: &str, items: &[QuarantinedItem]) -> String {
+    const MAX_DISPLAY_ITEMS: usize = 12;
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "=== KHO CÁCH LY (.usbat_quarantine) — {mount_path} ==="
+    ));
+    if items.is_empty() {
+        lines.push(
+            "Hiện không có tệp nào trong Kho Cách Ly (.usbat_quarantine).".to_string(),
+        );
+        return lines.join("\r\n");
+    }
+
+    lines.push(format!("Tổng số tệp đang cách ly: {} tệp", items.len()));
+    for (idx, item) in items.iter().take(MAX_DISPLAY_ITEMS).enumerate() {
+        let hash_preview = if item.sha256.len() > 16 {
+            format!("{}...", &item.sha256[..16])
+        } else if item.sha256.is_empty() {
+            "N/A".to_string()
+        } else {
+            item.sha256.clone()
+        };
+        lines.push(format!(
+            "  {}. {} -> đề xuất: {}",
+            idx + 1,
+            item.quarantine_name,
+            item.suggested_restore_name
+        ));
+        lines.push(format!(
+            "     Kích thước: {} | Thời điểm UTC: {} | SHA-256: {}",
+            format_bytes_human(item.size_bytes),
+            item.modified_utc,
+            hash_preview
+        ));
+    }
+    if items.len() > MAX_DISPLAY_ITEMS {
+        lines.push(format!(
+            "  ... và còn {} tệp khác trong .usbat_quarantine.",
+            items.len() - MAX_DISPLAY_ITEMS
+        ));
+    }
+    lines.join("\r\n")
+}
+
+/// Formats the confirmation prompt shown before safely restoring the most recent quarantined item.
+pub fn format_quarantine_restore_prompt(
+    mount_path: &str,
+    items: &[QuarantinedItem],
+    target: &QuarantinedItem,
+) -> String {
+    let list_text = format_quarantine_list_text(mount_path, items);
+    format!(
+        "{list_text}\r\n\r\nTệp cách ly gần nhất: {}\r\nĐề xuất khôi phục về: {}\r\n\r\nLƯU Ý AN TOÀN: Chỉ khôi phục tệp nếu bạn chắc chắn đó là tệp sạch bị cách ly nhầm.\r\nHệ thống sẽ tự đổi tên nếu trùng tệp sẵn có (không ghi đè).\r\nBạn có muốn nhấn YES để khôi phục tệp gần nhất này không?",
+        target.quarantine_name, target.suggested_restore_name
+    )
+}
+
+/// Formats a Quarantine RestoreReport for log panel and completion popup.
+pub fn format_restore_report_text(report: &RestoreReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "=== KHÔI PHỤC TỪ KHO CÁCH LY THÀNH CÔNG ({}) ===",
+        report.mount_path
+    ));
+    lines.push(format!("Tệp cách ly      : {}", report.quarantine_name));
+    lines.push(format!("Đã khôi phục về  : {}", report.restored_to));
+    lines.push(format!("Chi tiết         : {}", report.detail_vi));
+    lines.push(
+        "Lưu ý an toàn    : Hãy chạy \"Quét & Diệt Virus\" hoặc \"Niêm phong (Seal)\" lại nếu cần cập nhật hồ sơ niêm phong.".to_string(),
+    );
+    lines.join("\r\n")
+}
+
+/// Formats a CoreError returned by quarantine listing or restore operations.
+pub fn format_quarantine_error_text(action_vi: &str, err: &CoreError) -> String {
+    format!(
+        "Không thể {action_vi} [{}]: {}\r\nHướng dẫn khắc phục: {}",
+        err.code.as_str(),
+        err.message_vi,
+        err.remediation_vi
+    )
+}
+
+/// Formats the live log entry when Auto-Guard detects a newly plugged-in USB drive.
+pub fn format_auto_guard_arrival_log(drive: &DriveInfo) -> String {
+    format!(
+        "[AUTO-GUARD] Phát hiện USB mới cắm vào: {} — Tự động quét chỉ-đọc (không ghi/sửa USB)...",
+        drive.display_summary()
+    )
+}
+
+/// Formats the Auto-Guard plug-in scan notification `(title, body)`.
+pub fn format_auto_guard_notification(report: &ScanReport) -> (String, String) {
+    let details = format_scan_report_text(report);
+    if report.verdict == ScanVerdict::Clean {
+        let title = format!("USB An Toàn v{TOOL_VERSION} — Auto-Guard: USB Sạch (CLEAN)");
+        let body = format!(
+            "[AUTO-GUARD] USB {} đã được tự động quét chỉ-đọc ({} tệp) — KẾT QUẢ: SẠCH (CLEAN).\r\n{}",
+            report.mount_path, report.total_files_scanned, report.summary_vi
+        );
+        (title, body)
+    } else {
+        let title = format!(
+            "USB An Toàn v{TOOL_VERSION} — CẢNH BÁO AUTO-GUARD ({})",
+            scan_verdict_vi(report.verdict)
+        );
+        let body = format!(
+            "AUTO-GUARD PHÁT HIỆN MỐI ĐE DỌA / DẤU HIỆU XÂM PHẠM NGAY KHI CẮM USB!\r\nKhông mở trực tiếp tệp lạ trên USB trước khi xử lý.\r\n\r\n{details}\r\n\r\nBạn có muốn nhấn YES để thực hiện \"Cách ly mã độc (Clean)\" ngay bây giờ không?"
+        );
+        (title, body)
+    }
 }
 
 #[cfg(test)]
@@ -898,6 +1051,168 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn window_title_and_banner_reference_v320() {
+        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.2.0"));
+        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Auto-Guard"));
+        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Kho Cách Ly"));
+        let title = format_window_title();
+        assert_eq!(
+            title,
+            format!("USB An Toàn v{TOOL_VERSION} — Bảo vệ USB Cá nhân & Đa hệ điều hành")
+        );
+    }
+
+    #[test]
+    fn detect_newly_arrived_drives_filters_known_and_system_drives() {
+        let existing_e = sample_drive();
+
+        let mut new_f = sample_drive();
+        new_f.drive_letter = 'f';
+        new_f.model = "Kingston DataTraveler".to_string();
+
+        let mut sys_c = sample_drive();
+        sys_c.drive_letter = 'C';
+        sys_c.is_system_or_boot = true;
+
+        let mut hiber_d = sample_drive();
+        hiber_d.drive_letter = 'D';
+        hiber_d.has_pagefile_or_hiber = true;
+
+        let current = vec![
+            (sys_c, DriveSafetyVerdict::Blocked { reasons: vec!["System".into()] }),
+            (hiber_d, DriveSafetyVerdict::Blocked { reasons: vec!["Pagefile".into()] }),
+            (existing_e, DriveSafetyVerdict::Allowed { warnings: vec![] }),
+            (new_f.clone(), DriveSafetyVerdict::Allowed { warnings: vec![] }),
+            (new_f, DriveSafetyVerdict::Allowed { warnings: vec![] }),
+        ];
+
+        let arrived = detect_newly_arrived_drives(&['E'], &current);
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(arrived[0].drive_letter, 'f');
+        assert_eq!(arrived[0].model, "Kingston DataTraveler");
+
+        // Once F is known (even uppercase), it is no longer reported as newly arrived.
+        assert!(detect_newly_arrived_drives(&['E', 'F'], &current).is_empty());
+    }
+
+    #[test]
+    fn quarantine_listing_selection_and_restore_prompt_format_cleanly() {
+        let empty_txt = format_quarantine_list_text("E:\\", &[]);
+        assert!(empty_txt.contains("KHO CÁCH LY (.usbat_quarantine) — E:\\"));
+        assert!(empty_txt.contains("Hiện không có tệp nào"));
+        assert!(select_most_recent_quarantined_item(&[]).is_none());
+
+        let items = vec![
+            QuarantinedItem {
+                quarantine_name: "20261205_090000_aaa_OldDoc.lnk.quarantined".to_string(),
+                suggested_restore_name: "OldDoc.lnk".to_string(),
+                size_bytes: 2048,
+                sha256: "11".repeat(32),
+                modified_utc: "2026-12-05T09:00:00Z".to_string(),
+            },
+            QuarantinedItem {
+                quarantine_name: "20261205_113000_bbb_BaoCao.pdf.quarantined".to_string(),
+                suggested_restore_name: "BaoCao.pdf".to_string(),
+                size_bytes: 1_572_864,
+                sha256: "ab".repeat(32),
+                modified_utc: "2026-12-05T11:30:00Z".to_string(),
+            },
+        ];
+
+        let most_recent = select_most_recent_quarantined_item(&items).expect("has item");
+        assert_eq!(most_recent.suggested_restore_name, "BaoCao.pdf");
+
+        let list_txt = format_quarantine_list_text("E:\\", &items);
+        assert!(list_txt.contains("Tổng số tệp đang cách ly: 2 tệp"));
+        assert!(list_txt.contains("20261205_113000_bbb_BaoCao.pdf.quarantined -> đề xuất: BaoCao.pdf"));
+        assert!(list_txt.contains("1.5 MiB"));
+        assert!(list_txt.contains("abababababababab..."));
+
+        let prompt = format_quarantine_restore_prompt("E:\\", &items, most_recent);
+        assert!(prompt.contains("Tệp cách ly gần nhất: 20261205_113000_bbb_BaoCao.pdf.quarantined"));
+        assert!(prompt.contains("Đề xuất khôi phục về: BaoCao.pdf"));
+        assert!(prompt.contains("không ghi đè"));
+    }
+
+    #[test]
+    fn restore_report_and_quarantine_error_format_cleanly() {
+        let report = RestoreReport {
+            mount_path: "E:\\".to_string(),
+            quarantine_name: "20261205_113000_bbb_BaoCao.pdf.quarantined".to_string(),
+            restored_to: "BaoCao.pdf".to_string(),
+            detail_vi: "Đã khôi phục an toàn về gốc USB.".to_string(),
+        };
+        let txt = format_restore_report_text(&report);
+        assert!(txt.contains("KHÔI PHỤC TỪ KHO CÁCH LY THÀNH CÔNG (E:\\)"));
+        assert!(txt.contains("20261205_113000_bbb_BaoCao.pdf.quarantined"));
+        assert!(txt.contains("BaoCao.pdf"));
+        assert!(txt.contains("Đã khôi phục an toàn về gốc USB."));
+
+        let err = CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            "Tên tệp cách ly chứa ký tự điều hướng đường dẫn không hợp lệ.",
+            "Chỉ chọn tên tệp nằm trực tiếp trong .usbat_quarantine.",
+        );
+        let err_txt = format_quarantine_error_text("khôi phục từ Kho Cách Ly", &err);
+        assert!(err_txt.contains("ERR-02"));
+        assert!(err_txt.contains("khôi phục từ Kho Cách Ly"));
+        assert!(err_txt.contains("Hướng dẫn khắc phục"));
+    }
+
+    #[test]
+    fn auto_guard_arrival_and_notifications_cover_clean_and_threat_verdicts() {
+        let drive = sample_drive();
+        let arrival = format_auto_guard_arrival_log(&drive);
+        assert!(arrival.contains("[AUTO-GUARD]"));
+        assert!(arrival.contains("SanDisk Ultra USB 3.0"));
+        assert!(arrival.contains("chỉ-đọc"));
+
+        let clean = ScanReport {
+            mount_path: "E:\\".to_string(),
+            verdict: ScanVerdict::Clean,
+            scanned_at_utc: "2026-12-05T12:15:00Z".to_string(),
+            tool_version: TOOL_VERSION.to_string(),
+            total_files_scanned: 6,
+            manifest_present: true,
+            manifest_signature_valid: Some(true),
+            findings: vec![],
+            summary_vi: "Không phát hiện mã độc.".to_string(),
+        };
+        let (clean_title, clean_body) = format_auto_guard_notification(&clean);
+        assert!(clean_title.contains(&format!("USB An Toàn v{TOOL_VERSION}")));
+        assert!(clean_title.contains("Auto-Guard"));
+        assert!(clean_body.contains("SẠCH (CLEAN)"));
+        assert!(clean_body.contains("6 tệp"));
+
+        let tampered = ScanReport {
+            mount_path: "F:\\".to_string(),
+            verdict: ScanVerdict::Tampered,
+            scanned_at_utc: "2026-12-05T12:20:00Z".to_string(),
+            tool_version: TOOL_VERSION.to_string(),
+            total_files_scanned: 9,
+            manifest_present: true,
+            manifest_signature_valid: Some(false),
+            findings: vec![ThreatFinding {
+                relative_path: "Invoice.url".to_string(),
+                kind: ThreatKind::MaliciousShortcutLnk,
+                severity: ThreatSeverity::Critical,
+                detail_vi: "Phát hiện đường dẫn UNC/NTLM rò rỉ trong tệp .url.".to_string(),
+                detected_magic: None,
+                quarantine_recommended: true,
+                disarmable_ooxml: false,
+            }],
+            summary_vi: "Phát hiện giả mạo và liên kết UNC độc hại.".to_string(),
+        };
+        let (warn_title, warn_body) = format_auto_guard_notification(&tampered);
+        assert!(warn_title.contains("CẢNH BÁO AUTO-GUARD"));
+        assert!(warn_title.contains("TAMPERED"));
+        assert!(warn_body.contains("AUTO-GUARD PHÁT HIỆN MỐI ĐE DỌA"));
+        assert!(warn_body.contains("Invoice.url"));
+        assert!(warn_body.contains("Cách ly mã độc (Clean)"));
     }
 }
 

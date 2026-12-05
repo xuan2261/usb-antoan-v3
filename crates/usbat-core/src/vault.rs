@@ -1,6 +1,6 @@
 //! Cross-OS Personal USB Vault: Ed25519 Full-Tree Seal, Malware + Tamper Scan,
-//! Non-Executable Quarantine & Unhide Clean, Safe-Copy CDR, and Hardware-RO Self-Test
-//! for **USB An Toàn v3.1.0**.
+//! Non-Executable Quarantine & Safe Restore, Unhide Clean, Safe-Copy CDR,
+//! and Hardware-RO Self-Test for **USB An Toàn v3.2.0**.
 //!
 //! Works across Windows, Linux, and macOS on any filesystem (`exFAT`, `NTFS`, `FAT32`, `APFS`, `ext4`)
 //! with zero admin privileges required.
@@ -11,12 +11,13 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{generate_ed25519_keypair, sha256_hex};
+use crate::model::{CoreError, ErrorCode, StageId};
 use crate::shield::{
     clean_ooxml_filename, disarm_ooxml_bytes, inspect_file_bytes, is_bidi_control_char,
     is_ooxml_extension, ThreatFinding, ThreatKind, ThreatSeverity,
@@ -157,9 +158,32 @@ pub struct HardwareRoTestReport {
     pub detail_vi: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinedItem {
+    pub quarantine_name: String,        // Single filename inside .usbat_quarantine
+    pub suggested_restore_name: String, // Original filename without ".quarantined" suffix
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub modified_utc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreReport {
+    pub mount_path: String,
+    pub quarantine_name: String,
+    pub restored_to: String, // Relative path restored on USB
+    pub detail_vi: String,
+}
+
+/// Maximum directory recursion depth when scanning root `$RECYCLE.BIN` / `RECYCLER` worm traps.
+const RECYCLE_TRAP_MAX_DEPTH: usize = 3;
+/// Maximum total entries inspected inside root `$RECYCLE.BIN` / `RECYCLER` worm traps.
+const RECYCLE_TRAP_MAX_ENTRIES: usize = 200;
+
 const SKIPPED_ROOT_DIRS: &[&str] = &[
     QUARANTINE_DIR_NAME,
     "$recycle.bin",
+    "recycler",
     "system volume information",
     ".spotlight-v100",
     ".trashes",
@@ -617,6 +641,10 @@ pub fn scan_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<Sc
         }
     }
 
+    // Bounded worm-trap inspection inside root `$RECYCLE.BIN` / `RECYCLER`
+    // (never sealed into manifest; flags only executable/shortcut/script worm payloads)
+    scan_recycle_worm_trap(mount_path, &mut findings);
+
     let verdict = compute_scan_verdict(&findings);
     let summary_vi = match verdict {
         ScanVerdict::Clean => format!(
@@ -651,6 +679,110 @@ pub fn scan_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<Sc
         findings,
         summary_vi,
     })
+}
+
+fn scan_recycle_worm_trap(mount_path: &Path, findings: &mut Vec<ThreatFinding>) {
+    let Ok(root_entries) = fs::read_dir(mount_path) else {
+        return;
+    };
+
+    let mut visited = 0usize;
+    for entry_res in root_entries {
+        if visited >= RECYCLE_TRAP_MAX_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        if !dir_name.eq_ignore_ascii_case("$recycle.bin")
+            && !dir_name.eq_ignore_ascii_case("recycler")
+        {
+            continue;
+        }
+
+        scan_recycle_dir_recursive(
+            mount_path,
+            &entry.path(),
+            1,
+            &mut visited,
+            findings,
+        );
+    }
+}
+
+fn scan_recycle_dir_recursive(
+    mount_root: &Path,
+    current: &Path,
+    depth: usize,
+    visited: &mut usize,
+    findings: &mut Vec<ThreatFinding>,
+) {
+    if depth > RECYCLE_TRAP_MAX_DEPTH || *visited >= RECYCLE_TRAP_MAX_ENTRIES {
+        return;
+    }
+
+    // ACL-hardened `$RECYCLE.BIN` on Windows intentionally denies read access — tolerate silently.
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+
+    for entry_res in entries {
+        if *visited >= RECYCLE_TRAP_MAX_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+
+        *visited += 1;
+        let path = entry.path();
+        if ft.is_dir() {
+            if depth < RECYCLE_TRAP_MAX_DEPTH {
+                scan_recycle_dir_recursive(mount_root, &path, depth + 1, visited, findings);
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+
+        let Ok(rel_path) = path.strip_prefix(mount_root) else {
+            continue;
+        };
+        let rel_norm = path_to_forward_slash(rel_path);
+        let Ok(header) = read_header_bytes(&path, HEADER_SNIFF_BYTES) else {
+            continue;
+        };
+
+        for mut f in inspect_file_bytes(&rel_norm, &header) {
+            if matches!(
+                f.kind,
+                ThreatKind::ExecutableBinary
+                    | ThreatKind::MaliciousShortcutLnk
+                    | ThreatKind::DangerousScript
+                    | ThreatKind::BidiFilenameSpoof
+                    | ThreatKind::DoubleExtensionSpoof
+            ) {
+                f.quarantine_recommended = true;
+                f.detail_vi = format!("[Bẫy mã độc thùng rác USB] {}", f.detail_vi);
+                findings.push(f);
+            }
+        }
+    }
 }
 
 fn compute_scan_verdict(findings: &[ThreatFinding]) -> ScanVerdict {
@@ -692,7 +824,7 @@ fn compute_scan_verdict(findings: &[ThreatFinding]) -> ScanVerdict {
     ScanVerdict::Suspicious
 }
 
-/// Quarantine all threats (`quarantine_recommended == true`) into `<mount>/.usbat_quarantine/<ts>/`
+/// Quarantine all threats (`quarantine_recommended == true`) into `<mount>/.usbat_quarantine/`
 /// with original extension stripped and execute bits removed, unhide worm-hidden user folders/files,
 /// and re-scan the USB.
 pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<CleanReport, String> {
@@ -715,12 +847,19 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
 
     if !to_quarantine.is_empty() {
         let ts = Utc::now().format("%Y%m%d_%H%M%S").to_string();
-        let batch_rel = format!("{}/{}", QUARANTINE_DIR_NAME, ts);
-        let batch_dir = mount_path.join(QUARANTINE_DIR_NAME).join(&ts);
-        fs::create_dir_all(&batch_dir).map_err(|e| {
+        let quarantine_dir = mount_path.join(QUARANTINE_DIR_NAME);
+        if let Ok(meta) = fs::symlink_metadata(&quarantine_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Thư mục cách ly '{}' là liên kết tượng trưng (symlink) không hợp lệ — từ chối ghi.",
+                    quarantine_dir.display()
+                ));
+            }
+        }
+        fs::create_dir_all(&quarantine_dir).map_err(|e| {
             format!(
                 "Không thể tạo thư mục cách ly '{}': {}",
-                batch_dir.display(),
+                quarantine_dir.display(),
                 e
             )
         })?;
@@ -739,8 +878,9 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
                 }
             };
 
-            if !src_path.exists() {
-                continue;
+            match fs::symlink_metadata(&src_path) {
+                Ok(m) if m.file_type().is_file() && !m.file_type().is_symlink() => {}
+                _ => continue,
             }
 
             let hash_prefix = match hash_file_streaming(&src_path) {
@@ -748,13 +888,16 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
                 Err(_) => "000000000000".to_string(),
             };
             let base_sanitized = sanitize_quarantine_stem(&rel_path);
-            let mut candidate_name = format!("{}_{}.quarantined", hash_prefix, base_sanitized);
-            let mut dest_path = batch_dir.join(&candidate_name);
+            let mut candidate_name =
+                format!("{}_{}_{}.quarantined", ts, hash_prefix, base_sanitized);
+            let mut dest_path = quarantine_dir.join(&candidate_name);
             let mut suffix = 1usize;
-            while dest_path.exists() {
-                candidate_name =
-                    format!("{}_{}_{}.quarantined", hash_prefix, base_sanitized, suffix);
-                dest_path = batch_dir.join(&candidate_name);
+            while fs::symlink_metadata(&dest_path).is_ok() {
+                candidate_name = format!(
+                    "{}_{}_{}_{}.quarantined",
+                    ts, hash_prefix, base_sanitized, suffix
+                );
+                dest_path = quarantine_dir.join(&candidate_name);
                 suffix += 1;
             }
 
@@ -781,7 +924,7 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
             actions.push(CleanAction {
                 original_path: rel_path,
                 action: "QUARANTINED".to_string(),
-                destination: Some(format!("{}/{}", batch_rel, candidate_name)),
+                destination: Some(format!("{}/{}", QUARANTINE_DIR_NAME, candidate_name)),
                 detail_vi: "Đã cách ly tệp nguy hiểm, tước đuôi gốc và thu hồi quyền thực thi."
                     .to_string(),
             });
@@ -835,6 +978,563 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
         post_scan_verdict: post_scan.verdict,
         summary_vi,
     })
+}
+
+/// List all files inside `<mount_path>/.usbat_quarantine` (non-recursive, skipping symlinks).
+pub fn list_quarantine(mount_path: &Path) -> Result<Vec<QuarantinedItem>, CoreError> {
+    ensure_mount_dir(mount_path).map_err(|msg| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            msg,
+            "Kiểm tra lại đường dẫn gắn kết ổ USB trước khi xem kho cách ly.",
+        )
+    })?;
+
+    let q_dir = mount_path.join(QUARANTINE_DIR_NAME);
+    let q_meta = match fs::symlink_metadata(&q_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(CoreError::new(
+                ErrorCode::Err10ProvisionIoFailed,
+                StageId::ProvisionStructure,
+                format!("Không thể truy cập thư mục cách ly '{}': {}", q_dir.display(), e),
+                "Kiểm tra quyền đọc và tình trạng kết nối của ổ USB.",
+            ))
+        }
+    };
+
+    if q_meta.file_type().is_symlink() {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            "Thư mục .usbat_quarantine là liên kết tượng trưng (symlink) không hợp lệ — từ chối duyệt.",
+            "Xóa liên kết tượng trưng giả mạo .usbat_quarantine trên USB.",
+        ));
+    }
+    if !q_meta.is_dir() {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            "Đường dẫn .usbat_quarantine không phải là thư mục hợp lệ.",
+            "Kiểm tra lại cấu trúc thư mục gốc của USB.",
+        ));
+    }
+
+    let entries = fs::read_dir(&q_dir).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Err10ProvisionIoFailed,
+            StageId::ProvisionStructure,
+            format!("Không thể liệt kê kho cách ly '{}': {}", q_dir.display(), e),
+            "Kiểm tra quyền đọc thư mục .usbat_quarantine trên USB.",
+        )
+    })?;
+
+    let mut items = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            CoreError::new(
+                ErrorCode::Err10ProvisionIoFailed,
+                StageId::ProvisionStructure,
+                format!("Lỗi đọc mục trong kho cách ly: {}", e),
+                "Thử quét lại ổ USB.",
+            )
+        })?;
+
+        let ft = entry.file_type().map_err(|e| {
+            CoreError::new(
+                ErrorCode::Err10ProvisionIoFailed,
+                StageId::ProvisionStructure,
+                format!("Lỗi đọc loại tệp trong kho cách ly: {}", e),
+                "Thử quét lại ổ USB.",
+            )
+        })?;
+
+        // Strictly non-recursive and never follow symlinks
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+
+        let quarantine_name = entry.file_name().to_string_lossy().into_owned();
+        if quarantine_name.is_empty() || quarantine_name.contains('\0') {
+            continue;
+        }
+
+        let abs_path = entry.path();
+        let (sha256, size_bytes) = hash_file_streaming(&abs_path).map_err(|msg| {
+            CoreError::new(
+                ErrorCode::Err10ProvisionIoFailed,
+                StageId::ProvisionStructure,
+                msg,
+                "Kiểm tra ổ USB có bị rút đột ngột hay lỗi đọc tệp không.",
+            )
+        })?;
+
+        let modified_utc = fs::symlink_metadata(&abs_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(|st| DateTime::<Utc>::from(st).to_rfc3339_opts(SecondsFormat::Secs, true))
+            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
+
+        items.push(QuarantinedItem {
+            suggested_restore_name: derive_suggested_restore_name(&quarantine_name),
+            quarantine_name,
+            size_bytes,
+            sha256,
+            modified_utc,
+        });
+    }
+
+    items.sort_by(|a, b| {
+        b.modified_utc
+            .cmp(&a.modified_utc)
+            .then_with(|| a.quarantine_name.cmp(&b.quarantine_name))
+    });
+
+    Ok(items)
+}
+
+/// Safely restore a single quarantined file back to `<mount_path>/<dest_rel>` (defaulting to
+/// `suggested_restore_name` at USB root or under `dest_rel`). Strictly rejects path traversal,
+/// absolute paths, symlinks, and attempts to restore into `.usbat_quarantine`. Never overwrites
+/// an existing file (appends `_restored_<n>` if collision occurs).
+pub fn restore_from_quarantine(
+    mount_path: &Path,
+    quarantine_name: &str,
+    dest_rel: Option<&str>,
+) -> Result<RestoreReport, CoreError> {
+    ensure_mount_dir(mount_path).map_err(|msg| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            msg,
+            "Kiểm tra lại đường dẫn gắn kết ổ USB trước khi khôi phục.",
+        )
+    })?;
+
+    validate_single_quarantine_name(quarantine_name)?;
+
+    let q_dir = mount_path.join(QUARANTINE_DIR_NAME);
+    let q_meta = fs::symlink_metadata(&q_dir).map_err(|_| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            "Kho cách ly .usbat_quarantine không tồn tại trên USB này.",
+            "Chạy `list-quarantine` để kiểm tra danh sách tệp đang bị cách ly.",
+        )
+    })?;
+    if q_meta.file_type().is_symlink() || !q_meta.is_dir() {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            "Thư mục .usbat_quarantine là liên kết tượng trưng (symlink) hoặc không hợp lệ — từ chối khôi phục.",
+            "Kiểm tra lại ổ USB để phòng tránh tấn công symlink.",
+        ));
+    }
+
+    let src_path = q_dir.join(quarantine_name);
+    let src_meta = fs::symlink_metadata(&src_path).map_err(|_| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!(
+                "Không tìm thấy tệp '{}' trong kho cách ly .usbat_quarantine.",
+                quarantine_name
+            ),
+            "Dùng lệnh `quarantine` để xem chính xác tên tệp trong kho cách ly.",
+        )
+    })?;
+    if src_meta.file_type().is_symlink() {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!(
+                "Từ chối khôi phục '{}': mục trong kho cách ly là liên kết tượng trưng (symlink)!",
+                quarantine_name
+            ),
+            "Không khôi phục symlink để tránh thoát khỏi thư mục USB.",
+        ));
+    }
+    if !src_meta.is_file() {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!(
+                "Mục '{}' trong kho cách ly không phải tệp thông thường.",
+                quarantine_name
+            ),
+            "Chỉ hỗ trợ khôi phục tệp đơn trong .usbat_quarantine.",
+        ));
+    }
+
+    let raw_target = match dest_rel {
+        Some(rel) => rel.to_string(),
+        None => derive_suggested_restore_name(quarantine_name),
+    };
+    let clean_dest_rel = validate_restore_dest_rel(&raw_target)?;
+
+    // Verify no symlink exists along any existing ancestor directory under mount_path
+    let dest_segments: Vec<&str> = clean_dest_rel.split('/').collect();
+    let mut cur_dir = mount_path.to_path_buf();
+    for seg in &dest_segments[..dest_segments.len().saturating_sub(1)] {
+        cur_dir.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::new(
+                    ErrorCode::Err02InvalidInput,
+                    StageId::InputValidation,
+                    format!(
+                        "Từ chối khôi phục: thư mục đích trung gian '{}' là symlink!",
+                        cur_dir.display()
+                    ),
+                    "Chọn đường dẫn khôi phục khác không đi qua symlink.",
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(CoreError::new(
+                    ErrorCode::Err02InvalidInput,
+                    StageId::InputValidation,
+                    format!(
+                        "Không thể tạo thư mục đích '{}': đã tồn tại tệp trùng tên.",
+                        cur_dir.display()
+                    ),
+                    "Chọn đường dẫn đích khác trên USB.",
+                ));
+            }
+        }
+    }
+
+    // Check exact requested target for symlink before collision resolution
+    let initial_dest_abs = safe_join_under(mount_path, &clean_dest_rel).map_err(|msg| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            msg,
+            "Chọn đường dẫn khôi phục tương đối hợp lệ bên trong ổ USB.",
+        )
+    })?;
+    if let Ok(existing_meta) = fs::symlink_metadata(&initial_dest_abs) {
+        if existing_meta.file_type().is_symlink() {
+            return Err(CoreError::new(
+                ErrorCode::Err02InvalidInput,
+                StageId::InputValidation,
+                format!(
+                    "Từ chối khôi phục: vị trí đích '{}' là liên kết tượng trưng (symlink)!",
+                    clean_dest_rel
+                ),
+                "Xóa symlink tại đích hoặc chọn tên khôi phục khác.",
+            ));
+        }
+    }
+
+    // Resolve collisions without ever overwriting an existing file (appending `_restored_<n>`)
+    let mut final_dest_rel = clean_dest_rel.clone();
+    let mut final_dest_abs = initial_dest_abs;
+    let mut counter = 1usize;
+    while let Ok(meta) = fs::symlink_metadata(&final_dest_abs) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::new(
+                ErrorCode::Err02InvalidInput,
+                StageId::InputValidation,
+                format!(
+                    "Phát hiện liên kết tượng trưng (symlink) tại đường dẫn đích '{}'.",
+                    final_dest_rel
+                ),
+                "Chọn tên tệp khôi phục khác an toàn hơn.",
+            ));
+        }
+        final_dest_rel = append_restored_suffix(&clean_dest_rel, counter);
+        final_dest_abs = safe_join_under(mount_path, &final_dest_rel).map_err(|msg| {
+            CoreError::new(
+                ErrorCode::Err02InvalidInput,
+                StageId::InputValidation,
+                msg,
+                "Chọn tên tệp khôi phục khác.",
+            )
+        })?;
+        counter += 1;
+        if counter > 10_000 {
+            return Err(CoreError::new(
+                ErrorCode::Err10ProvisionIoFailed,
+                StageId::ProvisionStructure,
+                "Quá nhiều tệp trùng tên tại đích khi khôi phục từ kho cách ly.",
+                "Dọn bớt tệp trùng tên hoặc chỉ định --dest khác.",
+            ));
+        }
+    }
+
+    if let Some(parent) = final_dest_abs.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            CoreError::new(
+                ErrorCode::Err10ProvisionIoFailed,
+                StageId::ProvisionStructure,
+                format!(
+                    "Không thể tạo thư mục đích '{}': {}",
+                    parent.display(),
+                    e
+                ),
+                "Kiểm tra ổ USB có đang ở chế độ chỉ đọc (Read-Only) hay đầy dung lượng không.",
+            )
+        })?;
+    }
+
+    // Verify canonical parent still resides inside canonical mount_path
+    if let (Ok(canon_mount), Some(parent)) = (fs::canonicalize(mount_path), final_dest_abs.parent()) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            if canon_parent != canon_mount && !canon_parent.starts_with(&canon_mount) {
+                return Err(CoreError::new(
+                    ErrorCode::Err02InvalidInput,
+                    StageId::InputValidation,
+                    "Đường dẫn khôi phục sau chuẩn hóa thoát ra ngoài thư mục USB — đã chặn!",
+                    "Chỉ được phép khôi phục tệp về bên trong ổ USB hiện tại.",
+                ));
+            }
+        }
+    }
+
+    // Atomic no-overwrite creation (`create_new(true)` uses O_CREAT|O_EXCL / CREATE_NEW)
+    let mut reader = File::open(&src_path).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Err10ProvisionIoFailed,
+            StageId::ProvisionStructure,
+            format!("Không thể mở tệp cách ly '{}': {}", src_path.display(), e),
+            "Kiểm tra quyền đọc tệp trong .usbat_quarantine.",
+        )
+    })?;
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        open_opts.mode(0o644);
+    }
+
+    let mut writer = open_opts.open(&final_dest_abs).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Err10ProvisionIoFailed,
+            StageId::ProvisionStructure,
+            format!(
+                "Không thể tạo tệp khôi phục '{}' (không cho phép ghi đè): {}",
+                final_dest_abs.display(),
+                e
+            ),
+            "Kiểm tra ổ USB có bật chống ghi hoặc trùng tên đồng thời không.",
+        )
+    })?;
+
+    if let Err(e) = io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all()) {
+        drop(writer);
+        let _ = fs::remove_file(&final_dest_abs);
+        return Err(CoreError::new(
+            ErrorCode::Err10ProvisionIoFailed,
+            StageId::ProvisionStructure,
+            format!("Lỗi ghi dữ liệu khôi phục sang '{}': {}", final_dest_rel, e),
+            "Kiểm tra dung lượng trống và kết nối USB rồi thử lại.",
+        ));
+    }
+    drop(writer);
+    drop(reader);
+
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&final_dest_abs, fs::Permissions::from_mode(0o644));
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = clear_windows_hidden_system_readonly(&src_path);
+    }
+
+    fs::remove_file(&src_path).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Err10ProvisionIoFailed,
+            StageId::ProvisionStructure,
+            format!(
+                "Đã sao chép sang '{}' nhưng không thể xóa bản gốc trong kho cách ly: {}",
+                final_dest_rel, e
+            ),
+            "Kiểm tra quyền xóa tệp trong thư mục .usbat_quarantine.",
+        )
+    })?;
+
+    let detail_vi = format!(
+        "Đã khôi phục an toàn '{}' từ kho cách ly về '{}' (không ghi đè, không cấp quyền thực thi).",
+        quarantine_name, final_dest_rel
+    );
+
+    Ok(RestoreReport {
+        mount_path: mount_path.display().to_string(),
+        quarantine_name: quarantine_name.to_string(),
+        restored_to: final_dest_rel,
+        detail_vi,
+    })
+}
+
+fn derive_suggested_restore_name(quarantine_name: &str) -> String {
+    let suffix_len = ".quarantined".len();
+    let stripped = if quarantine_name.len() > suffix_len
+        && quarantine_name.as_bytes()[quarantine_name.len() - suffix_len..]
+            .eq_ignore_ascii_case(b".quarantined")
+    {
+        &quarantine_name[..quarantine_name.len() - suffix_len]
+    } else {
+        quarantine_name
+    };
+
+    let sanitized: String = stripped
+        .chars()
+        .filter(|&c| !is_bidi_control_char(c) && !matches!(c, '/' | '\\' | '\0' | ':'))
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.eq_ignore_ascii_case(QUARANTINE_DIR_NAME)
+    {
+        "restored_file".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn validate_single_quarantine_name(name: &str) -> Result<(), CoreError> {
+    if name.trim().is_empty()
+        || name != name.trim()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains(':')
+        || name.chars().any(is_bidi_control_char)
+    {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!(
+                "Tên tệp cách ly '{}' không hợp lệ (chỉ chấp nhận tên tệp đơn trực tiếp trong .usbat_quarantine, cấm dấu '/', '\\', '..', ':').",
+                name
+            ),
+            "Truyền chính xác trường `quarantine_name` lấy từ lệnh `quarantine`.",
+        ));
+    }
+
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!("Tên tệp cách ly '{}' không phải tên tệp đơn hợp lệ.", name),
+            "Truyền chính xác tên tệp đơn trong .usbat_quarantine.",
+        )),
+    }
+}
+
+fn validate_restore_dest_rel(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.chars().any(is_bidi_control_char)
+    {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!(
+                "Đường dẫn đích khôi phục '{}' không hợp lệ (cấm đường dẫn tuyệt đối, ổ đĩa, ký tự NUL hoặc BiDi).",
+                raw
+            ),
+            "Chỉ truyền đường dẫn tương đối an toàn bên trong USB (ví dụ: `KhoiPhuc/tailieu.txt`).",
+        ));
+    }
+
+    let normalized = trimmed.replace('\\', "/");
+    let mut clean_segments: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(CoreError::new(
+                ErrorCode::Err02InvalidInput,
+                StageId::InputValidation,
+                format!(
+                    "Đường dẫn đích khôi phục '{}' chứa thành phần vượt thư mục (Path Traversal) hoặc rỗng.",
+                    raw
+                ),
+                "Không sử dụng `..`, `.` hoặc dấu `/` thừa trong đường dẫn khôi phục.",
+            ));
+        }
+        clean_segments.push(seg);
+    }
+
+    if clean_segments.is_empty() {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            "Đường dẫn đích khôi phục bị rỗng.",
+            "Chọn tên tệp đích hợp lệ trên USB.",
+        ));
+    }
+
+    // Strictly forbid restoring back into .usbat_quarantine
+    if clean_segments[0].eq_ignore_ascii_case(QUARANTINE_DIR_NAME) {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            "Không được phép khôi phục tệp vào bên trong thư mục .usbat_quarantine.",
+            "Chọn thư mục dữ liệu thông thường trên USB để khôi phục.",
+        ));
+    }
+
+    // Forbid overwriting USB An Toàn root vault/manifest signature files
+    if clean_segments.len() == 1
+        && SKIPPED_ROOT_FILES
+            .iter()
+            .any(|&meta_file| clean_segments[0].eq_ignore_ascii_case(meta_file))
+    {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!(
+                "Không được phép khôi phục đè lên tệp niêm phong hệ thống '{}'.",
+                clean_segments[0]
+            ),
+            "Chọn tên tệp đích khác trên USB.",
+        ));
+    }
+
+    let joined = clean_segments.join("/");
+    validate_safe_rel_path(&joined).map_err(|msg| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            msg,
+            "Chọn đường dẫn tương đối an toàn trên USB.",
+        )
+    })?;
+
+    Ok(joined)
+}
+
+fn append_restored_suffix(rel_path: &str, counter: usize) -> String {
+    let (dir_prefix, file_name) = match rel_path.rsplit_once('/') {
+        Some((dir, fname)) => (Some(dir), fname),
+        None => (None, rel_path),
+    };
+
+    let new_fname = match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            format!("{}_restored_{}.{}", stem, counter, ext)
+        }
+        _ => format!("{}_restored_{}", file_name, counter),
+    };
+
+    match dir_prefix {
+        Some(dir) => format!("{}/{}", dir, new_fname),
+        None => new_fname,
+    }
 }
 
 /// Safely copy clean & disarmed documents from `mount_path` into `dest_dir`.
