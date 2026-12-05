@@ -635,35 +635,29 @@ fn discover_macos_usbs() -> Vec<MountedUsbInfo> {
         }
 
         let mount_str = path.to_string_lossy().into_owned();
-        let mut label = name.clone();
-        let mut filesystem = "unknown".to_string();
-        let mut total_bytes = None;
-        let mut free_bytes = None;
-
-        match std::process::Command::new("/usr/sbin/diskutil")
-            .args(["info", &mount_str])
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                if !is_macos_external_volume_info(&stdout) {
+        let (label, filesystem, total_bytes, free_bytes) =
+            match std::process::Command::new("/usr/sbin/diskutil")
+                .args(["info", &mount_str])
+                .output()
+            {
+                Ok(output) if output.status.success() => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    if !is_macos_external_volume_info(&stdout) {
+                        continue;
+                    }
+                    let (d_label, d_fs, d_total, d_free) = parse_macos_diskutil_metadata(&stdout);
+                    (
+                        d_label.unwrap_or_else(|| name.clone()),
+                        d_fs.unwrap_or_else(|| "unknown".to_string()),
+                        d_total,
+                        d_free,
+                    )
+                }
+                Ok(_) | Err(_) => {
+                    // Fail closed if `/usr/sbin/diskutil` returns an error or cannot be executed
                     continue;
                 }
-                let (d_label, d_fs, d_total, d_free) = parse_macos_diskutil_metadata(&stdout);
-                if let Some(l) = d_label {
-                    label = l;
-                }
-                if let Some(f) = d_fs {
-                    filesystem = f;
-                }
-                total_bytes = d_total;
-                free_bytes = d_free;
-            }
-            Ok(_) | Err(_) => {
-                // Fail closed if `/usr/sbin/diskutil` returns an error or cannot be executed
-                continue;
-            }
-        }
+            };
 
         out.push(MountedUsbInfo {
             mount_path: mount_str,
