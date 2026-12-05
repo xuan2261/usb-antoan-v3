@@ -2,7 +2,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Offline Air-Gapped Endpoint Security Baseline Deployment Script for USB An Toan v3.0.
+    Offline Air-Gapped Endpoint Security Baseline Deployment Script for USB An Toan v3.3.1.
 
 .DESCRIPTION
     Closes STR-T2 (execution of malware, scripts, and Office macros from USB DATA_* folders) by
@@ -98,9 +98,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # ==============================================================================
-# Constants (Single Source of Truth — v3.0.0)
+# Constants (Single Source of Truth — v3.3.1)
 # ==============================================================================
-$Script:BaselineVersion = '3.0.0'
+$Script:BaselineVersion = '3.3.1'
 $Script:EventSourceName = 'USBAnToan'
 $Script:EventLogName    = 'Application'
 $Script:WdacPolicyGuid  = '{AAF2919F-E65F-4D20-92CA-D154ECACC65C}'
@@ -409,6 +409,11 @@ function Set-UsbatWdac {
                 throw "Specified -CertPath does not exist: $CertPath"
             }
             Add-SignerRule -FilePath $workXml -CertificatePath $CertPath -User | Out-Null
+        } else {
+            $rawWdacXml = Get-Content -Path $workXml -Raw -Encoding UTF8
+            if ($rawWdacXml -match '0000000000000000000000000000000000000000000000000000000000000000') {
+                Write-Warning "WDAC XML still contains the placeholder all-zero TBS hash for ID_SIGNER_USBANTOAN_INTERNAL_PKI. Pass -CertPath <InternalPKI.cer> or replace the TBS hash before production ConvertFrom-CIPolicy."
+            }
         }
 
         if ($ActionMode -eq 'Enforce') {

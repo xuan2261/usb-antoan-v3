@@ -17,7 +17,7 @@ Rules enforced:
   - OPSEC-DOCX-META    : DOCX metadata leaks (dc:creator / cp:lastModifiedBy / Office 2010 EOL AppVersion 14.x)
   - LEGACY-WIN7-32BIT  : Banned provisioner claim requiring Windows 7 32-bit
   - LEGACY-RECYCLER    : Banned recommendation of WinXP RECYCLER folder instead of $RECYCLE.BIN
-  - VERSION-DRIFT      : Mismatched product version strings vs Single Source of Truth (default: 3.3.0)
+  - VERSION-DRIFT      : Mismatched product version strings vs Single Source of Truth (default: 3.3.1)
 
 Exit codes:
   0 = PASS (0 violations)
@@ -128,7 +128,7 @@ RE_RECYCLER_WORM_CTX = re.compile(
     re.IGNORECASE,
 )
 
-# Version drift patterns (non-greedy + negative lookbehind for digit/dot so 3.2.0 never matches '2.0')
+# Version drift patterns (non-greedy + negative lookbehind for digit/dot)
 RE_V24_BUILD = re.compile(r"\b2\.04\.0039\b")
 RE_LEGACY_VER_TOKEN = re.compile(
     r"(?:USB_AT_|USB[_\s]+An[_\s]+To[aà]n[^,\n]{0,20}?\bv?|phi[eê]n\s+b[aả]n\s+v?|version\s+v?|\bv)(?<![0-9.])(2\.[0-9]+(?:\.[0-9]+)?)\b",
@@ -138,6 +138,26 @@ RE_V3_SEMVER = re.compile(
     r"(?:USB[_\s]+An[_\s]+To[aà]n[^,\n]{0,25}?\bv?|phi[eê]n\s+b[aả]n\s+v?|version\s+v?)(?<![0-9.])(3\.\d+\.\d+)\b",
     re.IGNORECASE,
 )
+
+# Code/config active product-name drift (catches stale ASCII product names anywhere in code/config)
+RE_CODE_ASCII_PRODUCT_DRIFT = re.compile(
+    r"\bUSB[\s_]+An[\s_]+Toan[\s_]+v?(?<![0-9.])(3\.[012](?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+# Deploy/scripts/CI product-name, bundle-name, and structured version drift
+RE_OPS_PRODUCT_DRIFT = re.compile(
+    r"\bUSB[\s_]+An[\s_]+To[aà]n[^,\n]{0,20}?\bv?(?<![0-9.])(3\.[012](?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+RE_OPS_BUNDLE_VER = re.compile(r"\bUSBAnToan_v(3\.\d+\.\d+)\b")
+RE_OPS_STRUCTURED_VER = re.compile(
+    r"(?:<VersionEx>|(?:ProductVersion|BaselineVersion|DisplayVersion)\s*=\s*['\"]|"
+    r"(?:Version|version|\"FileVersion\"|\"ProductVersion\")\s*[=:,]\s*['\"]?|"
+    r"(?:FILEVERSION|PRODUCTVERSION)\s+|"
+    r"--expected-version\s+)"
+    r"(3[.,]\d+[.,]\d+(?:[.,]\d+)?)"
+)
+RE_OPS_APPLOCKER_LOW = re.compile(r'LowSection\s*=\s*["\'](3\.[012]\.\d+\.\d+)["\']')
 
 # Negation / migration context clues (allowed ONLY in non-strict mode where appropriate)
 RE_DEPRECATION_CTX = re.compile(
@@ -189,13 +209,36 @@ def _is_historical_doc(fpath: Path) -> bool:
     if "plans" in parts_low:
         if "v4-research" in parts_low:
             return True
-        if name_low in {"plan.md", "contract.md", "contract_v31.md", "contract_v32.md"}:
+        if name_low in {
+            "plan.md",
+            "contract.md",
+            "contract_v31.md",
+            "contract_v32.md",
+            "contract_v33.md",
+            "contract_v331.md",
+        }:
             return True
     return False
 
 
+def _is_deploy_or_ops_file(fpath: Path) -> bool:
+    """Return True for deployment policies, WiX manifests, scripts, CI workflows, and Windows resource/manifest files."""
+    parts_low = {p.lower() for p in fpath.parts}
+    if parts_low & {"deploy", "scripts", ".github"}:
+        return True
+    return fpath.suffix.lower() in {
+        ".xml",
+        ".wxs",
+        ".ps1",
+        ".rc",
+        ".manifest",
+        ".yml",
+        ".yaml",
+    }
+
+
 def _matches_canonical_version(text: str, expected_version: str) -> bool:
-    """Return True if text contains exact expected_version (e.g. 3.3.0) or canonical product major.minor (e.g. v3.3)."""
+    """Return True if text contains exact expected_version (e.g. 3.3.1) or canonical product major.minor (e.g. v3.3)."""
     if expected_version in text:
         return True
     parts = expected_version.split(".")
@@ -282,6 +325,7 @@ def _scan_line(
     is_doc_file: bool,
     violations: List[Violation],
     is_historical_doc: bool = False,
+    is_deploy_or_ops: bool = False,
 ) -> None:
     # 0. Banned legacy organization/brand/internal-domain/tool leaks (always enforced, never exempted)
     _scan_brand_leaks(file_label, line_ref, line, violations)
@@ -356,8 +400,99 @@ def _scan_line(
             )
         )
 
-    # Documentation-specific legacy claim & version drift rules
+    expected_tuple = _semver_tuple(expected_version)
+    expected_4part = (
+        f"{expected_version}.0" if len(expected_version.split(".")) == 3 else expected_version
+    )
+
+    # Code / deploy / script / config product-name & version-drift rules
     if not is_doc_file:
+        for m in RE_V24_BUILD.finditer(line):
+            violations.append(
+                Violation(
+                    file=file_label,
+                    line=line_ref,
+                    rule_id="VERSION-DRIFT",
+                    severity="ERROR",
+                    match=m.group(0),
+                    message=f"Legacy v2.4 PE version string detected (expected {expected_version})",
+                )
+            )
+        for m in RE_CODE_ASCII_PRODUCT_DRIFT.finditer(line):
+            violations.append(
+                Violation(
+                    file=file_label,
+                    line=line_ref,
+                    rule_id="VERSION-DRIFT",
+                    severity="ERROR",
+                    match=m.group(0).strip(),
+                    message=f"Stale active product-name version '{m.group(1)}' detected (expected {expected_version})",
+                )
+            )
+        if is_deploy_or_ops:
+            for m in RE_OPS_PRODUCT_DRIFT.finditer(line):
+                # Avoid duplicate report if RE_CODE_ASCII_PRODUCT_DRIFT already matched exact span
+                if not RE_CODE_ASCII_PRODUCT_DRIFT.fullmatch(m.group(0).strip()):
+                    violations.append(
+                        Violation(
+                            file=file_label,
+                            line=line_ref,
+                            rule_id="VERSION-DRIFT",
+                            severity="ERROR",
+                            match=m.group(0).strip(),
+                            message=f"Stale active product-name version '{m.group(1)}' detected in deploy/ops file (expected {expected_version})",
+                        )
+                    )
+            for m in RE_V3_SEMVER.finditer(line):
+                ver = m.group(1)
+                if ver != expected_version and not RE_HISTORICAL_V3_CTX.search(line):
+                    violations.append(
+                        Violation(
+                            file=file_label,
+                            line=line_ref,
+                            rule_id="VERSION-DRIFT",
+                            severity="ERROR",
+                            match=m.group(0).strip(),
+                            message=f"Mismatched v3 version '{ver}' detected in deploy/ops file (expected {expected_version})",
+                        )
+                    )
+            for m in RE_OPS_BUNDLE_VER.finditer(line):
+                ver = m.group(1)
+                if ver != expected_version:
+                    violations.append(
+                        Violation(
+                            file=file_label,
+                            line=line_ref,
+                            rule_id="VERSION-DRIFT",
+                            severity="ERROR",
+                            match=m.group(0).strip(),
+                            message=f"Stale bundle version '{ver}' detected (expected {expected_version})",
+                        )
+                    )
+            for m in RE_OPS_STRUCTURED_VER.finditer(line):
+                raw_ver = m.group(1).replace(",", ".")
+                if raw_ver not in {expected_version, expected_4part}:
+                    violations.append(
+                        Violation(
+                            file=file_label,
+                            line=line_ref,
+                            rule_id="VERSION-DRIFT",
+                            severity="ERROR",
+                            match=m.group(0).strip(),
+                            message=f"Mismatched structured version '{raw_ver}' detected (expected {expected_version} / {expected_4part})",
+                        )
+                    )
+            for m in RE_OPS_APPLOCKER_LOW.finditer(line):
+                violations.append(
+                    Violation(
+                        file=file_label,
+                        line=line_ref,
+                        rule_id="VERSION-DRIFT",
+                        severity="ERROR",
+                        match=m.group(0).strip(),
+                        message=f"Stale AppLocker LowSection '{m.group(1)}' detected (expected >= 3.3.0.0)",
+                    )
+                )
         return
 
     # 6. Banned legacy claim: Windows 7 32-bit as provisioner requirement
@@ -390,7 +525,7 @@ def _scan_line(
                 )
             )
 
-    # 8. Version drift against Single Source of Truth (default 3.3.0)
+    # 8. Version drift against Single Source of Truth (default 3.3.1)
     for m in RE_V24_BUILD.finditer(line):
         violations.append(
             Violation(
@@ -422,7 +557,6 @@ def _scan_line(
                 )
             )
 
-    expected_tuple = _semver_tuple(expected_version)
     for m in RE_V3_SEMVER.finditer(line):
         ver = m.group(1)
         if ver == expected_version:
@@ -457,6 +591,7 @@ def _scan_text_file(
     file_label = str(fpath)
     is_doc_file = fpath.suffix.lower() in {".md", ".txt"}
     is_historical_doc = _is_historical_doc(fpath)
+    is_deploy_or_ops = _is_deploy_or_ops_file(fpath)
     has_expected_ver = False
     try:
         content = fpath.read_text(encoding="utf-8", errors="replace")
@@ -486,6 +621,7 @@ def _scan_text_file(
             is_doc_file,
             violations,
             is_historical_doc=is_historical_doc,
+            is_deploy_or_ops=is_deploy_or_ops,
         )
 
     return has_expected_ver
@@ -630,7 +766,7 @@ def _scan_docx_file(
 
 def run_gate(
     paths: List[str],
-    expected_version: str = "3.3.0",
+    expected_version: str = "3.3.1",
     strict: bool = False,
     include_code: bool = False,
 ) -> Tuple[List[Path], List[Violation]]:
@@ -756,8 +892,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--expected-version",
-        default="3.3.0",
-        help="Single Source of Truth version string (default: 3.3.0)",
+        default="3.3.1",
+        help="Single Source of Truth version string (default: 3.3.1)",
     )
     parser.add_argument(
         "--strict",

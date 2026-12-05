@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  USB An Toan v3.0 — Air-Gapped Endpoint AppLocker Baseline Policy
+  USB An Toan v3.3.1 — Air-Gapped Endpoint AppLocker Baseline Policy
   Closes STR-T2: Blocks execution of binaries, DLLs, scripts, and installers
   from Removable Media (%REMOVABLE%) and DATA_* USB folders while allowing
   Windows OS binaries and Internal-PKI-signed USBAnToan tools in %PROGRAMFILES%.
@@ -66,19 +66,19 @@
       </Conditions>
     </FilePathRule>
 
-    <!-- Explicit Allow: Signed USB An Toan v3.0 executables (Publisher rule) -->
+    <!-- Explicit Allow: Signed USB An Toan v3.3 executables (Publisher rule) -->
     <FilePublisherRule
       Id="d2508222-e8cc-4692-a60e-249ce3c31618"
-      Name="[USBAT-ALLOW] Signed USB An Toan v3.0 executables"
-      Description="Allows Internal-PKI-signed USBAnToan_v3.exe and usbat-cli.exe published by USBAnToan (v3.0.0.0+)."
+      Name="[USBAT-ALLOW] Signed USB An Toan v3.3 executables"
+      Description="Allows Internal-PKI-signed USBAnToan_v3.exe and usbat-cli.exe published by USBAnToan (v3.3+)."
       UserOrGroupSid="S-1-1-0"
       Action="Allow">
       <Conditions>
         <FilePublisherCondition
           PublisherName="CN=USBAnToan Code Signing"
-          ProductName="USB An Toan v3.0"
+          ProductName="USB An Toan v3.3"
           BinaryName="*">
-          <BinaryVersionRange LowSection="3.0.0.0" HighSection="*" />
+          <BinaryVersionRange LowSection="3.3.0.0" HighSection="*" />
         </FilePublisherCondition>
       </Conditions>
     </FilePublisherRule>
@@ -169,15 +169,15 @@
     <FilePublisherRule
       Id="9303c6ff-8599-49c2-b51c-171471dffb02"
       Name="[USBAT-ALLOW] Signed USBAnToan DLLs"
-      Description="Allows Internal-PKI-signed USBAnToan libraries if any are introduced in future versions."
+      Description="Allows Internal-PKI-signed USBAnToan libraries if any are introduced in future versions (v3.3+)."
       UserOrGroupSid="S-1-1-0"
       Action="Allow">
       <Conditions>
         <FilePublisherCondition
           PublisherName="CN=USBAnToan Code Signing"
-          ProductName="*"
+          ProductName="USB An Toan v3.3"
           BinaryName="*">
-          <BinaryVersionRange LowSection="3.0.0.0" HighSection="*" />
+          <BinaryVersionRange LowSection="3.3.0.0" HighSection="*" />
         </FilePublisherCondition>
       </Conditions>
     </FilePublisherRule>
@@ -375,16 +375,16 @@
 
     <FilePublisherRule
       Id="ab05abd3-e1dc-4462-b0f8-ed1f650644da"
-      Name="[USBAT-ALLOW] Signed USB An Toan v3.0 MSI packages"
-      Description="Allows Internal-PKI-signed USBAnToan_v3.msi packages published by USBAnToan."
+      Name="[USBAT-ALLOW] Signed USB An Toan v3.3 MSI packages"
+      Description="Allows Internal-PKI-signed USBAnToan_v3.msi packages published by USBAnToan (v3.3+)."
       UserOrGroupSid="S-1-1-0"
       Action="Allow">
       <Conditions>
         <FilePublisherCondition
           PublisherName="CN=USBAnToan Code Signing"
-          ProductName="USB An Toan v3.0"
+          ProductName="USB An Toan v3.3"
           BinaryName="*">
-          <BinaryVersionRange LowSection="3.0.0.0" HighSection="*" />
+          <BinaryVersionRange LowSection="3.3.0.0" HighSection="*" />
         </FilePublisherCondition>
       </Conditions>
     </FilePublisherRule>

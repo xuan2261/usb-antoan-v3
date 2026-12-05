@@ -9,14 +9,16 @@ Inspects Windows PE (.exe) binaries using `pefile` and enforces release hardenin
   4. NX_COMPAT (DEP, 0x0100)
   5. TERMINAL_SERVER_AWARE (0x8000)
   6. Zero RWX sections (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)
-  7. Embedded RT_MANIFEST with requestedExecutionLevel, PerMonitorV2, and Win10/11 supportedOS
-  8. Embedded VS_VERSIONINFO matching --expected-version (default 3.3.0.0),
+  7. Embedded RT_MANIFEST with requestedExecutionLevel (optionally matching --expected-uac),
+     PerMonitorV2, and Win10/11 supportedOS
+  8. Embedded VS_VERSIONINFO matching --expected-version (default 3.3.1.0),
      --expected-company (default USBAnToan), and --expected-product (default "USB An Toan v3.3")
   9. Import table hygiene: 0 non-Windows runtime DLLs (fails on MSVBVM60, libgcc_s_*,
      libwinpthread-*, libstdc++-*, or any non-inbox DLL)
  10. Authenticode digital signature (WARN in dev CI builds; FAIL if --require-authenticode)
  11. Brand Sanitization (PE-11): 0 banned legacy org/brand strings across UTF-8, UTF-16LE,
      VS_VERSIONINFO, and RT_MANIFEST resources (denylist decoded from base64 at runtime)
+ 12. Control Flow Guard (PE-12): DLLCHAR_GUARD_CF (0x4000) (WARN unless --require-cfg)
 
 Exit codes:
   0 = PASS (all binaries satisfy every required check)
@@ -245,7 +247,10 @@ def _local_tag(tag: str) -> str:
     return tag
 
 
-def _check_manifest(pe: pefile.PE) -> CheckResult:
+def _check_manifest(
+    pe: pefile.PE,
+    expected_uac: Optional[str] = None,
+) -> CheckResult:
     xml_text = _extract_manifest_xml(pe)
     if not xml_text:
         return CheckResult(
@@ -289,6 +294,10 @@ def _check_manifest(pe: pefile.PE) -> CheckResult:
     valid_levels = {"requireAdministrator", "asInvoker", "highestAvailable"}
     if not exec_level or exec_level not in valid_levels:
         issues.append(f"invalid/missing requestedExecutionLevel ({exec_level!r})")
+    elif expected_uac and exec_level != expected_uac:
+        issues.append(
+            f"requestedExecutionLevel={exec_level!r} != expected {expected_uac!r}"
+        )
     if ui_access and ui_access.lower() != "false":
         issues.append(f"unsafe uiAccess={ui_access!r} (must be false)")
 
@@ -576,6 +585,8 @@ def inspect_binary(
     expected_company: str,
     expected_product: str,
     require_authenticode: bool,
+    expected_uac: Optional[str] = None,
+    require_cfg: bool = False,
 ) -> BinaryReport:
     checks: List[CheckResult] = []
     if not os.path.isfile(path):
@@ -672,7 +683,7 @@ def inspect_binary(
         )
 
         # 7. Embedded RT_MANIFEST
-        checks.append(_check_manifest(pe))
+        checks.append(_check_manifest(pe, expected_uac=expected_uac))
 
         # 8. Embedded VS_VERSIONINFO (version + CompanyName + ProductName)
         checks.append(
@@ -727,6 +738,36 @@ def inspect_binary(
 
         # 11. Brand Sanitization (PE-11)
         checks.append(_check_brand_sanitization(pe))
+
+        # 12. Control Flow Guard (PE-12: DLLCHAR_GUARD_CF = 0x4000)
+        has_cfg = bool(dll_char & DLLCHAR_GUARD_CF)
+        if has_cfg:
+            checks.append(
+                CheckResult(
+                    "PE-12",
+                    "GUARD_CF (CFG)",
+                    "PASS",
+                    f"Control Flow Guard (bit 0x4000=SET, DllCharacteristics=0x{dll_char:04X})",
+                )
+            )
+        elif require_cfg:
+            checks.append(
+                CheckResult(
+                    "PE-12",
+                    "GUARD_CF (CFG)",
+                    "FAIL",
+                    f"Control Flow Guard missing (bit 0x4000=UNSET, DllCharacteristics=0x{dll_char:04X}; --require-cfg enforced)",
+                )
+            )
+        else:
+            checks.append(
+                CheckResult(
+                    "PE-12",
+                    "GUARD_CF (CFG)",
+                    "WARN",
+                    f"Control Flow Guard unset (bit 0x4000=UNSET, expected on MSVC builds; pass --require-cfg to enforce)",
+                )
+            )
     finally:
         pe.close()
 
@@ -769,8 +810,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--expected-version",
-        default="3.3.0.0",
-        help="Expected VS_VERSIONINFO 4-part version (default: 3.3.0.0)",
+        default="3.3.1.0",
+        help="Expected VS_VERSIONINFO 4-part version (default: 3.3.1.0)",
     )
     parser.add_argument(
         "--expected-company",
@@ -781,6 +822,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--expected-product",
         default="USB An Toan v3.3",
         help="Expected VS_VERSIONINFO ProductName (default: 'USB An Toan v3.3'; pass '' to skip)",
+    )
+    parser.add_argument(
+        "--expected-uac",
+        choices=("asInvoker", "requireAdministrator", "highestAvailable"),
+        default=None,
+        help="Enforce exact RT_MANIFEST requestedExecutionLevel (default: accept any valid level)",
+    )
+    parser.add_argument(
+        "--require-cfg",
+        action="store_true",
+        help="Fail if binary lacks DLLCHAR_GUARD_CF (0x4000) Control Flow Guard (default: WARN only)",
     )
     parser.add_argument(
         "--require-authenticode",
@@ -802,6 +854,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             expected_company=args.expected_company,
             expected_product=args.expected_product,
             require_authenticode=args.require_authenticode,
+            expected_uac=args.expected_uac,
+            require_cfg=args.require_cfg,
         )
         for b in args.binaries
     ]
@@ -814,6 +868,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "expected_version": args.expected_version,
             "expected_company": args.expected_company,
             "expected_product": args.expected_product,
+            "expected_uac": args.expected_uac,
+            "require_cfg": args.require_cfg,
             "require_authenticode": args.require_authenticode,
             "binaries": [asdict(r) for r in reports],
         }

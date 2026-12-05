@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  USB An Toan v3.0 — Windows Defender Application Control (WDAC / App Control for Business)
+  USB An Toan v3.3.1 — Windows Defender Application Control (WDAC / App Control for Business)
   Removable Media & Unsigned Execution Block Baseline Policy Template.
 
   Security Objective (Closes STR-T2):
@@ -12,8 +12,10 @@
     - Ships in Audit Mode (Rule Option 3: Enabled:Audit Mode) for zero-disruption pilot validation.
       Apply-USBAnToan-Baseline.ps1 -Mode Enforce removes Option 3 automatically before compiling .cip.
 
-  Offline Air-Gapped Customization Steps:
-    1. Replace or inject your organization's Internal PKI Code Signing CA certificate using:
+  Offline Air-Gapped Customization Steps (REQUIRED BEFORE ConvertFrom-CIPolicy):
+    1. IMPORTANT TEMPLATE NOTICE: The signer ID_SIGNER_USBANTOAN_INTERNAL_PKI below contains an
+       all-zero placeholder TBS hash (0000...0000). You MUST replace it with your organization's
+       real Internal PKI Code Signing CA certificate before compiling with ConvertFrom-CIPolicy:
          Apply-USBAnToan-Baseline.ps1 -Mode Audit -PolicyEngine WDAC -CertPath C:\PKI\USBAnToan-CodeSigning-CA.cer
        (or manually via: Add-SignerRule -FilePath <xml> -CertificatePath <cer> -User).
     2. Merge with the workstation's official Windows default base policy if your organization already runs WDAC:
@@ -24,7 +26,7 @@
        Internal PKI Code Signing certificate and remove Option 6 (Enabled:Unsigned System Integrity Policy).
 -->
 <SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy" PolicyType="Base Policy">
-  <VersionEx>3.0.0.0</VersionEx>
+  <VersionEx>3.3.1.0</VersionEx>
   <BasePolicyID>{AAF2919F-E65F-4D20-92CA-D154ECACC65C}</BasePolicyID>
   <PolicyID>{AAF2919F-E65F-4D20-92CA-D154ECACC65C}</PolicyID>
   <PlatformID>{2E07F7E4-194C-4D20-B7C9-6F44A6C5A234}</PlatformID>
@@ -81,7 +83,7 @@
     <!-- Explicit Allow: Admin-protected OS and Program Files directories (protected by Runtime FilePath Rule Protection) -->
     <Allow ID="ID_ALLOW_WINDIR" FriendlyName="Allow Windows OS Directory" FilePath="%WINDIR%\*" />
     <Allow ID="ID_ALLOW_PROGFILES" FriendlyName="Allow Program Files Directory" FilePath="%PROGRAMFILES%\*" />
-    <Allow ID="ID_ALLOW_PROGFILES_USBANTOAN" FriendlyName="Allow USB An Toan v3.0 Directory" FilePath="%PROGRAMFILES%\USBAnToan\*" />
+    <Allow ID="ID_ALLOW_PROGFILES_USBANTOAN" FriendlyName="Allow USB An Toan v3.3 Directory" FilePath="%PROGRAMFILES%\USBAnToan\*" />
 
     <!-- Explicit Deny: Block executables, DLLs, installers, and scripts inside USB DATA_* folders
          even if signed by a third party (closes STR-T2 across both Removable and Fixed USB drives) -->
@@ -120,11 +122,14 @@
     </Signer>
 
     <!--
-      USBAnToan Internal PKI Code Signing Authority Signer Template:
-      Run Apply-USBAnToan-Baseline.ps1 -CertPath <path-to-CodeSigning-CA.cer> -SignerSubject "CN=USBAnToan Code Signing"
-      to inject your real Internal PKI TBS hash offline via Add-SignerRule (or replace the placeholder TBS value below).
+      TEMPLATE PLACEHOLDER — MUST REPLACE BEFORE ConvertFrom-CIPolicy:
+      The all-zero TBS hash below is a non-functional template placeholder ONLY.
+      Before running ConvertFrom-CIPolicy or deploying in production, either:
+        - Pass -CertPath <path-to-Internal-PKI-CodeSigning-CA.cer> to Apply-USBAnToan-Baseline.ps1
+          (which runs Add-SignerRule automatically), OR
+        - Replace Value="0000..." with your organization's real SHA-256 TBS certificate hash.
     -->
-    <Signer ID="ID_SIGNER_USBANTOAN_INTERNAL_PKI" Name="USBAnToan Internal PKI Code Signing Authority">
+    <Signer ID="ID_SIGNER_USBANTOAN_INTERNAL_PKI" Name="USBAnToan Internal PKI Code Signing Authority (TEMPLATE PLACEHOLDER - REPLACE TBS)">
       <CertRoot Type="TBS" Value="0000000000000000000000000000000000000000000000000000000000000000" />
       <CertPublisher Value="USBAnToan Code Signing" />
       <CertEKU ID="ID_EKU_CODESIGNING" />
@@ -179,12 +184,12 @@
   <Settings>
     <Setting Provider="PolicyInfo" Key="Information" ValueName="Name">
       <Value>
-        <String>USB An Toan v3.0 - Removable Media Block Baseline</String>
+        <String>USB An Toan v3.3 - Removable Media Block Baseline</String>
       </Value>
     </Setting>
     <Setting Provider="PolicyInfo" Key="Information" ValueName="Id">
       <Value>
-        <String>3.0.0</String>
+        <String>3.3.1</String>
       </Value>
     </Setting>
   </Settings>

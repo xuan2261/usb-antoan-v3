@@ -2,7 +2,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Turnkey Gate G5 Windows Pilot Validation Script for USB An Toan v3.3.0 (VHDX, Physical USB, Deep Shield, Autostart & Local Web UI E2E).
+    Turnkey Gate G5 Windows Pilot Validation Script for USB An Toan v3.3.1 (VHDX, Physical USB, Deep Shield, Autostart & Local Web UI E2E).
 
 .DESCRIPTION
     Automates end-to-end Gate G5 release validation on a clean Windows 10 (1809+/LTSC) or Windows 11 x64
@@ -33,7 +33,7 @@
                 preserving canonical Root SDDL) and assert `usbat-cli.exe verify` returns exit code 3
                 (Tampered), then restore clean state.
       Step 8a : Verify audit log hash-chain via `usbat-cli.exe audit-verify --log ... --json` (exit 0).
-      Step 8b : Execute live v3.3.0 Deep Shield & Quarantine Restore E2E Test on an isolated temp sandbox dir:
+      Step 8b : Execute live v3.3.1 Deep Shield & Quarantine Restore E2E Test on an isolated temp sandbox dir:
                 `usbat-cli.exe seal` -> drop synthetic malicious `.lnk` calling `cmd.exe` + fake PE (`MZ`)
                 `.pdf` + `.url` UNC leak + `.zip` containing disguised `MZ` executable -> assert
                 `usbat-cli.exe scan` returns Infected/Tampered (exit 2/3) catching all threats -> assert
@@ -43,7 +43,8 @@
       Step 8c : Run `deploy\gpo-wdac\Apply-USBAnToan-Baseline.ps1 -Mode Audit -WhatIf`.
       Step 8d : Execute read-only `usbat-cli.exe autostart status --json` (zero Startup folder mutation),
                 `usbat-cli.exe list-usb --json`, and `usbat-cli.exe ui --smoke-test` loopback security
-                (Host/Origin/Token 403 + 1-click API health/workflow 200) gate on Windows (exit 0).
+                (single-use /?boot= -> HttpOnly cookie + X-USBAT-Token + Host/Origin 403 + 1-click API 200)
+                gate on Windows (exit 0).
       Step 9  : Always detach & delete temporary VHDX, delete Personal Shield sandbox dir, and zeroize
                 ephemeral private keys in `finally {}`, then emit a structured `pilot-report.json` summary.
 
@@ -152,7 +153,7 @@ $ErrorActionPreference = 'Stop'
 # Constants & State Tracking
 # ==============================================================================
 $Script:ProductName    = 'USB An Toan v3.3'
-$Script:ProductVersion = '3.3.0'
+$Script:ProductVersion = '3.3.1'
 $Script:RepoRoot       = Split-Path $PSScriptRoot -Parent
 $Script:StartUtc       = (Get-Date).ToUniversalTime()
 $Script:Steps          = New-Object System.Collections.Generic.List[object]
@@ -693,15 +694,15 @@ try {
             }
 
             if ($accessDeniedLocked) {
-                # Expected when Everyone Deny-FullAccess (D;OICI;FA;;;S-1-1-0) locks $RECYCLE.BIN / SVI;
-                # cross-confirmed by Step 5 usbat-cli.exe verify CHK-05/CHK-06.
+                # Fallback if older locked ACL denies directory listing; v3.3.1 uses Protected DACL (D:P)
+                # omitting Everyone write access so Get-Acl succeeds and CHK-05/CHK-06 verify cleanly.
                 $aclEvidence += [ordered]@{
                     path            = $pathTarget
                     exists          = $true
                     locked_deny_all = $true
                     orphan_sid_cnt  = 0
                     icacls_snapshot = $icaclsOut.Trim()
-                    note            = 'AccessDenied confirms Deny-All lock on system directory; SDDL & 0-orphan-SID verified by usbat-cli verify CHK-05/CHK-06.'
+                    note            = 'AccessDenied on system directory; SDDL & 0-orphan-SID verified by usbat-cli verify CHK-05/CHK-06.'
                 }
                 continue
             }
@@ -737,7 +738,7 @@ try {
 
         if ($aclIssues.Count -eq 0) {
             Record-Step -StepId 'G5-06' -Name 'NTFS ACL & 0 Orphan SIDs' -Status 'PASS' `
-                -Detail "All 4 targets (Root, $dataDirName, `$RECYCLE.BIN, SVI) verified (Protected DACL, locked system dirs, 0 Orphan S-1-5-21-* SIDs)." `
+                -Detail "All 4 targets (Root, $dataDirName, `$RECYCLE.BIN, SVI) verified (Protected DACL D:P, hardened system dirs, 0 Orphan S-1-5-21-* SIDs)." `
                 -Evidence $aclEvidence
         } else {
             Record-Step -StepId 'G5-06' -Name 'NTFS ACL & 0 Orphan SIDs' -Status 'FAIL' `
@@ -762,7 +763,7 @@ try {
         $origRootSddl = [string]$origRootAcl.Sddl
 
         try {
-            # Temporarily remove Root Everyone Deny ACE (via Administrators Owner privilege),
+            # Remove any Root Everyone Deny ACE if present (via Administrators Full Access),
             # drop unauthorized root file, and immediately restore canonical Root SDDL to
             # simulate an offline Linux/macOS/WinPE tamper event.
             $null = & icacls.exe $rootPath /remove:d '*S-1-1-0' 2>&1

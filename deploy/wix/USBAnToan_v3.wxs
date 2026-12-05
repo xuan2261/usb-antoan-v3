@@ -9,7 +9,7 @@
     - Installs directly via Windows Installer Service (no %TEMP% EXE extraction that triggers AppLocker/WDAC).
     - ZERO file extension or ProgID Registry pollution (zero .myp or custom file associations).
     - Authenticity is enforced strictly by Internal PKI Authenticode signing (zero installer passwords).
-    - Clean MajorUpgrade for the v3.x lifecycle.
+    - Clean MajorUpgrade for the v3.x lifecycle (preserving INSTALLDESKTOPSHORTCUT via RegistrySearch).
 
   Build Command (Offline Windows Build Station with WiX Toolset v4):
     wix build -arch x64 ^
@@ -26,7 +26,11 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
 
   <?ifndef ProductVersion ?>
-    <?define ProductVersion = "3.3.0.0" ?>
+    <?define ProductVersion = "3.3.1.0" ?>
+  <?endif?>
+
+  <?ifndef DisplayVersion ?>
+    <?define DisplayVersion = "3.3.1" ?>
   <?endif?>
 
   <?ifndef BinDir ?>
@@ -48,7 +52,7 @@
     Language="1033">
 
     <SummaryInformation
-      Description="USB An Toan v3.3.0 — Cong cu bao ve USB sieu don gian 1 cham da he dieu hanh (UI 3 nut, Auto-Guard, Deep Shield), cung hoa NTFS ACL va giam dinh toan ven (x64)"
+      Description="USB An Toan v$(var.DisplayVersion) — Cong cu bao ve USB sieu don gian 1 cham da he dieu hanh (UI 3 nut, Auto-Guard, Deep Shield), cung hoa NTFS ACL va giam dinh toan ven (x64)"
       Keywords="USB An Toan;USBAnToan;Personal Shield;Auto-Guard;NTFS ACL;Security;Installer" />
 
     <!-- Enforce Windows 10 1809 LTSC (Build 17763) / Windows 11 64-bit minimum -->
@@ -69,10 +73,24 @@
     <Icon Id="AppIcon" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <Property Id="ARPNOMODIFY" Value="1" />
-    <Property Id="ARPCOMMENTS" Value="USB An Toan v3.3.0 — Simple 1-Click Cross-OS USB Shield, Auto-Guard, Local Web UI, Provisioner and Verifier (x64)" />
+    <Property Id="ARPCOMMENTS" Value="USB An Toan v$(var.DisplayVersion) — Simple 1-Click Cross-OS USB Shield, Auto-Guard, Local Web UI, Provisioner and Verifier (x64)" />
 
-    <!-- Optional Public Properties for GPO / Admin Customization -->
-    <Property Id="INSTALLDESKTOPSHORTCUT" Value="0" Secure="yes" />
+    <!-- Optional Public Properties for GPO / Admin Customization (preserved across MajorUpgrade) -->
+    <Property Id="INSTALLDESKTOPSHORTCUT" Secure="yes" />
+    <Property Id="PREV_DESKTOP_SHORTCUT" Secure="yes">
+      <RegistrySearch
+        Id="SearchPrevDesktopShortcut"
+        Root="HKLM"
+        Key="SOFTWARE\USBAnToan"
+        Name="DesktopShortcutInstalled"
+        Type="raw"
+        Bitness="always64" />
+    </Property>
+    <SetProperty
+      Id="INSTALLDESKTOPSHORTCUT"
+      Value="1"
+      After="AppSearch"
+      Condition="NOT INSTALLDESKTOPSHORTCUT AND (PREV_DESKTOP_SHORTCUT = &quot;#1&quot; OR PREV_DESKTOP_SHORTCUT = &quot;1&quot;)" />
 
     <!-- =================================================================== -->
     <!-- Directory Layout (Strict 64-bit ProgramFiles64Folder)               -->
@@ -132,10 +150,10 @@
         </RegistryKey>
       </Component>
 
-      <!-- Record clean v3.3 installation metadata under HKLM\SOFTWARE\USBAnToan -->
+      <!-- Record clean installation metadata under HKLM\SOFTWARE\USBAnToan -->
       <Component Id="InstallMetadataComponent" Guid="D0FC18B3-925A-40F2-9EE6-BA36787E8AF3" Bitness="always64">
         <RegistryKey Root="HKLM" Key="SOFTWARE\USBAnToan">
-          <RegistryValue Name="Version" Type="string" Value="3.3.0" KeyPath="yes" />
+          <RegistryValue Name="Version" Type="string" Value="$(var.DisplayVersion)" KeyPath="yes" />
           <RegistryValue Name="InstallPath" Type="string" Value="[INSTALLFOLDER]" />
         </RegistryKey>
       </Component>
@@ -169,7 +187,7 @@
         Id="DesktopShortcutComponent"
         Guid="75F4889F-732C-493F-A4C7-A1A088CC7D02"
         Bitness="always64"
-        Condition="INSTALLDESKTOPSHORTCUT = &quot;1&quot;">
+        Condition="INSTALLDESKTOPSHORTCUT = &quot;1&quot; OR INSTALLDESKTOPSHORTCUT = &quot;#1&quot;">
         <Shortcut
           Id="DesktopGuiShortcut"
           Name="USB An Toan v3.3"
