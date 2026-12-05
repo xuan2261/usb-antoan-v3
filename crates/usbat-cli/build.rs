@@ -34,11 +34,15 @@ fn main() {
     } else {
         let obj_path = out_dir.join("cli_res.o");
         let windres = find_windres();
+        let pe_format = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+            Ok("x86") => "pe-i386",
+            _ => "pe-x86-64",
+        };
         let status = Command::new(&windres)
             .arg("-O")
             .arg("coff")
             .arg("-F")
-            .arg("pe-x86-64")
+            .arg(pe_format)
             .arg("-I")
             .arg(&assets_dir)
             .arg(&rc_path)

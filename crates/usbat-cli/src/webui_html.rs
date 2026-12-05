@@ -1,9 +1,9 @@
 //! 100% Offline Embedded Ultra-Simple 1-Click Local Web UI for **USB An Toàn v3.3**.
 //!
-//! Design goals (`CONTRACT_V33.md` §3):
+//! Design goals (`CONTRACT_V331.md`):
 //! - Single centered column (`max-width: 680px`), calm light/dark neutral slate palette, readable in 3 seconds.
 //! - Top bar: brand + version + Live Auto-Guard pill + 1 Autostart toggle (`Tự chạy khi bật máy`).
-//! - USB Picker Card: auto-detected USB drives with plain Vietnamese badges (`✅ An toàn`, `🔴 Có virus`, `🟡 Chưa bảo vệ`).
+//! - USB Picker Card: auto-detected USB drives with plain Vietnamese badges (`✅ An toàn`, `🔴 Có virus`, `🟡 Chưa bảo vệ`, `🔒 Đã niêm phong (chưa quét)`).
 //! - Exactly 3 large, everyday-Vietnamese 1-click action buttons (`Bảo vệ USB này`, `Quét & Làm sạch`, `Lấy tài liệu sạch`).
 //! - 1 Plain-Vietnamese Result Card (no SHA-256 hex, no Ed25519 jargon, no raw ThreatKind enum names).
 //! - Collapsed `<details>` drawer (`⚙️ Tùy chọn nâng cao`, closed by default) for manual path, Quarantine & Restore,
@@ -12,15 +12,14 @@
 //! Security guarantees:
 //! - Zero external network requests (no CDNs, fonts, scripts, or external URLs).
 //! - Zero DOM-XSS sinks (strictly `document.createElement` + `.textContent` + `.replaceChildren`).
-//! - Session token passed exclusively via `X-USBAT-Token` header on `/api/*`; URL query token scrubbed via
-//!   `history.replaceState` immediately on load.
+//! - HttpOnly `usbat_session` cookie + CSRF token via `X-USBAT-Token` header + per-response CSP script nonce.
 
 pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 <html lang="vi">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="usbat-token" content="__USBAT_SESSION_TOKEN__">
+  <meta name="usbat-token" content="__USBAT_CSRF_TOKEN__">
   <meta name="usbat-version" content="__USBAT_TOOL_VERSION__">
   <title>USB An Toàn v__USBAT_TOOL_VERSION__ — 1 Chạm</title>
   <style>
@@ -61,40 +60,6 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       --radius-lg: 16px;
       --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.05);
       --shadow-sm: 0 4px 14px rgba(15, 23, 42, 0.06);
-    }
-
-    @media (prefers-color-scheme: dark) {
-      :root:not([data-theme="light"]) {
-        --canvas: #0f141d;
-        --surface: #171e2b;
-        --surface-muted: #20293a;
-        --border: #2a3447;
-        --border-strong: #3b475e;
-
-        --ink: #f1f5f9;
-        --ink-secondary: #cbd5e1;
-        --ink-muted: #94a3b8;
-
-        --accent: #3b82f6;
-        --accent-hover: #60a5fa;
-        --accent-soft: #172540;
-        --accent-border: #274472;
-
-        --emerald: #34d399;
-        --emerald-bg: #0f2922;
-        --emerald-border: #1e5947;
-
-        --amber: #fbbf24;
-        --amber-bg: #2d220f;
-        --amber-border: #6b4e16;
-
-        --crimson: #f87171;
-        --crimson-bg: #311518;
-        --crimson-border: #7f292e;
-
-        --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
-        --shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.32);
-      }
     }
 
     :root[data-theme="dark"] {
@@ -141,6 +106,22 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       color: var(--ink);
       background: var(--canvas);
       -webkit-font-smoothing: antialiased;
+    }
+
+    .btn:focus-visible,
+    .action-btn:focus-visible,
+    .usb-item:focus-visible,
+    .guard-btn:focus-visible,
+    details.advanced-drawer > summary:focus-visible,
+    .input:focus-visible,
+    input[type="checkbox"]:focus-visible {
+      outline: 2.5px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .switch-input:focus-visible + .switch-track {
+      outline: 2.5px solid var(--accent);
+      outline-offset: 2px;
     }
 
     .mono {
@@ -265,6 +246,10 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       background: var(--ink-muted);
     }
 
+    .dot.error {
+      background: var(--crimson);
+    }
+
     @keyframes pulse {
       0%, 100% { opacity: 1; }
       50% { opacity: 0.35; }
@@ -314,7 +299,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       opacity: 0;
       width: 1px;
       height: 1px;
-      pointer-events: none;
+      margin: 0;
     }
 
     .switch-thumb {
@@ -431,7 +416,8 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      flex-wrap: wrap;
+      gap: 10px 12px;
       transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
     }
 
@@ -450,6 +436,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       flex-direction: column;
       gap: 2px;
       min-width: 0;
+      flex: 1 1 200px;
     }
 
     .usb-name {
@@ -463,6 +450,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     .usb-meta {
       font-size: 12.5px;
       color: var(--ink-muted);
+      word-break: break-word;
     }
 
     .empty-usb {
@@ -738,6 +726,10 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       flex-wrap: wrap;
     }
 
+    .row-between {
+      justify-content: space-between;
+    }
+
     .input {
       flex: 1 1 220px;
       padding: 8px 10px;
@@ -747,7 +739,6 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       color: var(--ink);
       font-family: inherit;
       font-size: 13px;
-      outline: none;
     }
 
     .input:focus {
@@ -874,7 +865,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       </div>
 
       <div class="topbar-right">
-        <button id="guardToggleBtn" type="button" class="pill pill-emerald guard-btn" title="Bật hoặc tạm dừng tự động nhận và quét khi cắm USB mới">
+        <button id="guardToggleBtn" type="button" class="pill pill-emerald guard-btn" aria-pressed="true" title="Bật hoặc tạm dừng tự động nhận và quét khi cắm USB mới">
           <span id="guardDot" class="dot live"></span>
           <span id="guardText">Tự quét đang bật</span>
         </button>
@@ -886,14 +877,14 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     <!-- Autostart Toggle Bar -->
     <div class="switch-bar">
       <label class="switch-label-wrap" for="autostartToggle">
-        <input id="autostartToggle" class="switch-input" type="checkbox">
+        <input id="autostartToggle" class="switch-input" type="checkbox" role="switch" aria-checked="false">
         <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
         <span>Tự chạy khi bật máy</span>
       </label>
       <span id="autostartHint" class="switch-hint">Đang kiểm tra trạng thái...</span>
     </div>
 
-    <!-- Compact Transient Toast -->
+    <!-- Compact Transient / Alert Toast -->
     <div id="toastBanner" class="toast" role="status" aria-live="polite">
       <span id="toastText"></span>
       <button id="toastCloseBtn" type="button" class="btn btn-ghost">Đóng</button>
@@ -951,6 +942,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           <div class="row">
             <input id="manualPathInput" class="input mono" type="text" placeholder="Ví dụ: E:\ hoặc /Volumes/USB hoặc /media/user/USB">
             <button id="applyManualBtn" type="button" class="btn">Chọn đường dẫn</button>
+            <button id="clearManualBtn" type="button" class="btn btn-ghost">Bỏ chọn</button>
           </div>
         </div>
 
@@ -969,7 +961,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 
         <!-- Quarantine & Restore -->
         <div class="adv-section">
-          <div class="row" style="justify-content: space-between;">
+          <div class="row row-between">
             <h3 class="adv-title">Kho Cách Ly &amp; Khôi phục tệp</h3>
             <button id="loadQuarantineBtn" type="button" class="btn">Xem Kho Cách Ly</button>
           </div>
@@ -980,7 +972,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 
         <!-- Hardware Read-Only Self-Test -->
         <div class="adv-section">
-          <div class="row" style="justify-content: space-between;">
+          <div class="row row-between">
             <h3 class="adv-title">Kiểm tra khóa chống ghi cứng (Read-Only)</h3>
             <button id="selftestRoBtn" type="button" class="btn">Kiểm tra chống ghi cứng</button>
           </div>
@@ -1004,16 +996,30 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     </div>
   </div>
 
-  <script>
+  <script nonce="__USBAT_CSP_NONCE__">
     (function () {
       'use strict';
 
-      const metaToken = document.querySelector('meta[name="usbat-token"]');
-      const TOKEN = metaToken ? metaToken.getAttribute('content') || '' : '';
+      // Theme sync (single CSS dark-token block via data-theme="dark")
+      const darkMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+      let userThemeOverride = false;
+      if (!document.documentElement.getAttribute('data-theme') && darkMedia && darkMedia.matches) {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+      if (darkMedia && typeof darkMedia.addEventListener === 'function') {
+        darkMedia.addEventListener('change', function (ev) {
+          if (!userThemeOverride) {
+            document.documentElement.setAttribute('data-theme', ev.matches ? 'dark' : 'light');
+          }
+        });
+      }
 
-      // Scrub session token from browser address bar immediately on load.
+      const metaToken = document.querySelector('meta[name="usbat-token"]');
+      const CSRF_TOKEN = metaToken ? metaToken.getAttribute('content') || '' : '';
+
+      // Scrub any residual query string from address bar cleanly on load.
       try {
-        if (window.location.search && window.location.search.indexOf('token=') !== -1) {
+        if (window.location.search) {
           window.history.replaceState(null, '', window.location.pathname);
         }
       } catch (_) {}
@@ -1027,9 +1033,17 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         knownMounts: new Set(),
         firstPollDone: false,
         statusByPath: Object.create(null), // 'safe' | 'virus' | 'unprotected'
+        scanEpochByPath: Object.create(null),
         lastRawResponse: null,
         defaultCopyHint: '',
-        autostartSupported: true
+        autostartSupported: true,
+        pollInFlight: false,
+        pollTimerId: null,
+        heartbeatTimerId: null,
+        shutdownDone: false,
+        consecutivePollErrors: 0,
+        disconnectedBanner: false,
+        toastTimerId: null
       };
 
       const el = {
@@ -1055,6 +1069,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         resultBullets: document.getElementById('resultBullets'),
         manualPathInput: document.getElementById('manualPathInput'),
         applyManualBtn: document.getElementById('applyManualBtn'),
+        clearManualBtn: document.getElementById('clearManualBtn'),
         customDestInput: document.getElementById('customDestInput'),
         clearDestBtn: document.getElementById('clearDestBtn'),
         loadQuarantineBtn: document.getElementById('loadQuarantineBtn'),
@@ -1083,13 +1098,50 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         return (idx === 0 ? String(Math.round(val)) : val.toFixed(1)) + ' ' + units[idx];
       }
 
-      function showToast(message, tone) {
+      function showToast(message, tone, autoHideMs) {
+        if (state.toastTimerId !== null) {
+          clearTimeout(state.toastTimerId);
+          state.toastTimerId = null;
+        }
+        const isAlert = tone === 'tone-crimson';
+        el.toastBanner.setAttribute('role', isAlert ? 'alert' : 'status');
+        el.toastBanner.setAttribute('aria-live', isAlert ? 'assertive' : 'polite');
         el.toastText.textContent = String(message || '');
         el.toastBanner.className = 'toast visible ' + (tone || '');
+        if (typeof autoHideMs === 'number' && autoHideMs > 0) {
+          state.toastTimerId = setTimeout(function () {
+            state.toastTimerId = null;
+            hideToast();
+          }, autoHideMs);
+        }
       }
 
       function hideToast() {
+        if (state.toastTimerId !== null) {
+          clearTimeout(state.toastTimerId);
+          state.toastTimerId = null;
+        }
         el.toastBanner.className = 'toast';
+      }
+
+      function setActivePath(nextPath) {
+        if (state.activePath !== nextPath) {
+          state.activePath = nextPath;
+          el.quarantineList.replaceChildren();
+        }
+      }
+
+      function isManualTarget(path) {
+        if (!path || !state.manualPath || path !== state.manualPath) {
+          return false;
+        }
+        return !state.usbs.some(function (u) { return u.mount_path === path; });
+      }
+
+      function bumpPathEpoch(path) {
+        const next = (state.scanEpochByPath[path] || 0) + 1;
+        state.scanEpochByPath[path] = next;
+        return next;
       }
 
       function updateTechBox() {
@@ -1134,18 +1186,46 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 
       function setBusy(busy) {
         state.busy = Boolean(busy);
-        const noTarget = !state.activePath;
+        const noTarget = !state.activePath || state.shutdownDone;
         el.btnProtect.disabled = state.busy || noTarget;
         el.btnClean.disabled = state.busy || noTarget;
         el.btnCopy.disabled = state.busy || noTarget;
-        el.refreshUsbBtn.disabled = state.busy;
+        el.refreshUsbBtn.disabled = state.busy || state.shutdownDone;
         el.loadQuarantineBtn.disabled = state.busy || noTarget;
         el.selftestRoBtn.disabled = state.busy || noTarget;
       }
 
+      function updateGuardVisual() {
+        if (state.shutdownDone) {
+          el.guardToggleBtn.className = 'pill guard-btn';
+          el.guardToggleBtn.setAttribute('aria-pressed', 'false');
+          el.guardDot.className = 'dot paused';
+          el.guardText.textContent = 'Đã tắt';
+          return;
+        }
+        if (state.disconnectedBanner) {
+          el.guardToggleBtn.className = 'pill pill-crimson guard-btn';
+          el.guardToggleBtn.setAttribute('aria-pressed', String(state.guardLive));
+          el.guardDot.className = 'dot error';
+          el.guardText.textContent = 'Mất kết nối';
+          return;
+        }
+        if (state.guardLive) {
+          el.guardToggleBtn.className = 'pill pill-emerald guard-btn';
+          el.guardToggleBtn.setAttribute('aria-pressed', 'true');
+          el.guardDot.className = 'dot live';
+          el.guardText.textContent = 'Tự quét đang bật';
+        } else {
+          el.guardToggleBtn.className = 'pill guard-btn';
+          el.guardToggleBtn.setAttribute('aria-pressed', 'false');
+          el.guardDot.className = 'dot paused';
+          el.guardText.textContent = 'Tự quét tạm dừng';
+        }
+      }
+
       async function apiFetch(method, path, bodyObj) {
         const headers = {
-          'X-USBAT-Token': TOKEN
+          'X-USBAT-Token': CSRF_TOKEN
         };
         const init = {
           method: method,
@@ -1178,7 +1258,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           return { text: '🟡 Chưa bảo vệ', cls: 'pill pill-amber' };
         }
         if (usb.sealed) {
-          return { text: '✅ An toàn', cls: 'pill pill-emerald' };
+          return { text: '🔒 Đã niêm phong (chưa quét)', cls: 'pill pill-amber' };
         }
         return { text: '🟡 Chưa bảo vệ', cls: 'pill pill-amber' };
       }
@@ -1211,8 +1291,10 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         }
 
         const nodes = items.map(function (usb) {
-          const btn = createEl('button', 'usb-item' + (usb.mount_path === state.activePath ? ' selected' : ''));
+          const isSelected = usb.mount_path === state.activePath;
+          const btn = createEl('button', 'usb-item' + (isSelected ? ' selected' : ''));
           btn.type = 'button';
+          btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
 
           const info = createEl('div', 'usb-info');
           const title = usb.label && usb.label.trim() ? usb.label.trim() : usb.mount_path;
@@ -1234,7 +1316,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           btn.appendChild(badge);
 
           btn.addEventListener('click', function () {
-            state.activePath = usb.mount_path;
+            setActivePath(usb.mount_path);
             renderUsbList();
             setBusy(state.busy);
           });
@@ -1246,24 +1328,39 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         setBusy(state.busy);
       }
 
-      async function silentScanUsb(mountPath, notifyIfBad) {
+      async function silentScanUsb(mountPath, notifyIfBad, fromManualApply) {
+        const myEpoch = bumpPathEpoch(mountPath);
+        const allowNonUsb = Boolean(fromManualApply || isManualTarget(mountPath));
         try {
-          const data = await apiFetch('POST', '/api/scan', { path: mountPath });
+          const payload = { path: mountPath };
+          if (allowNonUsb) {
+            payload.allow_non_usb = true;
+          }
+          const data = await apiFetch('POST', '/api/scan', payload);
+          if (state.shutdownDone || state.scanEpochByPath[mountPath] !== myEpoch) {
+            return true;
+          }
           const report = data.report || {};
           const verdict = report.verdict || '';
           if (verdict === 'Clean') {
             state.statusByPath[mountPath] = report.manifest_present ? 'safe' : 'unprotected';
+            if (notifyIfBad) {
+              showToast('Đã kiểm tra USB ' + mountPath + ': không phát hiện mã độc.', 'tone-emerald', 3500);
+            } else if (fromManualApply) {
+              showToast('Đã chọn mục tiêu: ' + mountPath, 'tone-emerald', 3500);
+            }
           } else if (verdict === 'Infected' || verdict === 'Suspicious' || verdict === 'Tampered') {
             state.statusByPath[mountPath] = 'virus';
-            if (notifyIfBad) {
+            if (notifyIfBad || fromManualApply) {
               const count = Array.isArray(report.findings) ? report.findings.length : 0;
               showToast(
-                'Phát hiện dấu hiệu nguy hiểm trên USB mới cắm (' + count + ' mục). Bấm "Quét & Làm sạch" để xử lý ngay.',
-                'tone-crimson'
+                'Phát hiện dấu hiệu nguy hiểm trên ' + mountPath + ' (' + count + ' mục). Bấm "Quét & Làm sạch" để xử lý ngay.',
+                'tone-crimson',
+                0
               );
               renderResult(
                 'tone-crimson',
-                'Phát hiện tệp nguy hiểm trên USB mới cắm',
+                'Phát hiện tệp nguy hiểm trên USB',
                 'Hãy bấm nút "Quét & Làm sạch" để dọn virus và mở lại các thư mục bị ẩn.',
                 ['Tìm thấy ' + count + ' dấu hiệu bất thường trên ' + mountPath + '.'],
                 data
@@ -1271,15 +1368,31 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
             }
           }
           renderUsbList();
-        } catch (_) {
-          // Ignore silent scan errors when USB is ejected mid-poll.
+          return true;
+        } catch (err) {
+          if (fromManualApply && state.scanEpochByPath[mountPath] === myEpoch) {
+            showToast('Đường dẫn không hợp lệ hoặc bị chặn: ' + err.message, 'tone-crimson', 0);
+          }
+          return false;
         }
       }
 
       async function pollUsbs(isAuto) {
+        if (state.shutdownDone) return;
         if (isAuto && !state.guardLive) return;
+        if (state.pollInFlight) return;
+        state.pollInFlight = true;
         try {
           const data = await apiFetch('GET', '/api/usbs');
+          if (state.shutdownDone) return;
+
+          if (state.consecutivePollErrors >= 3 || state.disconnectedBanner) {
+            state.disconnectedBanner = false;
+            updateGuardVisual();
+            hideToast();
+          }
+          state.consecutivePollErrors = 0;
+
           const usbs = Array.isArray(data.usbs) ? data.usbs : [];
           const nextSet = new Set(usbs.map(function (u) { return u.mount_path; }));
           const newlyAdded = usbs.filter(function (u) { return !state.knownMounts.has(u.mount_path); });
@@ -1291,9 +1404,9 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           const stillPresent = usbs.some(function (u) { return u.mount_path === state.activePath; })
             || (state.manualPath && state.activePath === state.manualPath);
           if (!stillPresent) {
-            state.activePath = usbs.length > 0 ? usbs[0].mount_path : state.manualPath;
+            setActivePath(usbs.length > 0 ? usbs[0].mount_path : state.manualPath);
           } else if (!state.activePath && usbs.length > 0) {
-            state.activePath = usbs[0].mount_path;
+            setActivePath(usbs[0].mount_path);
           }
 
           renderUsbList();
@@ -1301,22 +1414,62 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           if (!state.firstPollDone) {
             state.firstPollDone = true;
             for (let i = 0; i < usbs.length; i += 1) {
-              silentScanUsb(usbs[i].mount_path, false);
+              silentScanUsb(usbs[i].mount_path, false, false);
             }
           } else if (newlyAdded.length > 0) {
             const firstNew = newlyAdded[0];
-            state.activePath = firstNew.mount_path;
+            setActivePath(firstNew.mount_path);
             renderUsbList();
-            showToast('Đã nhận USB mới: ' + (firstNew.label || firstNew.mount_path) + ' — đang tự kiểm tra an toàn...', 'tone-emerald');
+            showToast('Đã nhận USB mới: ' + (firstNew.label || firstNew.mount_path) + ' — đang tự kiểm tra an toàn...', 'tone-emerald', 0);
             for (let i = 0; i < newlyAdded.length; i += 1) {
-              silentScanUsb(newlyAdded[i].mount_path, true);
+              silentScanUsb(newlyAdded[i].mount_path, true, false);
             }
           }
         } catch (err) {
-          if (!isAuto) {
-            showToast('Không thể làm mới danh sách USB: ' + err.message, 'tone-amber');
+          state.consecutivePollErrors += 1;
+          if (state.consecutivePollErrors >= 3) {
+            state.disconnectedBanner = true;
+            updateGuardVisual();
+            showToast(
+              'Mất kết nối tới máy chủ cục bộ USB An Toàn. Ứng dụng có thể đã bị đóng — hãy mở lại để tiếp tục.',
+              'tone-crimson',
+              0
+            );
+          } else if (!isAuto) {
+            showToast('Không thể làm mới danh sách USB: ' + err.message, 'tone-amber', 4000);
           }
+        } finally {
+          state.pollInFlight = false;
         }
+      }
+
+      function scheduleNextPoll() {
+        if (state.shutdownDone) return;
+        if (state.pollTimerId !== null) {
+          clearTimeout(state.pollTimerId);
+        }
+        state.pollTimerId = setTimeout(async function () {
+          state.pollTimerId = null;
+          await pollUsbs(true);
+          scheduleNextPoll();
+        }, 2500);
+      }
+
+      function scheduleNextHeartbeat() {
+        if (state.shutdownDone) return;
+        if (state.heartbeatTimerId !== null) {
+          clearTimeout(state.heartbeatTimerId);
+        }
+        state.heartbeatTimerId = setTimeout(async function () {
+          state.heartbeatTimerId = null;
+          if (state.shutdownDone) return;
+          try {
+            await apiFetch('POST', '/api/heartbeat', {});
+          } catch (_) {
+            // Poll error counter handles persistent disconnect alerts.
+          }
+          scheduleNextHeartbeat();
+        }, 10000);
       }
 
       async function loadAutostart() {
@@ -1324,12 +1477,14 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           const data = await apiFetch('GET', '/api/autostart');
           const st = data.status || {};
           state.autostartSupported = st.supported !== false;
-          el.autostartToggle.checked = Boolean(st.enabled);
+          const isEnabled = Boolean(st.enabled);
+          el.autostartToggle.checked = isEnabled;
+          el.autostartToggle.setAttribute('aria-checked', String(isEnabled));
           el.autostartToggle.disabled = !state.autostartSupported;
-          el.autostartHint.textContent = st.enabled
+          el.autostartHint.textContent = isEnabled
             ? 'Đang bật (tự quét khi cắm USB)'
             : (state.autostartSupported ? 'Đang tắt' : 'Không hỗ trợ trên môi trường này');
-        } catch (err) {
+        } catch (_) {
           el.autostartToggle.disabled = true;
           el.autostartHint.textContent = 'Không kiểm tra được';
         }
@@ -1342,13 +1497,20 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         try {
           const data = await apiFetch('POST', '/api/autostart', { enabled: want });
           const st = data.status || {};
-          el.autostartToggle.checked = Boolean(st.enabled);
-          el.autostartHint.textContent = st.enabled ? 'Đang bật (tự quét khi cắm USB)' : 'Đang tắt';
-          showToast(st.detail_vi || (st.enabled ? 'Đã bật tự chạy khi khởi động máy.' : 'Đã tắt tự chạy khi khởi động máy.'), 'tone-emerald');
+          const isEnabled = Boolean(st.enabled);
+          el.autostartToggle.checked = isEnabled;
+          el.autostartToggle.setAttribute('aria-checked', String(isEnabled));
+          el.autostartHint.textContent = isEnabled ? 'Đang bật (tự quét khi cắm USB)' : 'Đang tắt';
+          showToast(
+            st.detail_vi || (isEnabled ? 'Đã bật tự chạy khi khởi động máy.' : 'Đã tắt tự chạy khi khởi động máy.'),
+            'tone-emerald',
+            4000
+          );
         } catch (err) {
           el.autostartToggle.checked = !want;
+          el.autostartToggle.setAttribute('aria-checked', String(!want));
           el.autostartHint.textContent = !want ? 'Đang bật (tự quét khi cắm USB)' : 'Đang tắt';
-          showToast('Không thể đổi cài đặt tự chạy: ' + err.message, 'tone-crimson');
+          showToast('Không thể đổi cài đặt tự chạy: ' + err.message, 'tone-crimson', 0);
         } finally {
           el.autostartToggle.disabled = !state.autostartSupported;
         }
@@ -1356,10 +1518,18 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 
       function requireTargetPath() {
         if (!state.activePath) {
-          showToast('Chưa có ổ USB nào được chọn. Hãy cắm USB hoặc chọn thư mục trong Tùy chọn nâng cao.', 'tone-amber');
+          showToast('Chưa có ổ USB nào được chọn. Hãy cắm USB hoặc chọn thư mục trong Tùy chọn nâng cao.', 'tone-amber', 4000);
           return '';
         }
         return state.activePath;
+      }
+
+      function buildTargetPayload(target, extra) {
+        const obj = Object.assign({ path: target }, extra || {});
+        if (isManualTarget(target)) {
+          obj.allow_non_usb = true;
+        }
+        return obj;
       }
 
       // Action 1: Bảo vệ USB này
@@ -1367,10 +1537,11 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         const target = requireTargetPath();
         if (!target) return;
         hideToast();
+        bumpPathEpoch(target);
         setBusy(true);
         renderWorking('Đang kiểm tra và bảo vệ USB...', 'Phần mềm đang tự động dọn mối nguy hiểm (nếu có) và bật lớp bảo vệ cho tài liệu của bạn.');
         try {
-          const data = await apiFetch('POST', '/api/oneclick-protect', { path: target });
+          const data = await apiFetch('POST', '/api/oneclick-protect', buildTargetPayload(target));
           const r = data.report || {};
           const bullets = [];
           if (typeof r.files_protected === 'number') {
@@ -1383,7 +1554,8 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
             bullets.push('Đã hiện lại ' + r.unhidden_count + ' thư mục/tệp từng bị virus ẩn.');
           }
           const isOk = r.status === 'PROTECTED' || r.status === 'CLEANED_AND_PROTECTED';
-          state.statusByPath[target] = isOk ? 'safe' : 'unprotected';
+          state.statusByPath[target] = isOk ? 'safe' : 'virus';
+          bumpPathEpoch(target);
           renderResult(
             isOk ? 'tone-emerald' : 'tone-amber',
             r.headline_vi || (isOk ? 'USB của bạn đã được bảo vệ an toàn' : 'USB cần kiểm tra thêm'),
@@ -1404,10 +1576,11 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         const target = requireTargetPath();
         if (!target) return;
         hideToast();
+        bumpPathEpoch(target);
         setBusy(true);
         renderWorking('Đang quét virus và làm sạch USB...', 'Phần mềm đang kiểm tra toàn bộ tệp và khôi phục các thư mục bị ẩn.');
         try {
-          const data = await apiFetch('POST', '/api/oneclick-clean', { path: target });
+          const data = await apiFetch('POST', '/api/oneclick-clean', buildTargetPayload(target));
           const r = data.report || {};
           const bullets = [];
           if (Array.isArray(r.friendly_findings)) {
@@ -1426,9 +1599,11 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
             tone = 'tone-amber';
             state.statusByPath[target] = 'virus';
           } else {
-            const matched = state.usbs.find(function (u) { return u.mount_path === target; });
-            state.statusByPath[target] = (matched && matched.sealed) ? 'safe' : 'unprotected';
+            const scanObj = r.scan || {};
+            const hasVerifiedSeal = Boolean(scanObj.manifest_present) && scanObj.manifest_signature_valid === true;
+            state.statusByPath[target] = hasVerifiedSeal ? 'safe' : 'unprotected';
           }
+          bumpPathEpoch(target);
           renderResult(
             tone,
             r.headline_vi || 'Đã hoàn tất quét & làm sạch USB',
@@ -1453,19 +1628,19 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         renderWorking('Đang chép tài liệu sạch về máy...', 'Tệp nguy hiểm sẽ bị chặn và tài liệu văn phòng có mã ẩn sẽ được làm sạch tự động.');
         try {
           const customDest = (el.customDestInput.value || '').trim();
-          const payload = {
-            path: target,
-            open_folder: true
-          };
+          const extra = { open_folder: true };
           if (customDest) {
-            payload.dest_dir = customDest;
+            extra.dest_dir = customDest;
           }
-          const data = await apiFetch('POST', '/api/oneclick-copy', payload);
+          const data = await apiFetch('POST', '/api/oneclick-copy', buildTargetPayload(target, extra));
           const r = data.report || {};
+          const copiedCount = Number(r.copied_count || 0);
+          const disarmedCount = Number(r.disarmed_count || 0);
+          const totalSafe = copiedCount + disarmedCount;
           const bullets = [];
-          bullets.push('Đã chép an toàn: ' + (r.copied_count || 0) + ' tài liệu.');
-          if (r.disarmed_count > 0) {
-            bullets.push('Đã tự làm sạch mã ẩn trong ' + r.disarmed_count + ' tệp Office.');
+          bullets.push('Đã chép an toàn: ' + totalSafe + ' tài liệu.');
+          if (disarmedCount > 0) {
+            bullets.push('Đã tự làm sạch mã ẩn trong ' + disarmedCount + ' tệp Office.');
           }
           if (r.blocked_count > 0) {
             bullets.push('Đã chặn ' + r.blocked_count + ' tệp nguy hiểm không cho vào máy.');
@@ -1476,7 +1651,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           if (r.folder_opened) {
             bullets.push('Thư mục chứa tài liệu sạch đã được mở sẵn trên màn hình.');
           }
-          const tone = r.blocked_count > 0 && r.copied_count === 0 ? 'tone-amber' : 'tone-emerald';
+          const tone = r.blocked_count > 0 && totalSafe === 0 ? 'tone-amber' : 'tone-emerald';
           renderResult(
             tone,
             r.headline_vi || 'Đã lấy tài liệu sạch về máy',
@@ -1497,7 +1672,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         if (!target) return;
         setBusy(true);
         try {
-          const data = await apiFetch('POST', '/api/quarantine', { path: target });
+          const data = await apiFetch('POST', '/api/quarantine', buildTargetPayload(target));
           const items = Array.isArray(data.items) ? data.items : [];
           if (items.length === 0) {
             el.quarantineList.replaceChildren(
@@ -1525,7 +1700,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           state.lastRawResponse = data;
           updateTechBox();
         } catch (err) {
-          showToast('Không đọc được Kho Cách Ly: ' + err.message, 'tone-amber');
+          showToast('Không đọc được Kho Cách Ly: ' + err.message, 'tone-amber', 4500);
         } finally {
           setBusy(false);
         }
@@ -1536,12 +1711,14 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           'Bạn có chắc muốn khôi phục tệp "' + (displayName || qName) + '" ra lại USB không? Chỉ khôi phục nếu bạn chắc chắn tệp này an toàn.'
         );
         if (!ok) return;
+        bumpPathEpoch(target);
         setBusy(true);
         try {
-          const data = await apiFetch('POST', '/api/restore', {
-            path: target,
-            quarantine_name: qName
-          });
+          const data = await apiFetch(
+            'POST',
+            '/api/restore',
+            buildTargetPayload(target, { quarantine_name: qName })
+          );
           const r = data.report || {};
           renderResult(
             'tone-emerald',
@@ -1552,7 +1729,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           );
           await loadQuarantine();
         } catch (err) {
-          showToast('Khôi phục thất bại: ' + err.message, 'tone-crimson');
+          showToast('Khôi phục thất bại: ' + err.message, 'tone-crimson', 0);
         } finally {
           setBusy(false);
         }
@@ -1565,7 +1742,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         setBusy(true);
         renderWorking('Đang kiểm tra khóa chống ghi cứng...', 'Kiểm tra xem USB có công tắc hoặc chế độ chỉ đọc phần cứng hay không.');
         try {
-          const data = await apiFetch('POST', '/api/selftest-ro', { path: target });
+          const data = await apiFetch('POST', '/api/selftest-ro', buildTargetPayload(target));
           const r = data.report || {};
           const isRo = Boolean(r.is_hardware_readonly);
           renderResult(
@@ -1594,40 +1771,45 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 
       // Event wiring
       el.guardToggleBtn.addEventListener('click', function () {
+        if (state.shutdownDone) return;
         state.guardLive = !state.guardLive;
+        updateGuardVisual();
         if (state.guardLive) {
-          el.guardToggleBtn.className = 'pill pill-emerald guard-btn';
-          el.guardDot.className = 'dot live';
-          el.guardText.textContent = 'Tự quét đang bật';
           pollUsbs(false);
-        } else {
-          el.guardToggleBtn.className = 'pill guard-btn';
-          el.guardDot.className = 'dot paused';
-          el.guardText.textContent = 'Tự quét tạm dừng';
         }
       });
 
       el.themeBtn.addEventListener('click', function () {
+        userThemeOverride = true;
         const root = document.documentElement;
         const cur = root.getAttribute('data-theme');
         if (cur === 'dark') {
           root.setAttribute('data-theme', 'light');
-        } else if (cur === 'light') {
-          root.setAttribute('data-theme', 'dark');
         } else {
-          const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-          root.setAttribute('data-theme', prefersDark ? 'light' : 'dark');
+          root.setAttribute('data-theme', 'dark');
         }
       });
 
       el.shutdownBtn.addEventListener('click', async function () {
+        if (state.shutdownDone) return;
         if (!window.confirm('Đóng ứng dụng USB An Toàn đang chạy trên máy này?')) return;
         setBusy(true);
         try {
           await apiFetch('POST', '/api/shutdown', {});
+          state.shutdownDone = true;
+          if (state.pollTimerId !== null) {
+            clearTimeout(state.pollTimerId);
+            state.pollTimerId = null;
+          }
+          if (state.heartbeatTimerId !== null) {
+            clearTimeout(state.heartbeatTimerId);
+            state.heartbeatTimerId = null;
+          }
+          updateGuardVisual();
+          setBusy(false);
           renderResult('tone-emerald', 'Đã đóng ứng dụng an toàn', 'Bạn có thể đóng tab trình duyệt này.', []);
         } catch (err) {
-          showToast('Không thể tắt ứng dụng: ' + err.message, 'tone-amber');
+          showToast('Không thể tắt ứng dụng: ' + err.message, 'tone-amber', 4000);
           setBusy(false);
         }
       });
@@ -1640,17 +1822,32 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       el.btnClean.addEventListener('click', runOneClickClean);
       el.btnCopy.addEventListener('click', runOneClickCopy);
 
-      el.applyManualBtn.addEventListener('click', function () {
+      el.applyManualBtn.addEventListener('click', async function () {
         const val = (el.manualPathInput.value || '').trim();
         if (!val) {
-          showToast('Vui lòng nhập đường dẫn thư mục hoặc ổ USB.', 'tone-amber');
+          showToast('Vui lòng nhập đường dẫn thư mục hoặc ổ USB.', 'tone-amber', 4000);
           return;
         }
+        const prevManual = state.manualPath;
+        const prevActive = state.activePath;
         state.manualPath = val;
-        state.activePath = val;
+        setActivePath(val);
         renderUsbList();
-        showToast('Đã chọn mục tiêu: ' + val, 'tone-emerald');
-        silentScanUsb(val, false);
+        const ok = await silentScanUsb(val, false, true);
+        if (!ok) {
+          state.manualPath = prevManual;
+          setActivePath(prevActive || (state.usbs.length > 0 ? state.usbs[0].mount_path : ''));
+          renderUsbList();
+        }
+      });
+
+      el.clearManualBtn.addEventListener('click', function () {
+        el.manualPathInput.value = '';
+        state.manualPath = '';
+        const fallback = state.usbs.length > 0 ? state.usbs[0].mount_path : '';
+        setActivePath(fallback);
+        renderUsbList();
+        showToast('Đã bỏ chọn đường dẫn thủ công.', 'tone-emerald', 3000);
       });
 
       el.manualPathInput.addEventListener('keydown', function (ev) {
@@ -1662,7 +1859,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 
       el.clearDestBtn.addEventListener('click', function () {
         el.customDestInput.value = '';
-        showToast('Đã khôi phục thư mục lưu mặc định trên Desktop.', 'tone-emerald');
+        showToast('Đã khôi phục thư mục lưu mặc định trên Desktop.', 'tone-emerald', 3000);
       });
 
       el.loadQuarantineBtn.addEventListener('click', loadQuarantine);
@@ -1670,11 +1867,12 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       el.showTechToggle.addEventListener('change', updateTechBox);
 
       // Boot
+      updateGuardVisual();
       Promise.all([initHealth(), loadAutostart()]).then(function () {
-        pollUsbs(false);
-        setInterval(function () {
-          pollUsbs(true);
-        }, 2500);
+        pollUsbs(false).then(function () {
+          scheduleNextPoll();
+        });
+        scheduleNextHeartbeat();
       });
     })();
   </script>
@@ -1682,10 +1880,11 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 </html>
 "##;
 
-/// Render the self-contained dashboard HTML injecting the ephemeral 256-bit hex session token
-/// and tool version string. Both inputs are strictly validated/safe ASCII strings.
-pub fn render_dashboard_html(session_token: &str, tool_version: &str) -> String {
+/// Render the self-contained dashboard HTML injecting the ephemeral CSRF token,
+/// per-response CSP script nonce, and tool version string.
+pub fn render_dashboard_html(csrf_token: &str, csp_nonce: &str, tool_version: &str) -> String {
     DASHBOARD_HTML_TEMPLATE
-        .replace("__USBAT_SESSION_TOKEN__", session_token)
+        .replace("__USBAT_CSRF_TOKEN__", csrf_token)
+        .replace("__USBAT_CSP_NONCE__", csp_nonce)
         .replace("__USBAT_TOOL_VERSION__", tool_version)
 }

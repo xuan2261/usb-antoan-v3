@@ -80,7 +80,7 @@ enum Commands {
     /// Liệt kê các thiết bị lưu trữ và đánh giá Pre-Flight Drive Safety Guard
     Inspect(InspectArgs),
     /// Cấp phát và cứng hóa USB An Toàn theo quy trình 9 giai đoạn fail-closed
-    Provision(ProvisionArgs),
+    Provision(Box<ProvisionArgs>),
     /// Giám định tính toàn vẹn USB An Toàn (chạy không cần quyền Administrator)
     Verify(VerifyArgs),
     /// Tạo cặp khóa ký số Ed25519 cho tổ chức cấp phát
@@ -510,10 +510,28 @@ struct SimpleErrorOutput {
     error: String,
 }
 
+fn filter_launch_args<I>(args: I) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut iter = args.into_iter();
+    let mut filtered = Vec::new();
+    if let Some(prog) = iter.next() {
+        filtered.push(prog);
+    }
+    for arg in iter {
+        if arg.to_str().is_some_and(|s| s.starts_with("-psn_")) {
+            continue;
+        }
+        filtered.push(arg);
+    }
+    filtered
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(filter_launch_args(env::args_os()));
     let code = match cli.command {
-        None => webui::run_ui(webui::UiArgs::default()),
+        None => webui::run_ui_with_console_detach(webui::UiArgs::default(), true),
         Some(Commands::Ui(args)) => webui::run_ui(args),
         Some(Commands::Autostart(args)) => run_autostart(args),
         Some(Commands::Watch(args)) => watch::run_watch(args),
@@ -526,7 +544,7 @@ fn main() -> ExitCode {
         Some(Commands::Restore(args)) => run_restore(args),
         Some(Commands::SelftestRo(args)) => run_selftest_ro(args),
         Some(Commands::Inspect(args)) => run_inspect(args),
-        Some(Commands::Provision(args)) => run_provision(args),
+        Some(Commands::Provision(args)) => run_provision(*args),
         Some(Commands::Verify(args)) => run_verify(args),
         Some(Commands::Keygen(args)) => run_keygen(args),
         Some(Commands::AuditVerify(args)) => run_audit_verify(args),
@@ -744,8 +762,10 @@ fn run_inspect(args: InspectArgs) -> u8 {
         }
     };
 
-    let mut policy = SafetyPolicy::default();
-    policy.allow_fixed_usb_override = args.allow_fixed_usb;
+    let policy = SafetyPolicy {
+        allow_fixed_usb_override: args.allow_fixed_usb,
+        ..Default::default()
+    };
 
     let evaluated = filter_safe_drives(&drives, &policy);
     let mut allowed_count = 0usize;
@@ -1648,7 +1668,7 @@ fn run_clean(args: CleanArgs) -> u8 {
         print_clean_human(&report);
     }
 
-    EXIT_OK
+    exit_code_for_scan_verdict(report.post_scan_verdict)
 }
 
 fn print_safe_copy_human(report: &SafeCopyReport) {
@@ -1877,12 +1897,20 @@ mod tests {
     }
 
     #[test]
-    fn clap_zero_args_defaults_to_none_for_double_click_ui() {
+    fn clap_zero_args_and_macos_psn_args_default_to_none_for_double_click_ui() {
         let cli = Cli::try_parse_from(["usbat-cli"]).expect("zero-arg double-click parse");
         assert!(cli.command.is_none());
+        let psn_filtered = filter_launch_args([
+            std::ffi::OsString::from("usbat-cli"),
+            std::ffi::OsString::from("-psn_0_987654"),
+        ]);
+        let cli_psn = Cli::try_parse_from(psn_filtered).expect("LaunchServices -psn_* parse");
+        assert!(cli_psn.command.is_none());
+
         let default_ui = webui::UiArgs::default();
         assert_eq!(default_ui.port, 0);
         assert!(!default_ui.no_open);
+        assert!(!default_ui.no_idle_exit);
         assert!(!default_ui.smoke_test);
     }
 
@@ -2378,7 +2406,7 @@ mod tests {
 
     #[test]
     fn verify_and_scan_exit_codes_match_contract() {
-        assert_eq!(TOOL_VERSION, "3.3.0");
+        assert_eq!(TOOL_VERSION, "3.3.1");
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Pass), 0);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Fail), 2);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Tampered), 3);
@@ -2388,6 +2416,26 @@ mod tests {
         assert_eq!(exit_code_for_scan_verdict(ScanVerdict::Tampered), 3);
         assert_eq!(exit_code_for_core_error(ErrorCode::Err07VolumeLockedByProcess), 5);
         assert_eq!(exit_code_for_core_error(ErrorCode::Err03UnsafeDriveBlocked), 4);
+    }
+
+    #[test]
+    fn clean_returns_nonzero_when_threats_remain_after_clean() {
+        let dir = tempdir().expect("clean fail tempdir");
+        // PDF with active JS is Suspicious (quarantine_recommended == false), so clean leaves it
+        // intact and post_scan_verdict remains Suspicious -> exit code 2 (EXIT_VERIFY_FAIL).
+        fs::write(
+            dir.path().join("Active.pdf"),
+            b"%PDF-1.7\n1 0 obj << /OpenAction << /JavaScript (app.alert(1)) >> >>\n%%EOF",
+        )
+        .expect("write active pdf");
+
+        let code = run_clean(CleanArgs {
+            path: Some(dir.path().to_path_buf()),
+            key_dir: None,
+            verifying_key_hex: None,
+            json: true,
+        });
+        assert_eq!(code, EXIT_VERIFY_FAIL);
     }
 
     #[test]

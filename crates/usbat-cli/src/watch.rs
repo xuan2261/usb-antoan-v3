@@ -1,20 +1,29 @@
-//! Cross-OS Real-Time USB Auto-Guard (`usbat-cli watch`) for **USB An Toàn v3.2**.
+//! Cross-OS Real-Time USB Auto-Guard (`usbat-cli watch`) for **USB An Toàn v3.3**.
 //!
-//! Polls `usbat_core::mount::discover_mounted_usbs()` + `diff_mounted_usbs()`, automatically
-//! scans newly attached removable USBs read-only by default (optional `--auto-clean`), and
-//! dispatches best-effort non-blocking native desktop notifications on macOS/Linux when
-//! threats or seal tampering are detected.
+//! Polls `usbat_core::mount::discover_mounted_usbs()` and diffs mounts keyed on
+//! `(mount_path, label, total_bytes)`, automatically scans newly attached removable USBs
+//! read-only by default (optional `--auto-clean`), enforces a per-user single-instance
+//! lockfile in continuous mode, and dispatches best-effort non-blocking native desktop
+//! notifications on Windows (`Shell_NotifyIconW`), macOS (`osascript`), and Linux (`notify-send`).
 
+use std::collections::HashSet;
+use std::env;
+#[cfg(windows)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use chrono::{SecondsFormat, Utc};
 use clap::Args;
 use serde::Serialize;
 
-use usbat_core::mount::{diff_mounted_usbs, discover_mounted_usbs, MountedUsbInfo};
+use usbat_core::mount::{discover_mounted_usbs, MountedUsbInfo};
+use usbat_core::shield::{ThreatFinding, ThreatKind};
 use usbat_core::vault::{clean_usb, scan_usb, CleanReport, ScanReport, ScanVerdict};
 use usbat_core::TOOL_VERSION;
 
@@ -36,9 +45,13 @@ pub struct WatchArgs {
     #[arg(long)]
     pub once: bool,
 
-    /// Tự động cách ly mã độc & mở ẩn khi phát hiện mối đe dọa (mặc định tắt: chỉ quét chỉ đọc)
+    /// Tự động cách ly mã độc rõ ràng & mở ẩn khi phát hiện mối đe dọa (mặc định tắt: chỉ quét chỉ đọc)
     #[arg(long)]
     pub auto_clean: bool,
+
+    /// Cũng tự động cách ly tệp thực thi/trình cài đặt trên USB chưa niêm phong khi bật --auto-clean
+    #[arg(long)]
+    pub auto_clean_all: bool,
 
     /// Thư mục chứa khóa cá nhân Ed25519 (mặc định tự nạp personal.pub nếu có)
     #[arg(long)]
@@ -88,6 +101,213 @@ struct WatchStartNotice {
     auto_clean: bool,
 }
 
+#[derive(Debug)]
+struct WatchInstanceLock {
+    path: PathBuf,
+    #[cfg(windows)]
+    _file: File,
+    #[cfg(not(windows))]
+    token: String,
+}
+
+#[cfg(not(windows))]
+fn active_watch_tokens() -> &'static std::sync::Mutex<HashSet<String>> {
+    use std::sync::{Mutex, OnceLock};
+    static ACTIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+impl Drop for WatchInstanceLock {
+    fn drop(&mut self) {
+        #[cfg(not(windows))]
+        {
+            if let Ok(mut guard) = active_watch_tokens().lock() {
+                guard.remove(&self.token);
+            }
+            if let Ok(content) = fs::read_to_string(&self.path) {
+                let mut lines = content.lines();
+                let _pid = lines.next();
+                let file_tok = lines.next().map(str::trim);
+                if file_tok == Some(self.token.as_str()) {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            // Keep path cleanup best-effort; handle drops right after this body.
+            let _ = &self.path;
+        }
+    }
+}
+
+fn default_watch_lock_path() -> PathBuf {
+    let raw_user = env::var("USERNAME")
+        .or_else(|_| env::var("USER"))
+        .unwrap_or_else(|_| "user".to_string());
+    let sanitized: String = raw_user
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let tag = if sanitized.is_empty() {
+        "user"
+    } else {
+        sanitized.as_str()
+    };
+    env::temp_dir().join(format!("usbat_watch_{tag}.lock"))
+}
+
+#[cfg(not(windows))]
+fn is_unix_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        if !proc_dir.exists() {
+            return false;
+        }
+        // Treat zombies ('Z') as dead so stale locks recover cleanly.
+        if let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) {
+            if let Some(after_comm) = stat.rsplit_once(')') {
+                if after_comm.1.trim_start().starts_with('Z') {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
+fn acquire_watch_lock_at(lock_path: &Path) -> Result<WatchInstanceLock, String> {
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        if let Ok(meta) = fs::symlink_metadata(lock_path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Từ chối khóa phiên Auto-Guard vì '{}' là liên kết tượng trưng.",
+                    lock_path.display()
+                ));
+            }
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(lock_path)
+            .map_err(|_| {
+                "Auto-Guard (usbat-cli watch) đã có một phiên khác đang chạy cho người dùng này."
+                    .to_string()
+            })?;
+        let _ = writeln!(file, "{}", std::process::id());
+        let _ = file.flush();
+        Ok(WatchInstanceLock {
+            path: lock_path.to_path_buf(),
+            _file: file,
+        })
+    }
+
+    #[cfg(not(windows))]
+    {
+        use rand::RngCore;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let my_pid = std::process::id();
+        let mut tok_bytes = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut tok_bytes);
+        let my_token = hex::encode(tok_bytes);
+
+        for attempt in 0..3 {
+            if let Ok(meta) = fs::symlink_metadata(lock_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Từ chối khóa phiên Auto-Guard vì '{}' là liên kết tượng trưng.",
+                        lock_path.display()
+                    ));
+                }
+            }
+
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(lock_path)
+            {
+                Ok(mut f) => {
+                    if let Ok(mut guard) = active_watch_tokens().lock() {
+                        guard.insert(my_token.clone());
+                    }
+                    let _ = writeln!(f, "{my_pid}\n{my_token}");
+                    let _ = f.sync_all();
+                    return Ok(WatchInstanceLock {
+                        path: lock_path.to_path_buf(),
+                        token: my_token,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let mut raw = fs::read_to_string(lock_path).unwrap_or_default();
+                    if raw.trim().is_empty() && attempt == 0 {
+                        thread::sleep(Duration::from_millis(40));
+                        raw = fs::read_to_string(lock_path).unwrap_or_default();
+                    }
+                    let mut lines = raw.lines();
+                    let existing_pid = lines.next().and_then(|s| s.trim().parse::<u32>().ok());
+                    let existing_tok = lines.next().map(str::trim);
+                    if let Some(pid) = existing_pid {
+                        let same_proc_active = pid == my_pid
+                            && existing_tok.is_some_and(|t| {
+                                active_watch_tokens()
+                                    .lock()
+                                    .map(|g| g.contains(t))
+                                    .unwrap_or(false)
+                            });
+                        let other_proc_alive = pid != my_pid && is_unix_pid_alive(pid);
+                        if same_proc_active || other_proc_alive {
+                            return Err(format!(
+                                "Auto-Guard (usbat-cli watch) đã có phiên khác đang chạy (PID {pid})."
+                            ));
+                        }
+                    }
+                    // Stale or corrupt lockfile from crashed process — clean up and retry.
+                    let _ = fs::remove_file(lock_path);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Không thể tạo tệp khóa phiên Auto-Guard '{}': {e}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+        Err("Không thể chiếm quyền chạy đơn tiến trình Auto-Guard.".to_string())
+    }
+}
+
 pub fn run_watch(args: WatchArgs) -> u8 {
     let verifying_key = match resolve_personal_verifying_key(
         args.verifying_key_hex.as_deref(),
@@ -101,15 +321,17 @@ pub fn run_watch(args: WatchArgs) -> u8 {
     };
 
     let interval_ms = args.interval_ms.max(MIN_POLL_INTERVAL_MS);
+    let enable_notifications = !args.json;
 
     if args.once {
         let current = discover_mounted_usbs();
-        let events = process_mount_diff(
+        let (events, notify_handles) = process_mount_diff_internal(
             &[],
             &current,
             verifying_key.as_deref(),
             args.auto_clean,
-            true,
+            args.auto_clean_all,
+            enable_notifications,
         );
         let threats_detected: usize = events.iter().map(|e| e.threats_count).sum();
         let exit_code = aggregate_exit_code(&events);
@@ -145,8 +367,21 @@ pub fn run_watch(args: WatchArgs) -> u8 {
                 }
             }
         }
+
+        // Join notification worker threads in `--once` so notifications aren't killed on exit.
+        for handle in notify_handles {
+            let _ = handle.join();
+        }
         return exit_code;
     }
+
+    let _instance_lock = match acquire_watch_lock_at(&default_watch_lock_path()) {
+        Ok(lock) => lock,
+        Err(err) => {
+            emit_simple_error(args.json, &err);
+            return EXIT_POLICY_OR_PREFLIGHT;
+        }
+    };
 
     // Continuous Auto-Guard monitoring loop
     if args.json {
@@ -178,12 +413,13 @@ pub fn run_watch(args: WatchArgs) -> u8 {
     let mut previous: Vec<MountedUsbInfo> = Vec::new();
     loop {
         let current = discover_mounted_usbs();
-        let events = process_mount_diff(
+        let (events, _handles) = process_mount_diff_internal(
             &previous,
             &current,
             verifying_key.as_deref(),
             args.auto_clean,
-            true,
+            args.auto_clean_all,
+            enable_notifications,
         );
 
         for ev in &events {
@@ -200,8 +436,37 @@ pub fn run_watch(args: WatchArgs) -> u8 {
     }
 }
 
-/// Evaluate added & removed USB mounts between two snapshots, running read-only `scan_usb`
-/// (and optional `clean_usb` if `auto_clean` is true and threats/tampering are found).
+fn normalize_mount_path_key(mount_path: &str) -> String {
+    let trimmed = mount_path.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = &trimmed[2..];
+        if rest.is_empty() || rest == "\\" || rest == "/" {
+            return format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+        }
+        return trimmed
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_uppercase();
+    }
+    if trimmed == "/" {
+        return "/".to_string();
+    }
+    trimmed.trim_end_matches(['/', '\\']).to_string()
+}
+
+fn mount_identity_key(usb: &MountedUsbInfo) -> (String, String, Option<u64>) {
+    (
+        normalize_mount_path_key(&usb.mount_path),
+        usb.label.clone(),
+        usb.total_bytes,
+    )
+}
+
+/// Evaluate added & removed USB mounts between two snapshots (keyed on `(mount_path, label, total_bytes)`),
+/// running read-only `scan_usb` (and selective `clean_usb` if `auto_clean` is true and
+/// high-confidence `quarantine_recommended` threats are found).
+#[cfg(test)]
 pub fn process_mount_diff(
     previous: &[MountedUsbInfo],
     current: &[MountedUsbInfo],
@@ -209,21 +474,63 @@ pub fn process_mount_diff(
     auto_clean: bool,
     enable_notifications: bool,
 ) -> Vec<WatchEvent> {
-    let diff = diff_mounted_usbs(previous, current);
-    let mut events = Vec::with_capacity(diff.added.len() + diff.removed.len());
+    let (events, _) = process_mount_diff_internal(
+        previous,
+        current,
+        verifying_key_hex,
+        auto_clean,
+        false,
+        enable_notifications,
+    );
+    events
+}
 
-    for usb in diff.added {
-        let ev = inspect_attached_usb(&usb, verifying_key_hex, auto_clean, enable_notifications);
+fn process_mount_diff_internal(
+    previous: &[MountedUsbInfo],
+    current: &[MountedUsbInfo],
+    verifying_key_hex: Option<&str>,
+    auto_clean: bool,
+    auto_clean_all: bool,
+    enable_notifications: bool,
+) -> (Vec<WatchEvent>, Vec<thread::JoinHandle<()>>) {
+    let prev_keys: HashSet<(String, String, Option<u64>)> =
+        previous.iter().map(mount_identity_key).collect();
+    let curr_keys: HashSet<(String, String, Option<u64>)> =
+        current.iter().map(mount_identity_key).collect();
+
+    let added: Vec<&MountedUsbInfo> = current
+        .iter()
+        .filter(|u| !prev_keys.contains(&mount_identity_key(u)))
+        .collect();
+    let removed: Vec<&MountedUsbInfo> = previous
+        .iter()
+        .filter(|u| !curr_keys.contains(&mount_identity_key(u)))
+        .collect();
+
+    let mut events = Vec::with_capacity(added.len() + removed.len());
+    let mut notify_handles = Vec::new();
+
+    for usb in added {
+        let (ev, maybe_handle) = inspect_attached_usb(
+            usb,
+            verifying_key_hex,
+            auto_clean,
+            auto_clean_all,
+            enable_notifications,
+        );
         events.push(ev);
+        if let Some(h) = maybe_handle {
+            notify_handles.push(h);
+        }
     }
 
-    for usb in diff.removed {
+    for usb in removed {
         events.push(WatchEvent {
             event: "usb_removed".to_string(),
             timestamp_utc: now_utc_iso(),
-            mount_path: usb.mount_path,
-            label: usb.label,
-            filesystem: usb.filesystem,
+            mount_path: usb.mount_path.clone(),
+            label: usb.label.clone(),
+            filesystem: usb.filesystem.clone(),
             verdict: None,
             threats_count: 0,
             auto_cleaned: false,
@@ -233,15 +540,83 @@ pub fn process_mount_diff(
         });
     }
 
-    events
+    (events, notify_handles)
+}
+
+fn has_expected_binary_or_installer_ext(rel_path: &str) -> bool {
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some(
+            "exe"
+                | "msi"
+                | "msp"
+                | "dll"
+                | "so"
+                | "dylib"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "command"
+                | "dmg"
+                | "pkg"
+                | "app"
+                | "iso"
+                | "img"
+        )
+    )
+}
+
+fn should_auto_quarantine_finding(
+    finding: &ThreatFinding,
+    manifest_present: bool,
+    auto_clean_all: bool,
+) -> bool {
+    if !finding.quarantine_recommended {
+        return false;
+    }
+    if auto_clean_all {
+        return true;
+    }
+
+    // Never silently quarantine newly added user documents on a sealed USB unless explicit.
+    if finding.kind == ThreatKind::InjectedUnauthorizedFile {
+        return false;
+    }
+
+    // Always auto-quarantine worm traps inside $RECYCLE.BIN / SVI / .Trashes and root AUTORUN.INF.
+    if finding.detail_vi.contains("thùng rác")
+        || finding.relative_path.eq_ignore_ascii_case("autorun.inf")
+    {
+        return true;
+    }
+
+    // On unsealed USBs, warn rather than silently quarantining plain binaries/installers whose
+    // extension honestly reflects an executable/installer (disguised binaries like Report.pdf -> true!).
+    if !manifest_present
+        && matches!(
+            finding.kind,
+            ThreatKind::ExecutableBinary | ThreatKind::DangerousScript
+        )
+        && finding.detected_magic.as_deref() != Some("SVG/Script")
+        && has_expected_binary_or_installer_ext(&finding.relative_path)
+    {
+        return false;
+    }
+
+    true
 }
 
 fn inspect_attached_usb(
     usb: &MountedUsbInfo,
     verifying_key_hex: Option<&str>,
     auto_clean: bool,
+    auto_clean_all: bool,
     enable_notifications: bool,
-) -> WatchEvent {
+) -> (WatchEvent, Option<thread::JoinHandle<()>>) {
     let ts = now_utc_iso();
     let path = Path::new(&usb.mount_path);
 
@@ -253,7 +628,13 @@ fn inspect_attached_usb(
             let mut auto_cleaned = false;
             let mut clean_err: Option<String> = None;
 
-            if auto_clean && initial_verdict != ScanVerdict::Clean {
+            let should_run_clean = auto_clean
+                && initial_verdict != ScanVerdict::Clean
+                && scan_report.findings.iter().any(|f| {
+                    should_auto_quarantine_finding(f, scan_report.manifest_present, auto_clean_all)
+                });
+
+            if should_run_clean {
                 match clean_usb(path, verifying_key_hex) {
                     Ok(cr) => {
                         auto_cleaned = true;
@@ -270,52 +651,67 @@ fn inspect_attached_usb(
                 .map(|c| c.post_scan_verdict)
                 .unwrap_or(initial_verdict);
 
+            let mut notify_handle = None;
             if enable_notifications && initial_verdict != ScanVerdict::Clean {
                 let title = format!("USB An Toàn — Cảnh báo ổ {}", usb.label);
-                let body = if auto_cleaned {
-                    let q_count = clean_report.as_ref().map(|c| c.quarantined_count).unwrap_or(0);
+                let q_count = clean_report
+                    .as_ref()
+                    .map(|c| c.quarantined_count)
+                    .unwrap_or(0);
+                let body = if auto_cleaned && q_count > 0 {
                     format!(
                         "Phát hiện {} mối đe dọa trên {}. Đã tự động cách ly {} mục.",
                         threats_count, usb.mount_path, q_count
                     )
+                } else if let Some(ref err) = clean_err {
+                    format!(
+                        "Phát hiện {} mối đe dọa trên {} ({err}). KHÔNG mở tệp trên USB!",
+                        threats_count, usb.mount_path
+                    )
                 } else {
                     format!(
-                        "Phát hiện {} mối đe dọa ({}) trên {}. KHÔNG mở tệp trước khi cách ly!",
+                        "Phát hiện {} cảnh báo ({}) trên {}. KHÔNG mở tệp trước khi kiểm tra/cách ly!",
                         threats_count,
                         scan_verdict_badge(initial_verdict),
                         usb.mount_path
                     )
                 };
-                send_desktop_notification_nonblocking(&title, &body);
+                notify_handle = send_desktop_notification_nonblocking(&title, &body);
             }
 
+            (
+                WatchEvent {
+                    event: "usb_scanned".to_string(),
+                    timestamp_utc: ts,
+                    mount_path: usb.mount_path.clone(),
+                    label: usb.label.clone(),
+                    filesystem: usb.filesystem.clone(),
+                    verdict: Some(effective_verdict),
+                    threats_count,
+                    auto_cleaned,
+                    scan_report: Some(scan_report),
+                    clean_report,
+                    error: clean_err,
+                },
+                notify_handle,
+            )
+        }
+        Err(err) => (
             WatchEvent {
-                event: "usb_scanned".to_string(),
+                event: "scan_error".to_string(),
                 timestamp_utc: ts,
                 mount_path: usb.mount_path.clone(),
                 label: usb.label.clone(),
                 filesystem: usb.filesystem.clone(),
-                verdict: Some(effective_verdict),
-                threats_count,
-                auto_cleaned,
-                scan_report: Some(scan_report),
-                clean_report,
-                error: clean_err,
-            }
-        }
-        Err(err) => WatchEvent {
-            event: "scan_error".to_string(),
-            timestamp_utc: ts,
-            mount_path: usb.mount_path.clone(),
-            label: usb.label.clone(),
-            filesystem: usb.filesystem.clone(),
-            verdict: None,
-            threats_count: 0,
-            auto_cleaned: false,
-            scan_report: None,
-            clean_report: None,
-            error: Some(err.to_string()),
-        },
+                verdict: None,
+                threats_count: 0,
+                auto_cleaned: false,
+                scan_report: None,
+                clean_report: None,
+                error: Some(err.to_string()),
+            },
+            None,
+        ),
     }
 }
 
@@ -410,17 +806,21 @@ pub fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
 }
 
 /// Best-effort non-blocking native desktop notification when threats are detected.
-/// Uses strictly parameterized argument passing (zero shell/AppleScript string interpolation).
-fn send_desktop_notification_nonblocking(title: &str, body: &str) {
-    let clean_title = sanitize_notification_text(title, 120);
-    let clean_body = sanitize_notification_text(body, 280);
+/// Uses strictly parameterized argument passing (zero shell/AppleScript string interpolation)
+/// on macOS/Linux and `Shell_NotifyIconW` (`NIF_INFO` + hidden `HWND_MESSAGE`) on Windows.
+fn send_desktop_notification_nonblocking(
+    title: &str,
+    body: &str,
+) -> Option<thread::JoinHandle<()>> {
+    let clean_title = sanitize_notification_text(title, 60);
+    let clean_body = sanitize_notification_text(body, 240);
 
     #[cfg(target_os = "macos")]
     {
-        let _ = thread::Builder::new()
+        thread::Builder::new()
             .name("usbat-notify".to_string())
             .spawn(move || {
-                let _ = std::process::Command::new("osascript")
+                let _ = std::process::Command::new("/usr/bin/osascript")
                     .args([
                         "-e",
                         "on run argv",
@@ -436,12 +836,13 @@ fn send_desktop_notification_nonblocking(title: &str, body: &str) {
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status();
-            });
+            })
+            .ok()
     }
 
     #[cfg(target_os = "linux")]
     {
-        let _ = thread::Builder::new()
+        thread::Builder::new()
             .name("usbat-notify".to_string())
             .spawn(move || {
                 let _ = std::process::Command::new("notify-send")
@@ -456,12 +857,139 @@ fn send_desktop_notification_nonblocking(title: &str, body: &str) {
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status();
-            });
+            })
+            .ok()
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        thread::Builder::new()
+            .name("usbat-notify-win".to_string())
+            .spawn(move || {
+                show_windows_tray_balloon(&clean_title, &clean_body);
+            })
+            .ok()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (clean_title, clean_body);
+        None
+    }
+}
+
+#[cfg(windows)]
+fn copy_utf16_fixed<const N: usize>(buf: &mut [u16; N], text: &str) {
+    buf.fill(0);
+    if N == 0 {
+        return;
+    }
+    let max_units = N - 1;
+    let mut idx = 0usize;
+    for ch in text.chars() {
+        let needed = ch.len_utf16();
+        if idx + needed > max_units {
+            break;
+        }
+        let mut tmp = [0u16; 2];
+        for unit in ch.encode_utf16(&mut tmp).iter().copied() {
+            buf[idx] = unit;
+            idx += 1;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn show_windows_tray_balloon(title: &str, body: &str) {
+    use std::ptr::{null, null_mut};
+    use std::sync::Once;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+        NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, LoadIconW, PeekMessageW,
+        RegisterClassExW, TranslateMessage, HWND_MESSAGE, IDI_WARNING, MSG, PM_REMOVE, WNDCLASSEXW,
+    };
+
+    static CLASS_ONCE: Once = Once::new();
+    let class_w: Vec<u16> = "USBAnToan_WatchNotify_v3\0".encode_utf16().collect();
+    let hinstance = unsafe { GetModuleHandleW(null()) };
+
+    CLASS_ONCE.call_once(|| {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(DefWindowProcW),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class_w.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        unsafe {
+            let _ = RegisterClassExW(&wc);
+        }
+    });
+
+    let title_w: Vec<u16> = "USB An Toan Auto-Guard\0".encode_utf16().collect();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_w.as_ptr(),
+            title_w.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            hinstance,
+            null(),
+        )
+    };
+    if hwnd.is_null() {
+        return;
+    }
+
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+    nid.hIcon = unsafe { LoadIconW(null_mut(), IDI_WARNING) };
+    copy_utf16_fixed(&mut nid.szTip, "USB An Toan - Auto-Guard");
+    copy_utf16_fixed(&mut nid.szInfoTitle, title);
+    copy_utf16_fixed(&mut nid.szInfo, body);
+    nid.Anonymous.uTimeout = 6000;
+    nid.dwInfoFlags = NIIF_WARNING;
+
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+    if added != 0 {
+        let started = Instant::now();
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        while started.elapsed() < Duration::from_secs(6) {
+            unsafe {
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+
+    unsafe {
+        let _ = DestroyWindow(hwnd);
     }
 }
 
@@ -508,7 +1036,7 @@ mod tests {
         let usb_bad = fake_usb(dir_bad.path(), "INFECTED_USB");
 
         // 1. Plug in clean USB
-        let ev1 = process_mount_diff(&[], &[usb_clean.clone()], None, false, false);
+        let ev1 = process_mount_diff(&[], std::slice::from_ref(&usb_clean), None, false, false);
         assert_eq!(ev1.len(), 1);
         assert_eq!(ev1[0].event, "usb_scanned");
         assert_eq!(ev1[0].verdict, Some(ScanVerdict::Clean));
@@ -518,7 +1046,7 @@ mod tests {
 
         // 2. Plug in infected USB (read-only mode: does NOT mutate)
         let ev2 = process_mount_diff(
-            &[usb_clean.clone()],
+            std::slice::from_ref(&usb_clean),
             &[usb_clean.clone(), usb_bad.clone()],
             None,
             false,
@@ -532,8 +1060,8 @@ mod tests {
         assert!(dir_bad.path().join("Report.pdf").exists());
         assert_eq!(aggregate_exit_code(&ev2), EXIT_VERIFY_FAIL);
 
-        // 3. Auto-clean mode quarantines malware automatically
-        let ev3 = process_mount_diff(&[], &[usb_bad.clone()], None, true, false);
+        // 3. Auto-clean mode quarantines disguised malware automatically
+        let ev3 = process_mount_diff(&[], std::slice::from_ref(&usb_bad), None, true, false);
         assert_eq!(ev3.len(), 1);
         assert!(ev3[0].auto_cleaned);
         assert!(ev3[0].clean_report.as_ref().unwrap().quarantined_count >= 1);
@@ -544,5 +1072,56 @@ mod tests {
         let ev4 = process_mount_diff(&[usb_clean.clone(), usb_bad], &[usb_clean], None, false, false);
         assert_eq!(ev4.len(), 1);
         assert_eq!(ev4[0].event, "usb_removed");
+    }
+
+    #[test]
+    fn mount_diff_detects_same_mount_path_usb_swap_by_label_and_capacity() {
+        let dir = tempdir().expect("swap usb tempdir");
+        fs::write(dir.path().join("Doc.txt"), b"Clean doc").expect("write clean");
+
+        let usb_a = fake_usb(dir.path(), "WORK_16G");
+        let mut usb_b = fake_usb(dir.path(), "PERSONAL_32G");
+        usb_b.total_bytes = Some(32 * 1024 * 1024 * 1024);
+
+        let ev = process_mount_diff(&[usb_a], &[usb_b], None, false, false);
+        assert_eq!(ev.len(), 2);
+        assert!(ev.iter().any(|e| e.event == "usb_scanned" && e.label == "PERSONAL_32G"));
+        assert!(ev.iter().any(|e| e.event == "usb_removed" && e.label == "WORK_16G"));
+    }
+
+    #[test]
+    fn autoclean_skips_non_quarantinable_and_unsealed_benign_binaries_unless_explicit() {
+        let dir = tempdir().expect("unsealed binary tempdir");
+        fs::write(dir.path().join("Installer.sh"), b"#!/bin/sh\necho hi\n").expect("write sh");
+        let usb = fake_usb(dir.path(), "TOOLS_USB");
+
+        let ev = process_mount_diff(&[], std::slice::from_ref(&usb), None, true, false);
+        assert_eq!(ev.len(), 1);
+        assert!(!ev[0].auto_cleaned);
+        assert!(dir.path().join("Installer.sh").exists());
+
+        // Explicit --auto-clean-all does quarantine when requested.
+        let (ev_explicit, _) = process_mount_diff_internal(&[], &[usb], None, true, true, false);
+        assert_eq!(ev_explicit.len(), 1);
+        assert!(ev_explicit[0].auto_cleaned);
+        assert!(!dir.path().join("Installer.sh").exists());
+    }
+
+    #[test]
+    fn watch_single_instance_lock_prevents_double_run_and_recovers_stale_lock() {
+        let dir = tempdir().expect("lock tempdir");
+        let lock_path = dir.path().join("watch_test.lock");
+
+        let guard = acquire_watch_lock_at(&lock_path).expect("first lock succeeds");
+        assert!(acquire_watch_lock_at(&lock_path).is_err());
+        drop(guard);
+
+        // Stale dead PID lock on Unix recovers cleanly
+        #[cfg(not(windows))]
+        {
+            fs::write(&lock_path, "99999999\n").expect("write stale pid");
+            let guard2 = acquire_watch_lock_at(&lock_path).expect("stale lock recovers");
+            drop(guard2);
+        }
     }
 }

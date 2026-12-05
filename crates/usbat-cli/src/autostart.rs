@@ -115,6 +115,17 @@ pub fn autostart_status() -> AutostartStatus {
     }
 }
 
+/// Resolve the preferred Windows Auto-Guard target executable:
+/// prefers sibling `USBAnToan_v3.exe` (`--watch-bg`, zero console) and falls back to `cli_exe`.
+pub fn resolve_windows_autostart_exe(cli_exe: &Path) -> PathBuf {
+    let sibling = cli_exe.with_file_name("USBAnToan_v3.exe");
+    if sibling.is_file() {
+        sibling
+    } else {
+        cli_exe.to_path_buf()
+    }
+}
+
 /// Enable or disable user-level autostart for the current OS (zero Admin/root).
 pub fn set_autostart(enabled: bool) -> Result<AutostartStatus, String> {
     let platform = current_platform();
@@ -123,7 +134,94 @@ pub fn set_autostart(enabled: bool) -> Result<AutostartStatus, String> {
     })?;
     let exe_path = env::current_exe()
         .map_err(|e| format!("Không thể xác định đường dẫn tệp chạy hiện tại: {e}"))?;
-    set_autostart_in(platform, &base_dir, &exe_path, enabled)
+    let target_exe = if platform == AutostartPlatform::Windows {
+        resolve_windows_autostart_exe(&exe_path)
+    } else {
+        exe_path
+    };
+
+    #[cfg(target_os = "macos")]
+    let mut status = set_autostart_in(platform, &base_dir, &target_exe, enabled)?;
+    #[cfg(not(target_os = "macos"))]
+    let status = set_autostart_in(platform, &base_dir, &target_exe, enabled)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(entry_path) = status.entry_path.as_deref() {
+            if let Some(detail) = sync_macos_launchd(enabled, Path::new(entry_path))? {
+                status.detail_vi = detail;
+            }
+        }
+    }
+
+    Ok(status)
+}
+
+#[cfg(target_os = "macos")]
+fn current_macos_uid() -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/id")
+        .arg("-u")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let uid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
+        Some(uid)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sync_macos_launchd(enabled: bool, plist_path: &Path) -> Result<Option<String>, String> {
+    let Some(uid) = current_macos_uid() else {
+        return Ok(None);
+    };
+    let domain = format!("gui/{uid}");
+    let service = format!("gui/{uid}/vn.usbantoan.guard");
+
+    // Always attempt bootout first (ignore "not loaded" errors on disable or before re-bootstrap).
+    let _ = std::process::Command::new("/bin/launchctl")
+        .args(["bootout", &service])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+
+    if enabled {
+        let out = std::process::Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain])
+            .arg(plist_path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("Không thể chạy /bin/launchctl bootstrap: {e}"))?;
+        if out.status.success() {
+            return Ok(Some(
+                "Đã bật và kích hoạt ngay: Phần mềm sẽ tự chạy bảo vệ USB ngay bây giờ và mỗi khi bạn mở máy."
+                    .to_string(),
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("Input/output error") || stderr.contains("Could not find domain") {
+            return Ok(Some(
+                "Đã lưu cấu hình tự chạy (sẽ kích hoạt khi đăng nhập phiên đồ họa macOS)."
+                    .to_string(),
+            ));
+        }
+        return Err(format!(
+            "Không thể nạp LaunchAgent bằng launchctl bootstrap ({}): {}",
+            out.status,
+            stderr.trim()
+        ));
+    }
+
+    Ok(Some(
+        "Đã tắt và dừng tự chạy Auto-Guard trên macOS.".to_string(),
+    ))
 }
 
 /// Pure testable helper: inspect autostart state under an injected `base_dir`.
@@ -245,10 +343,7 @@ pub fn render_entry_content(
     if trimmed.is_empty() {
         return Err("Đường dẫn tệp thực thi không được để trống.".to_string());
     }
-    if trimmed
-        .chars()
-        .any(|c| c == '\0' || c == '\r' || c == '\n')
-    {
+    if trimmed.chars().any(char::is_control) {
         return Err("Đường dẫn tệp thực thi chứa ký tự điều khiển không hợp lệ.".to_string());
     }
 
@@ -259,8 +354,17 @@ pub fn render_entry_content(
             }
             // Escape '%' as '%%' inside .cmd batch files so env-var expansion cannot trigger.
             let escaped = trimmed.replace('%', "%%");
+            let is_gui_binary = exe_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("USBAnToan_v3.exe"));
+            let launch_line = if is_gui_binary {
+                format!("start \"\" \"{escaped}\" --watch-bg\r\n")
+            } else {
+                format!("start \"\" /min \"{escaped}\" watch\r\n")
+            };
             Ok(format!(
-                "@echo off\r\nREM USB An Toan v3.3 - Auto-Guard user-level startup (zero-admin)\r\nstart \"\" /b \"{escaped}\" watch\r\n"
+                "@echo off\r\nchcp 65001 >nul\r\nREM USB An Toan v3.3 - Auto-Guard user-level startup (zero-admin)\r\n{launch_line}"
             ))
         }
         AutostartPlatform::MacOs => {
@@ -320,14 +424,15 @@ fn xml_escape(input: &str) -> String {
 }
 
 /// Escape an argument inside double quotes for the XDG Desktop Entry `Exec=` key.
+/// Accounts for string-value unescaping (`\\` -> `\`) running prior to `Exec=` quote unescaping.
 fn xdg_escape_exec_arg(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '`' => out.push_str("\\`"),
-            '$' => out.push_str("\\$"),
+            '\\' => out.push_str("\\\\\\\\"),
+            '"' => out.push_str("\\\\\""),
+            '`' => out.push_str("\\\\`"),
+            '$' => out.push_str("\\\\$"),
             '%' => out.push_str("%%"),
             other => out.push(other),
         }
@@ -360,9 +465,9 @@ mod tests {
             .ends_with(WINDOWS_STARTUP_FILENAME));
 
         let content = fs::read_to_string(&entry).expect("read cmd");
-        assert!(content.contains("@echo off\r\n"));
+        assert!(content.starts_with("@echo off\r\nchcp 65001 >nul\r\n"));
         assert!(content.contains(
-            "start \"\" /b \"C:\\Program Files\\USB An Toan\\100%%Clean\\usbat-cli.exe\" watch\r\n"
+            "start \"\" /min \"C:\\Program Files\\USB An Toan\\100%%Clean\\usbat-cli.exe\" watch\r\n"
         ));
 
         let checked = autostart_status_in(AutostartPlatform::Windows, dir.path());
@@ -380,6 +485,26 @@ mod tests {
 
         let after = autostart_status_in(AutostartPlatform::Windows, dir.path());
         assert!(!after.enabled);
+    }
+
+    #[test]
+    fn windows_autostart_prefers_sibling_gui_watch_bg_without_console() {
+        let bin_dir = tempdir().expect("bin tempdir");
+        let cli = bin_dir.path().join("usbat-cli.exe");
+        let gui = bin_dir.path().join("USBAnToan_v3.exe");
+        fs::write(&cli, b"cli").expect("write cli");
+        assert_eq!(resolve_windows_autostart_exe(&cli), cli);
+
+        fs::write(&gui, b"gui").expect("write gui");
+        let resolved = resolve_windows_autostart_exe(&cli);
+        assert_eq!(resolved, gui);
+
+        let content = render_entry_content(AutostartPlatform::Windows, &resolved)
+            .expect("render gui autostart");
+        assert!(content.starts_with("@echo off\r\nchcp 65001 >nul\r\n"));
+        assert!(content.contains("--watch-bg\r\n"));
+        assert!(!content.contains(" /b "));
+        assert!(!content.contains(" /min "));
     }
 
     #[test]
@@ -418,7 +543,7 @@ mod tests {
     #[test]
     fn linux_autostart_enable_status_disable_roundtrip_and_xdg_escape() {
         let dir = tempdir().expect("tempdir");
-        let exe = Path::new("/opt/USB An Toan/$HOME/100%/usbat-cli");
+        let exe = Path::new("/opt/USB An Toan/$HOME/\"`\\100%/usbat-cli");
 
         assert!(!autostart_status_in(AutostartPlatform::Linux, dir.path()).enabled);
 
@@ -433,7 +558,9 @@ mod tests {
         let content = fs::read_to_string(&entry).expect("read desktop");
         assert!(content.contains("[Desktop Entry]\n"));
         assert!(content.contains("Type=Application\n"));
-        assert!(content.contains("Exec=\"/opt/USB An Toan/\\$HOME/100%%/usbat-cli\" watch\n"));
+        assert!(content.contains(
+            "Exec=\"/opt/USB An Toan/\\\\$HOME/\\\\\"\\\\`\\\\\\\\100%%/usbat-cli\" watch\n"
+        ));
         assert!(content.contains("Terminal=false\n"));
 
         assert!(autostart_status_in(AutostartPlatform::Linux, dir.path()).enabled);
@@ -447,10 +574,16 @@ mod tests {
 
     #[test]
     fn autostart_rejects_control_characters_in_exe_path() {
-        let bad_nl = Path::new("/tmp/usbat-cli\ncalc.exe");
-        assert!(render_entry_content(AutostartPlatform::Linux, bad_nl).is_err());
-        assert!(render_entry_content(AutostartPlatform::MacOs, bad_nl).is_err());
-        assert!(render_entry_content(AutostartPlatform::Windows, bad_nl).is_err());
+        for bad in [
+            Path::new("/tmp/usbat-cli\ncalc.exe"),
+            Path::new("/tmp/usbat-cli\tcalc.exe"),
+            Path::new("/tmp/usbat-cli\x1b[31mcalc.exe"),
+            Path::new("/tmp/usbat-cli\rcalc.exe"),
+        ] {
+            assert!(render_entry_content(AutostartPlatform::Linux, bad).is_err());
+            assert!(render_entry_content(AutostartPlatform::MacOs, bad).is_err());
+            assert!(render_entry_content(AutostartPlatform::Windows, bad).is_err());
+        }
 
         let bad_quote_win = Path::new("C:\\bad\"path\\usbat-cli.exe");
         assert!(render_entry_content(AutostartPlatform::Windows, bad_quote_win).is_err());
