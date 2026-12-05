@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """
-USB An Toan v3.1 — Automated OPSEC, PII, Brand Sanitization & Version-Drift Release Gate
+USB An Toan v3.2 — Automated OPSEC, PII, Brand Sanitization & Version-Drift Release Gate
 
 Scans Markdown (.md), plain text (.txt), Word (.docx — body + XML metadata), and optional
 source/config files (`--include-code` or explicit file paths) and fails closed if any OPSEC
@@ -17,7 +17,7 @@ Rules enforced:
   - OPSEC-DOCX-META    : DOCX metadata leaks (dc:creator / cp:lastModifiedBy / Office 2010 EOL AppVersion 14.x)
   - LEGACY-WIN7-32BIT  : Banned provisioner claim requiring Windows 7 32-bit
   - LEGACY-RECYCLER    : Banned recommendation of WinXP RECYCLER folder instead of $RECYCLE.BIN
-  - VERSION-DRIFT      : Mismatched product version strings vs Single Source of Truth (default: 3.1.0)
+  - VERSION-DRIFT      : Mismatched product version strings vs Single Source of Truth (default: 3.2.0)
 
 Exit codes:
   0 = PASS (0 violations)
@@ -122,15 +122,20 @@ RE_WIN7_32BIT = re.compile(
     r"\b(?:windows|win)\s*7\s*32[\s\-]?bit\b", re.IGNORECASE
 )
 RE_RECYCLER = re.compile(r"(?<!\$)\bRECYCLER\b")
+RE_RECYCLER_WORM_CTX = re.compile(
+    r"(?:\$RECYCLE\.BIN.*(?:worm|trap|scan|inspect|malware|s[aâ]u|m[aã]\s+[dđ][oộ]c|b[aẫ]y|qu[eé]t|c[aá]ch\s+ly)"
+    r"|(?:worm|trap|scan|inspect|malware|s[aâ]u|m[aã]\s+[dđ][oộ]c|b[aẫ]y|qu[eé]t|c[aá]ch\s+ly).*\$RECYCLE\.BIN)",
+    re.IGNORECASE,
+)
 
-# Version drift patterns (non-greedy so adjacent version tokens are matched individually)
+# Version drift patterns (non-greedy + negative lookbehind for digit/dot so 3.2.0 never matches '2.0')
 RE_V24_BUILD = re.compile(r"\b2\.04\.0039\b")
 RE_LEGACY_VER_TOKEN = re.compile(
-    r"(?:USB_AT_|USB[_\s]+An[_\s]+To[aà]n[^,\n]{0,20}?\bv?|phi[eê]n\s+b[aả]n\s+v?|version\s+v?|\bv)(2\.[0-9]+(?:\.[0-9]+)?)\b",
+    r"(?:USB_AT_|USB[_\s]+An[_\s]+To[aà]n[^,\n]{0,20}?\bv?|phi[eê]n\s+b[aả]n\s+v?|version\s+v?|\bv)(?<![0-9.])(2\.[0-9]+(?:\.[0-9]+)?)\b",
     re.IGNORECASE,
 )
 RE_V3_SEMVER = re.compile(
-    r"(?:USB[_\s]+An[_\s]+To[aà]n[^,\n]{0,25}?\bv?|phi[eê]n\s+b[aả]n\s+v?|version\s+v?)(3\.\d+\.\d+)\b",
+    r"(?:USB[_\s]+An[_\s]+To[aà]n[^,\n]{0,25}?\bv?|phi[eê]n\s+b[aả]n\s+v?|version\s+v?)(?<![0-9.])(3\.\d+\.\d+)\b",
     re.IGNORECASE,
 )
 
@@ -177,13 +182,13 @@ def _is_historical_doc(fpath: Path) -> bool:
     if "plans" in parts_low:
         if "v4-research" in parts_low:
             return True
-        if name_low in {"plan.md", "contract.md"}:
+        if name_low in {"plan.md", "contract.md", "contract_v31.md"}:
             return True
     return False
 
 
 def _matches_canonical_version(text: str, expected_version: str) -> bool:
-    """Return True if text contains exact expected_version (e.g. 3.1.0) or canonical product major.minor (e.g. v3.1)."""
+    """Return True if text contains exact expected_version (e.g. 3.2.0) or canonical product major.minor (e.g. v3.2)."""
     if expected_version in text:
         return True
     parts = expected_version.split(".")
@@ -358,12 +363,14 @@ def _scan_line(
                     rule_id="LEGACY-WIN7-32BIT",
                     severity="ERROR",
                     match=m.group(0),
-                    message="Banned legacy claim (`Windows 7 32 bit`) — v3.1 provisioner requires Windows 10 (1809+) / Windows 11 x64",
+                    message="Banned legacy claim (`Windows 7 32 bit`) — v3.2 provisioner requires Windows 10 (1809+) / Windows 11 x64",
                 )
             )
 
-    # 7. Banned legacy claim: RECYCLER as recommended folder
+    # 7. Banned legacy claim: RECYCLER as recommended folder (worm-trap scanning alongside $RECYCLE.BIN is permitted)
     for m in RE_RECYCLER.finditer(line):
+        if RE_RECYCLER_WORM_CTX.search(line):
+            continue
         if strict or not RE_DEPRECATION_CTX.search(line):
             violations.append(
                 Violation(
@@ -372,11 +379,11 @@ def _scan_line(
                     rule_id="LEGACY-RECYCLER",
                     severity="ERROR",
                     match=m.group(0),
-                    message="Banned legacy WinXP `RECYCLER` folder reference — v3.1 hardens `$RECYCLE.BIN` and `System Volume Information`",
+                    message="Banned legacy WinXP `RECYCLER` folder reference — v3.2 hardens `$RECYCLE.BIN` and `System Volume Information`",
                 )
             )
 
-    # 8. Version drift against Single Source of Truth (default 3.1.0)
+    # 8. Version drift against Single Source of Truth (default 3.2.0)
     for m in RE_V24_BUILD.finditer(line):
         violations.append(
             Violation(
@@ -612,7 +619,7 @@ def _scan_docx_file(
 
 def run_gate(
     paths: List[str],
-    expected_version: str = "3.1.0",
+    expected_version: str = "3.2.0",
     strict: bool = False,
     include_code: bool = False,
 ) -> Tuple[List[Path], List[Violation]]:
@@ -651,6 +658,42 @@ def run_gate(
         else:
             found_ver = _scan_text_file(fpath, expected_version, strict, violations)
         any_expected_version = any_expected_version or found_ver
+
+    # When scanning a docs/ directory in strict mode, enforce that the canonical
+    # HDSD_USB_AnToan_v<major>.<minor>.md manual (e.g. docs/HDSD_USB_AnToan_v3.2.md)
+    # exists, was scanned, and no stale older HDSD_USB_AnToan_v*.md manual lingers.
+    if strict and expected_version:
+        ver_parts = expected_version.split(".")
+        if len(ver_parts) >= 2:
+            expected_manual = f"HDSD_USB_AnToan_v{ver_parts[0]}.{ver_parts[1]}.md"
+            scanned_resolved = {f.resolve() for f in files}
+            for raw in paths:
+                p = Path(raw)
+                if p.is_dir() and p.name == "docs":
+                    manual_path = p / expected_manual
+                    if not manual_path.is_file() or manual_path.resolve() not in scanned_resolved:
+                        violations.append(
+                            Violation(
+                                file=str(manual_path),
+                                line="0",
+                                rule_id="VERSION-DRIFT",
+                                severity="ERROR",
+                                match=expected_manual,
+                                message=f"Strict mode: expected canonical manual '{expected_manual}' missing or not scanned under {p}/",
+                            )
+                        )
+                    for candidate in sorted(p.glob("HDSD_USB_AnToan_v*.md")):
+                        if candidate.name != expected_manual:
+                            violations.append(
+                                Violation(
+                                    file=str(candidate),
+                                    line="0",
+                                    rule_id="VERSION-DRIFT",
+                                    severity="ERROR",
+                                    match=candidate.name,
+                                    message=f"Strict mode: stale manual '{candidate.name}' present alongside/instead of '{expected_manual}'",
+                                )
+                            )
 
     if strict and files and not any_expected_version:
         violations.append(
@@ -693,7 +736,7 @@ def print_text_report(
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="USB An Toan v3.1 — OPSEC / Brand Sanitization / PII / Version-Drift Release Gate"
+        description="USB An Toan v3.2 — OPSEC / Brand Sanitization / PII / Version-Drift Release Gate"
     )
     parser.add_argument(
         "paths",
@@ -702,8 +745,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--expected-version",
-        default="3.1.0",
-        help="Single Source of Truth version string (default: 3.1.0)",
+        default="3.2.0",
+        help="Single Source of Truth version string (default: 3.2.0)",
     )
     parser.add_argument(
         "--strict",
@@ -713,7 +756,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--include-code",
         action="store_true",
-        help="Also traverse source/script/config files (.rs, .toml, .ps1, .py, .xml, .wxs, .rc, .manifest, .json) in directories",
+        help="Also traverse source/script/config files (.rs, .toml, .ps1, .py, .xml, .wxs, .rc, .manifest, .json, .yml, .yaml) in directories",
     )
     parser.add_argument(
         "--format",

@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """
-USB An Toan v3.1 — Automated PE Hardening & Brand Sanitization Release Gate
+USB An Toan v3.2 — Automated PE Hardening & Brand Sanitization Release Gate
 
 Inspects Windows PE (.exe) binaries using `pefile` and enforces release hardening invariants:
   1. PE32+ x64 architecture (Machine == 0x8664, OptionalHeader Magic == 0x20B)
@@ -10,8 +10,8 @@ Inspects Windows PE (.exe) binaries using `pefile` and enforces release hardenin
   5. TERMINAL_SERVER_AWARE (0x8000)
   6. Zero RWX sections (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)
   7. Embedded RT_MANIFEST with requestedExecutionLevel, PerMonitorV2, and Win10/11 supportedOS
-  8. Embedded VS_VERSIONINFO matching --expected-version (default 3.1.0.0),
-     --expected-company (default USBAnToan), and --expected-product (default "USB An Toan v3.1")
+  8. Embedded VS_VERSIONINFO matching --expected-version (default 3.2.0.0),
+     --expected-company (default USBAnToan), and --expected-product (default "USB An Toan v3.2")
   9. Import table hygiene: 0 non-Windows runtime DLLs (fails on MSVBVM60, libgcc_s_*,
      libwinpthread-*, libstdc++-*, or any non-inbox DLL)
  10. Authenticode digital signature (WARN in dev CI builds; FAIL if --require-authenticode)
@@ -760,7 +760,7 @@ def print_table_report(reports: List[BinaryReport]) -> None:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="USB An Toan v3.1 — Automated PE Hardening & Brand Sanitization Release Gate"
+        description="USB An Toan v3.2 — Automated PE Hardening & Brand Sanitization Release Gate"
     )
     parser.add_argument(
         "binaries",
@@ -769,8 +769,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--expected-version",
-        default="3.1.0.0",
-        help="Expected VS_VERSIONINFO 4-part version (default: 3.1.0.0)",
+        default="3.2.0.0",
+        help="Expected VS_VERSIONINFO 4-part version (default: 3.2.0.0)",
     )
     parser.add_argument(
         "--expected-company",
@@ -779,8 +779,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--expected-product",
-        default="USB An Toan v3.1",
-        help="Expected VS_VERSIONINFO ProductName (default: 'USB An Toan v3.1'; pass '' to skip)",
+        default="USB An Toan v3.2",
+        help="Expected VS_VERSIONINFO ProductName (default: 'USB An Toan v3.2'; pass '' to skip)",
     )
     parser.add_argument(
         "--require-authenticode",

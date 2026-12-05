@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  USB An Toan v3.1 — WiX Toolset v4 (x64) MSI Installer Manifest
+  USB An Toan v3.2 — WiX Toolset v4 (x64) MSI Installer Manifest
   Target OS: Windows 10 LTSC (1809 / Build 17763+) & Windows 11 x64
   Install Dir: %ProgramFiles%\USBAnToan\ (64-bit Program Files — admin-protected)
 
@@ -26,7 +26,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
 
   <?ifndef ProductVersion ?>
-    <?define ProductVersion = "3.1.0.0" ?>
+    <?define ProductVersion = "3.2.0.0" ?>
   <?endif?>
 
   <?ifndef BinDir ?>
@@ -38,7 +38,7 @@
   <?endif?>
 
   <Package
-    Name="USB An Toan v3.1"
+    Name="USB An Toan v3.2"
     Manufacturer="USBAnToan"
     Version="$(var.ProductVersion)"
     UpgradeCode="F8CCE967-1F0E-42C8-8F36-59422AF24F84"
@@ -48,19 +48,19 @@
     Language="1033">
 
     <SummaryInformation
-      Description="USB An Toan v3.1.0 — Cong cu bao ve USB ca nhan da he dieu hanh, cung hoa NTFS ACL va giam dinh toan ven (x64)"
-      Keywords="USB An Toan;USBAnToan;Personal Shield;NTFS ACL;Security;Installer" />
+      Description="USB An Toan v3.2.0 — Cong cu bao ve USB ca nhan da he dieu hanh (UI 1 cham, Auto-Guard, Deep Shield), cung hoa NTFS ACL va giam dinh toan ven (x64)"
+      Keywords="USB An Toan;USBAnToan;Personal Shield;Auto-Guard;NTFS ACL;Security;Installer" />
 
     <!-- Enforce Windows 10 1809 LTSC (Build 17763) / Windows 11 64-bit minimum -->
     <Launch
       Condition="Installed OR (VersionNT64 &gt;= 603 AND WindowsBuild &gt;= 17763)"
-      Message="USB An Toan v3.1 yeu cau Windows 10 (1809/LTSC) hoac Windows 11 64-bit tro len." />
+      Message="USB An Toan v3.2 yeu cau Windows 10 (1809/LTSC) hoac Windows 11 64-bit tro len." />
 
     <!-- Clean MajorUpgrade: Replaces older v3.x installations cleanly and prevents silent downgrade -->
     <MajorUpgrade
       Schedule="afterInstallInitialize"
       AllowSameVersionUpgrades="yes"
-      DowngradeErrorMessage="Phien ban moi hon cua USB An Toan v3.1 da duoc cai dat tren may tinh nay." />
+      DowngradeErrorMessage="Phien ban moi hon cua USB An Toan v3.2 da duoc cai dat tren may tinh nay." />
 
     <!-- Embed compressed CAB inside single self-contained MSI for offline GPO/air-gapped distribution -->
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
@@ -69,7 +69,7 @@
     <Icon Id="AppIcon" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <Property Id="ARPNOMODIFY" Value="1" />
-    <Property Id="ARPCOMMENTS" Value="USB An Toan v3.1.0 — Personal Cross-OS USB Shield, Provisioner and Verifier (x64)" />
+    <Property Id="ARPCOMMENTS" Value="USB An Toan v3.2.0 — Personal Cross-OS USB Shield, Auto-Guard, Local Web UI, Provisioner and Verifier (x64)" />
 
     <!-- Optional Public Properties for GPO / Admin Customization -->
     <Property Id="INSTALLDESKTOPSHORTCUT" Value="0" Secure="yes" />
@@ -82,7 +82,7 @@
     </StandardDirectory>
 
     <StandardDirectory Id="ProgramMenuFolder">
-      <Directory Id="AppMenuFolder" Name="USB An Toan v3.1" />
+      <Directory Id="AppMenuFolder" Name="USB An Toan v3.2" />
     </StandardDirectory>
 
     <StandardDirectory Id="DesktopFolder" />
@@ -132,10 +132,10 @@
         </RegistryKey>
       </Component>
 
-      <!-- Record clean v3.1 installation metadata under HKLM\SOFTWARE\USBAnToan -->
+      <!-- Record clean v3.2 installation metadata under HKLM\SOFTWARE\USBAnToan -->
       <Component Id="InstallMetadataComponent" Guid="D0FC18B3-925A-40F2-9EE6-BA36787E8AF3" Bitness="always64">
         <RegistryKey Root="HKLM" Key="SOFTWARE\USBAnToan">
-          <RegistryValue Name="Version" Type="string" Value="3.1.0" KeyPath="yes" />
+          <RegistryValue Name="Version" Type="string" Value="3.2.0" KeyPath="yes" />
           <RegistryValue Name="InstallPath" Type="string" Value="[INSTALLFOLDER]" />
         </RegistryKey>
       </Component>
@@ -148,8 +148,8 @@
       <Component Id="StartMenuShortcutComponent" Guid="2B59007B-FE02-4CFB-928A-33ED1E2D8FA3" Bitness="always64">
         <Shortcut
           Id="StartMenuGuiShortcut"
-          Name="USB An Toan v3.1"
-          Description="Cong cu bao ve USB ca nhan da he dieu hanh, cung hoa NTFS ACL va giam dinh toan ven USB An Toan v3.1"
+          Name="USB An Toan v3.2"
+          Description="Cong cu bao ve USB ca nhan da he dieu hanh, tu dong quet Auto-Guard, cung hoa NTFS ACL va giam dinh toan ven USB An Toan v3.2"
           Target="[#File_USBAnToanGuiExe]"
           WorkingDirectory="INSTALLFOLDER"
           Icon="AppIcon" />
@@ -172,8 +172,8 @@
         Condition="INSTALLDESKTOPSHORTCUT = &quot;1&quot;">
         <Shortcut
           Id="DesktopGuiShortcut"
-          Name="USB An Toan v3.1"
-          Description="USB An Toan v3.1 — Bao ve, Cap phat va Giam dinh USB"
+          Name="USB An Toan v3.2"
+          Description="USB An Toan v3.2 — Bao ve USB ca nhan, Auto-Guard, Cap phat va Giam dinh"
           Target="[#File_USBAnToanGuiExe]"
           WorkingDirectory="INSTALLFOLDER"
           Icon="AppIcon" />
@@ -192,7 +192,7 @@
     <!-- =================================================================== -->
     <Feature
       Id="MainApplicationFeature"
-      Title="USB An Toan v3.1 (Core GUI + CLI)"
+      Title="USB An Toan v3.2 (Core GUI + CLI)"
       Description="Cai dat USBAnToan_v3.exe va usbat-cli.exe vao %ProgramFiles%\USBAnToan\"
       Level="1"
       AllowAbsent="no">
