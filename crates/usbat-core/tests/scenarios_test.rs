@@ -602,12 +602,14 @@ fn sc22_bitlocker_locked_warning_and_recovery_key_guard() {
     let backend = MockBackend::with_drives(vec![drive.clone()]);
 
     // Missing recovery key confirmation MUST abort BEFORE formatting (ERR-13)!
+    let bl_dir = tempdir().unwrap();
+    let bl_rec_path = bl_dir.path().join("recovery_E.txt").to_string_lossy().into_owned();
     let mut req_missing_guard = make_request(&drive, None);
     req_missing_guard.bitlocker = Some(BitLockerConfig {
         enabled: true,
         used_space_only: true,
         passphrase: None,
-        recovery_key_saved_path: Some("/tmp/recovery.txt".to_string()),
+        recovery_key_saved_path: Some(bl_rec_path.clone()),
         recovery_key_confirmed_last4: None,
     });
     let err = ProvisionPipeline::execute(&backend, &req_missing_guard, None, |_| {}).unwrap_err();
@@ -621,7 +623,7 @@ fn sc22_bitlocker_locked_warning_and_recovery_key_guard() {
         enabled: true,
         used_space_only: true,
         passphrase: None,
-        recovery_key_saved_path: Some("/tmp/recovery_E.txt".to_string()),
+        recovery_key_saved_path: Some(bl_rec_path),
         recovery_key_confirmed_last4: Some("4829".to_string()),
     });
     let res = ProvisionPipeline::execute(&backend, &req_ok, None, |_| {}).unwrap();
@@ -649,7 +651,7 @@ fn sc23_locale_independent_binary_sids_and_windows_roundtrip() {
         .iter()
         .find(|t| t.relative_path == "DATA_2345ABCD")
         .unwrap();
-    let windows_returned = "O:BAG:BAD:PAI(D;;0x000d0000;;;WD)(D;OICIIO;0x00000020;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301df;;;WD)";
+    let windows_returned = "O:BAG:BAD:PAI(D;OIIO;0x00000020;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x001201bf;;;WD)(A;OICIIO;0x001301df;;;WD)";
     assert!(verify_sddl_matches(&data_spec.sddl, windows_returned));
 }
 
@@ -734,7 +736,7 @@ fn sc28_orphan_local_sid_detected_as_fail() {
     backend.inject_sddl(
         'E',
         "DATA_2345ABCD",
-        "O:S-1-5-21-3623811015-3361044348-30300820-1013G:S-1-5-32-544D:P(D;;0x000d0000;;;S-1-1-0)(D;OICIIO;0x00000020;;;S-1-1-0)(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)(A;OICI;0x001301df;;;S-1-1-0)",
+        "O:S-1-5-21-3623811015-3361044348-30300820-1013G:S-1-5-32-544D:P(D;OIIO;0x00000020;;;S-1-1-0)(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)(A;;0x001201bf;;;S-1-1-0)(A;OICIIO;0x001301df;;;S-1-1-0)",
     );
 
     let report = VerifyEngine::verify(&backend, 'E', Some(&kp.verifying_key_hex));
@@ -936,7 +938,7 @@ fn err12_invalid_signing_key_and_err14_post_flight_auto_verify_gate() {
 
 #[test]
 fn contract_error_codes_and_root_constants_conformance() {
-    assert_eq!(usbat_core::TOOL_VERSION, "3.3.0");
+    assert_eq!(usbat_core::TOOL_VERSION, "3.3.1");
     assert_eq!(usbat_core::PUBLISHER, "USBAnToan");
     assert_eq!(usbat_core::MANIFEST_FILENAME, "usbat-manifest.json");
     assert_eq!(usbat_core::MANIFEST_SIG_FILENAME, "usbat-manifest.sig");

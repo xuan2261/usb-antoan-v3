@@ -166,18 +166,19 @@ fn detects_disguised_pe_elf_and_macho_executables_by_magic_bytes() {
     assert_eq!(elf.detected_magic.as_deref(), Some("ELF/Linux"));
     assert!(elf.quarantine_recommended);
 
-    // 3. macOS Mach-O (all 6 valid Mach-O / Universal Fat magic headers)
-    let macho_magics: &[[u8; 4]] = &[
-        [0xFE, 0xED, 0xFA, 0xCE],
-        [0xCE, 0xFA, 0xED, 0xFE],
-        [0xFE, 0xED, 0xFA, 0xCF],
-        [0xCF, 0xFA, 0xED, 0xFE],
-        [0xCA, 0xFE, 0xBA, 0xBE],
-        [0xBE, 0xBA, 0xFE, 0xCA],
+    // 3. macOS Mach-O (all 6 valid Mach-O / Universal Fat magic headers with realistic nfat_arch=2)
+    let macho_payloads: &[([u8; 4], [u8; 4])] = &[
+        ([0xFE, 0xED, 0xFA, 0xCE], [0; 4]),
+        ([0xCE, 0xFA, 0xED, 0xFE], [0; 4]),
+        ([0xFE, 0xED, 0xFA, 0xCF], [0; 4]),
+        ([0xCF, 0xFA, 0xED, 0xFE], [0; 4]),
+        ([0xCA, 0xFE, 0xBA, 0xBE], [0x00, 0x00, 0x00, 0x02]),
+        ([0xBE, 0xBA, 0xFE, 0xCA], [0x02, 0x00, 0x00, 0x00]),
     ];
-    for magic in macho_magics {
+    for (magic, hdr_rest) in macho_payloads {
         let mut payload = magic.to_vec();
-        payload.extend_from_slice(&[0u8; 28]);
+        payload.extend_from_slice(hdr_rest);
+        payload.extend_from_slice(&[0u8; 24]);
         let findings = inspect_file_bytes("docs/notes.txt", &payload);
         let macho = findings
             .iter()

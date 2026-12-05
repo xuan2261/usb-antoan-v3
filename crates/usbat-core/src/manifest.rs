@@ -41,8 +41,9 @@ pub struct KeyPairHex {
 pub fn generate_ed25519_keypair() -> KeyPairHex {
     let signing_key = SigningKey::generate(&mut OsRng);
     let verifying_key = signing_key.verifying_key();
+    let secret_bytes = zeroize::Zeroizing::new(signing_key.to_bytes());
     KeyPairHex {
-        signing_key_hex: hex::encode(signing_key.to_bytes()),
+        signing_key_hex: hex::encode(*secret_bytes),
         verifying_key_hex: hex::encode(verifying_key.to_bytes()),
     }
 }
@@ -66,11 +67,14 @@ pub fn sign_manifest(
     manifest: &UsbManifest,
     signing_key_hex: &str,
 ) -> Result<(Vec<u8>, String, String), String> {
-    let seed_bytes = hex::decode(signing_key_hex.trim())
-        .map_err(|e| format!("Khóa bí mật Ed25519 không đúng định dạng hex: {}", e))?;
-    let seed: [u8; 32] = seed_bytes.try_into().map_err(|_| {
+    let seed_bytes = zeroize::Zeroizing::new(
+        hex::decode(signing_key_hex.trim())
+            .map_err(|e| format!("Khóa bí mật Ed25519 không đúng định dạng hex: {}", e))?,
+    );
+    let seed_arr: [u8; 32] = seed_bytes.as_slice().try_into().map_err(|_| {
         "Khóa bí mật Ed25519 phải có độ dài chính xác 32 byte (64 ký tự hex).".to_string()
     })?;
+    let seed = zeroize::Zeroizing::new(seed_arr);
 
     let signing_key = SigningKey::from_bytes(&seed);
     let verifying_key_hex = hex::encode(signing_key.verifying_key().to_bytes());

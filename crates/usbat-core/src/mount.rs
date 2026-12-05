@@ -1,5 +1,5 @@
 //! Cross-OS Zero-Admin Removable USB Auto-Discovery & Mount Diffing
-//! for **USB An Toàn v3.2.0**.
+//! for **USB An Toàn v3.3.1**.
 //!
 //! Discovers currently mounted removable/external USB volumes across Windows, macOS,
 //! and Linux without requiring administrator/root privileges. Never returns OS root
@@ -245,15 +245,12 @@ fn is_linux_system_mount_path(mount_point: &str) -> bool {
         }
     }
     // Exclude non-media subpaths under /run (keep /run/media/* where udisks2 mounts removable USBs)
-    if mount_point.starts_with("/run/") && !mount_point.starts_with("/run/media/") {
-        return true;
-    }
-    false
+    mount_point.starts_with("/run/") && !mount_point.starts_with("/run/media/")
 }
 
 /// Pure testable parser for Linux `/proc/mounts`:
 /// unescapes octal sequences (`\040` spaces, etc.), filters out pseudo-filesystems,
-/// loop/ram devices, and OS system mount paths (`/`, `/boot`, `/home`, `/usr`, `/var`, `/etc`, `/snap`).
+/// loop/ram/optical (`/dev/sr*`) devices, and OS system mount paths (`/`, `/boot`, `/home`, `/usr`, `/var`, `/etc`, `/snap`).
 pub fn parse_linux_proc_mounts(proc_mounts_text: &str) -> Vec<LinuxProcMount> {
     let mut mounts = Vec::new();
     for line in proc_mounts_text.lines() {
@@ -280,6 +277,7 @@ pub fn parse_linux_proc_mounts(proc_mounts_text: &str) -> Vec<LinuxProcMount> {
             || device.starts_with("/dev/loop")
             || device.starts_with("/dev/zram")
             || device.starts_with("/dev/ram")
+            || device.starts_with("/dev/sr")
         {
             continue;
         }
@@ -377,10 +375,8 @@ pub fn is_macos_external_volume_info(text: &str) -> bool {
                     is_internal = true;
                 }
             }
-            "removable media" => {
-                if val.contains("removable") || val == "yes" {
-                    has_removable = true;
-                }
+            "removable media" if (val.contains("removable") || val == "yes") => {
+                has_removable = true;
             }
             _ => {}
         }
@@ -468,7 +464,22 @@ fn normalize_linux_fs_label(fstype: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn is_linux_block_removable_or_usb(parent_block: &str) -> bool {
-    let sys_block = Path::new("/sys/block").join(parent_block);
+    let mut visited = HashSet::new();
+    is_linux_block_removable_or_usb_in(Path::new("/sys/block"), parent_block, 0, &mut visited)
+}
+
+/// Testable helper walking `/sys/block/<block>` and `/sys/block/<dm>/slaves/` up to depth 4.
+pub fn is_linux_block_removable_or_usb_in(
+    sys_block_root: &Path,
+    parent_block: &str,
+    depth: usize,
+    visited: &mut HashSet<String>,
+) -> bool {
+    if depth > 4 || parent_block.is_empty() || !visited.insert(parent_block.to_string()) {
+        return false;
+    }
+
+    let sys_block = sys_block_root.join(parent_block);
 
     // 1. Direct sysfs removable flag == "1"
     if let Ok(flag) = std::fs::read_to_string(sys_block.join("removable")) {
@@ -499,6 +510,28 @@ fn is_linux_block_removable_or_usb(parent_block: &str) -> bool {
     if let Ok(canon) = std::fs::canonicalize(&sys_block) {
         if canon.to_string_lossy().to_ascii_lowercase().contains("/usb") {
             return true;
+        }
+    }
+
+    // 4. Follow `/sys/block/<dm>/slaves/` (e.g., LUKS/dm-crypt on a USB partition):
+    //    Require ALL backing slaves to resolve to removable/USB block devices.
+    let slaves_dir = sys_block.join("slaves");
+    if let Ok(entries) = std::fs::read_dir(&slaves_dir) {
+        let mut slave_parents = Vec::new();
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                return false;
+            };
+            let slave_name = entry.file_name().to_string_lossy().into_owned();
+            let Some(slave_parent) = linux_parent_block_device(&format!("/dev/{}", slave_name)) else {
+                return false;
+            };
+            slave_parents.push(slave_parent);
+        }
+        if !slave_parents.is_empty() {
+            return slave_parents.iter().all(|sp| {
+                is_linux_block_removable_or_usb_in(sys_block_root, sp, depth + 1, visited)
+            });
         }
     }
 
@@ -607,7 +640,7 @@ fn discover_macos_usbs() -> Vec<MountedUsbInfo> {
         let mut total_bytes = None;
         let mut free_bytes = None;
 
-        match std::process::Command::new("diskutil")
+        match std::process::Command::new("/usr/sbin/diskutil")
             .args(["info", &mount_str])
             .output()
         {
@@ -626,12 +659,9 @@ fn discover_macos_usbs() -> Vec<MountedUsbInfo> {
                 total_bytes = d_total;
                 free_bytes = d_free;
             }
-            Ok(_) => {
-                // diskutil returned an error for this volume; fail closed
+            Ok(_) | Err(_) => {
+                // Fail closed if `/usr/sbin/diskutil` returns an error or cannot be executed
                 continue;
-            }
-            Err(_) => {
-                // diskutil binary unavailable in environment; safe fallback skips internal volumes already filtered above
             }
         }
 
@@ -652,13 +682,145 @@ fn discover_macos_usbs() -> Vec<MountedUsbInfo> {
 }
 
 #[cfg(windows)]
-fn discover_windows_usbs() -> Vec<MountedUsbInfo> {
-    use std::ptr::null_mut;
+fn is_windows_fixed_drive_usb_bus(letter: char) -> bool {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+        BusTypeUsb, CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
+        STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, VOLUME_DISK_EXTENTS,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    struct Owned(HANDLE);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     };
 
+    let vol_w = wide(&format!("\\\\.\\{}:", letter.to_ascii_uppercase()));
+    let vol_h = unsafe {
+        CreateFileW(
+            vol_w.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if vol_h == INVALID_HANDLE_VALUE || vol_h.is_null() {
+        return false;
+    }
+    let _vol_guard = Owned(vol_h);
+
+    let mut extents: VOLUME_DISK_EXTENTS = unsafe { zeroed() };
+    let mut bytes_ret = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            vol_h,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            null(),
+            0,
+            &mut extents as *mut _ as *mut c_void,
+            size_of::<VOLUME_DISK_EXTENTS>() as u32,
+            &mut bytes_ret,
+            null_mut(),
+        )
+    };
+    if ok == 0 || extents.NumberOfDiskExtents == 0 {
+        return false;
+    }
+    let disk_num = extents.Extents[0].DiskNumber;
+
+    let disk_w = wide(&format!("\\\\.\\PhysicalDrive{}", disk_num));
+    let disk_h = unsafe {
+        CreateFileW(
+            disk_w.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if disk_h == INVALID_HANDLE_VALUE || disk_h.is_null() {
+        return false;
+    }
+    let _disk_guard = Owned(disk_h);
+
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut out_buf = vec![0u64; 4096 / size_of::<u64>()];
+    let mut ret = 0u32;
+    let q_ok = unsafe {
+        DeviceIoControl(
+            disk_h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &query as *const _ as *const c_void,
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            out_buf.as_mut_ptr() as *mut c_void,
+            (out_buf.len() * size_of::<u64>()) as u32,
+            &mut ret,
+            null_mut(),
+        )
+    };
+    if q_ok == 0 || (ret as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+        return false;
+    }
+
+    let desc = unsafe { std::ptr::read_unaligned(out_buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
+    desc.BusType == BusTypeUsb
+}
+
+#[cfg(windows)]
+fn discover_windows_usbs() -> Vec<MountedUsbInfo> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::MAX_PATH;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDriveStringsW,
+        GetVolumeInformationW, INVALID_FILE_ATTRIBUTES,
+    };
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
     const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+
+    let windows_drive = {
+        let mut sys_buf = vec![0u16; MAX_PATH as usize];
+        let mut sys_len = unsafe { GetSystemWindowsDirectoryW(sys_buf.as_mut_ptr(), sys_buf.len() as u32) };
+        if sys_len as usize > sys_buf.len() {
+            sys_buf.resize(sys_len as usize + 1, 0u16);
+            sys_len = unsafe { GetSystemWindowsDirectoryW(sys_buf.as_mut_ptr(), sys_buf.len() as u32) };
+        }
+        let usable = (sys_len as usize).min(sys_buf.len());
+        let s = String::from_utf16_lossy(&sys_buf[..usable]);
+        s.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or('C')
+    };
 
     let mut buf = vec![0u16; 512];
     let mut len = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) };
@@ -685,17 +847,37 @@ fn discover_windows_usbs() -> Vec<MountedUsbInfo> {
         wide_z.push(0);
 
         let drive_type = unsafe { GetDriveTypeW(wide_z.as_ptr()) };
-        if drive_type != DRIVE_REMOVABLE {
+        if drive_type != DRIVE_REMOVABLE && drive_type != DRIVE_FIXED {
             continue;
         }
 
         let mount_path = String::from_utf16_lossy(wide_entry);
-        // Never enumerate legacy floppy A:\ / B:\ or OS C:\ drive
-        let upper_prefix = mount_path.to_ascii_uppercase();
-        if upper_prefix.starts_with("A:")
-            || upper_prefix.starts_with("B:")
-            || upper_prefix.starts_with("C:")
+        let Some(letter) = mount_path.chars().next().map(|c| c.to_ascii_uppercase()) else {
+            continue;
+        };
+        // Never enumerate legacy floppy A:\ / B:\, OS C:\, or actual Windows system drive
+        if matches!(letter, 'A' | 'B' | 'C') || letter == windows_drive {
+            continue;
+        }
+
+        // Skip any volume containing OS boot/kernel/pagefile markers
+        let has_marker = |sub: &str| -> bool {
+            let p: Vec<u16> = std::ffi::OsStr::new(&format!("{}:\\{}", letter, sub))
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe { GetFileAttributesW(p.as_ptr()) != INVALID_FILE_ATTRIBUTES }
+        };
+        if has_marker("Windows\\System32\\ntoskrnl.exe")
+            || has_marker("EFI\\Microsoft\\Boot\\bootmgfw.efi")
+            || has_marker("pagefile.sys")
+            || has_marker("hiberfil.sys")
         {
+            continue;
+        }
+
+        // For DRIVE_FIXED volumes (external USB SSDs / UASP flash), require confirmed BusTypeUsb
+        if drive_type == DRIVE_FIXED && !is_windows_fixed_drive_usb_bus(letter) {
             continue;
         }
 

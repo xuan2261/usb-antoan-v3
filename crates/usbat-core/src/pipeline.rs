@@ -38,7 +38,7 @@ const MINIMAL_ICON_BYTES: &[u8] = &[
 pub struct ProvisionPipeline;
 
 impl ProvisionPipeline {
-    /// Execute the atomic, fail-closed USB An Toàn v3.0 provisioning state machine.
+    /// Execute the atomic, fail-closed USB An Toàn v3.3.1 provisioning state machine.
     ///
     /// Guarantees:
     /// - Never executes destructive disk operations before privilege check, input validation,
@@ -177,17 +177,23 @@ impl ProvisionPipeline {
         // Pre-validate BitLocker Recovery Key Guard BEFORE touching disk!
         if let Some(ref bl) = req.bitlocker {
             if bl.enabled {
+                if bl.passphrase.is_some() {
+                    return Err(record_failure(
+                        CoreError::new(
+                            ErrorCode::Err13BitLockerRecoveryGuard,
+                            StageId::InputValidation,
+                            "Bảo vệ BitLocker To Go bằng passphrase tùy chọn qua API/CLI chưa được hỗ trợ tự động; hãy để trống passphrase để dùng Recovery Password 48 số.",
+                            "Bỏ qua tùy chọn passphrase hoặc đặt mật khẩu bổ sung bằng giao diện BitLocker của Windows sau khi cấp phát.",
+                        ),
+                        &fallback_serial_hash,
+                    ));
+                }
+
                 let saved_path_trimmed = bl
                     .recovery_key_saved_path
                     .as_deref()
                     .map(str::trim)
                     .unwrap_or("");
-                let has_path = !saved_path_trimmed.is_empty();
-                let target_upper = req.target_drive_letter.to_ascii_uppercase();
-                let path_bytes = saved_path_trimmed.as_bytes();
-                let saved_on_target_usb = path_bytes.len() >= 2
-                    && (path_bytes[0] as char).to_ascii_uppercase() == target_upper
-                    && path_bytes[1] == b':';
                 let valid_last4 = bl
                     .recovery_key_confirmed_last4
                     .as_deref()
@@ -197,21 +203,29 @@ impl ProvisionPipeline {
                     })
                     .unwrap_or(false);
 
-                if !has_path || !valid_last4 || saved_on_target_usb {
-                    let msg = if saved_on_target_usb {
-                        format!(
-                            "Đường dẫn lưu BitLocker Recovery Key không được nằm trên chính USB đích ({}:).",
-                            target_upper
-                        )
-                    } else {
-                        "Bật BitLocker To Go nhưng thiếu đường dẫn lưu hoặc xác nhận 4 ký tự cuối của Recovery Key.".to_string()
-                    };
+                if saved_path_trimmed.is_empty() || !valid_last4 {
+                    return Err(record_failure(
+                        CoreError::new(
+                            ErrorCode::Err13BitLockerRecoveryGuard,
+                            StageId::InputValidation,
+                            "Bật BitLocker To Go nhưng thiếu đường dẫn lưu hoặc xác nhận 4 ký tự cuối của Recovery Key.",
+                            "Bắt buộc lưu phiếu Recovery Key lên ổ máy trạm/hồ sơ quản trị (khác USB đích) và xác nhận 4 ký tự cuối trước khi mã hóa.",
+                        ),
+                        &fallback_serial_hash,
+                    ));
+                }
+
+                if let Err(msg) = crate::backend::prevalidate_bitlocker_save_path(
+                    saved_path_trimmed,
+                    req.target_drive_letter,
+                    !req.dry_run,
+                ) {
                     return Err(record_failure(
                         CoreError::new(
                             ErrorCode::Err13BitLockerRecoveryGuard,
                             StageId::InputValidation,
                             msg,
-                            "Bắt buộc lưu phiếu Recovery Key lên ổ máy trạm/hồ sơ quản trị (khác USB đích) và xác nhận 4 ký tự cuối trước khi mã hóa.",
+                            "Chọn thư mục máy trạm hợp lệ, có quyền ghi và khác ổ USB đích để lưu BitLocker Recovery Key.",
                         ),
                         &fallback_serial_hash,
                     ));
@@ -221,8 +235,11 @@ impl ProvisionPipeline {
 
         // Pre-validate signing key format if explicitly supplied
         if let Some(ref key_hex) = req.signing_key_hex {
-            let decoded = hex::decode(key_hex.trim());
-            if decoded.map(|b| b.len() != 32).unwrap_or(true) {
+            let bad_key = hex::decode(key_hex.trim())
+                .map(zeroize::Zeroizing::new)
+                .map(|b| b.len() != 32)
+                .unwrap_or(true);
+            if bad_key {
                 return Err(record_failure(
                     CoreError::new(
                         ErrorCode::Err12CryptoOrManifestFailed,
@@ -237,6 +254,7 @@ impl ProvisionPipeline {
 
         // ---------------------------------------------------------------------
         // Stage 3: DeviceSafetyGuard (GUID/Serial binding + Hardware Safety Policy)
+        // Hold system-wide ProvisionerMutexGuard across Stages 3–9 on Windows.
         // ---------------------------------------------------------------------
         on_progress(StageProgress {
             stage: StageId::DeviceSafetyGuard,
@@ -246,6 +264,25 @@ impl ProvisionPipeline {
                 target_letter
             ),
         });
+
+        let _provision_lock = if !req.dry_run {
+            Some(backend.acquire_provision_lock().map_err(|desc| {
+                let mut err = CoreError::new(
+                    ErrorCode::Err07VolumeLockedByProcess,
+                    StageId::DeviceSafetyGuard,
+                    desc.clone(),
+                    "Đóng tiến trình USB An Toàn khác đang thực thi rồi thử lại.",
+                );
+                err.locking_processes.push(crate::model::LockingProcess {
+                    pid: 0,
+                    name: "USBAnToan_v3".to_string(),
+                    description: desc,
+                });
+                record_failure(err, &fallback_serial_hash)
+            })?)
+        } else {
+            None
+        };
 
         let drives = backend.enumerate_drives().map_err(|e| {
             record_failure(
@@ -634,10 +671,10 @@ impl ProvisionPipeline {
                 .to_string(),
         });
 
-        let signing_key_hex = match req.signing_key_hex {
+        let signing_key_hex = zeroize::Zeroizing::new(match req.signing_key_hex {
             Some(ref k) => k.trim().to_string(),
             None => generate_ed25519_keypair().signing_key_hex,
-        };
+        });
 
         let mut expected_sddl = BTreeMap::new();
         for spec in &acl_matrix.targets {
@@ -988,21 +1025,22 @@ impl VerifyEngine {
                         }
                     }
                 } else {
-                    // No public key provided: verify structural integrity of manifest JSON & hex signature length
+                    // No public key provided: verify structural integrity only, NEVER mark CHK-02 passed
+                    // and NEVER trust unverified manifest fields (data_dir_name/expected_sddl/profile/hashes)!
                     let sig_struct_ok = hex::decode(&sig_str).map(|b| b.len() == 64).unwrap_or(false);
                     match serde_json::from_slice::<UsbManifest>(&m_bytes) {
                         Ok(m) if sig_struct_ok && m.schema_version >= 1 => {
                             manifest_verified = None;
+                            any_failed = true;
                             checks.push(VerifyCheckItem {
                                 check_id: "CHK-02".to_string(),
-                                title_vi: "Cấu trúc Manifest toàn vẹn (chưa kiểm tra khóa công khai)".to_string(),
-                                passed: true,
+                                title_vi: "Chữ ký số Ed25519 Manifest chưa được xác thực".to_string(),
+                                passed: false,
                                 detail: format!(
-                                    "Manifest JSON hợp lệ (unit='{}', profile={:?}); cung cấp --verifying-key để xác thực chữ ký Ed25519.",
-                                    m.unit_id, m.profile
+                                    "Chưa cung cấp khóa công khai (--verifying-key) để xác thực chữ ký Ed25519 của Manifest (unit='{}').",
+                                    m.unit_id
                                 ),
                             });
-                            parsed_manifest = Some(m);
                         }
                         Ok(_) => {
                             manifest_verified = Some(false);
@@ -1049,7 +1087,7 @@ impl VerifyEngine {
                     check_id: "CHK-02".to_string(),
                     title_vi: "Chữ ký số Ed25519 Manifest toàn vẹn".to_string(),
                     passed: false,
-                    detail: "Không tìm thấy bộ tệp manifest v3.0 trên gốc USB (USB chưa hoàn tất cấp phát v3.0)."
+                    detail: "Không tìm thấy bộ tệp manifest trên gốc USB (USB chưa hoàn tất cấp phát)."
                         .to_string(),
                 });
             }

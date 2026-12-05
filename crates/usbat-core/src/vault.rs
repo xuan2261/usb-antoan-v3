@@ -1,13 +1,13 @@
 //! Cross-OS Personal USB Vault: Ed25519 Full-Tree Seal, Malware + Tamper Scan,
 //! Non-Executable Quarantine & Safe Restore, Unhide Clean, Safe-Copy CDR,
-//! and Hardware-RO Self-Test for **USB An Toàn v3.3.0**.
+//! and Hardware-RO Self-Test for **USB An Toàn v3.3.1**.
 //!
 //! Works across Windows, Linux, and macOS on any filesystem (`exFAT`, `NTFS`, `FAT32`, `APFS`, `ext4`)
 //! with zero admin privileges required.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -15,11 +15,15 @@ use chrono::{DateTime, Local, SecondsFormat, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
+#[cfg(unix)]
+use crate::audit::unix_o_nofollow_flag;
 use crate::manifest::{generate_ed25519_keypair, sha256_hex};
 use crate::model::{CoreError, ErrorCode, StageId};
 use crate::shield::{
-    clean_ooxml_filename, disarm_ooxml_bytes, inspect_file_bytes, is_bidi_control_char,
+    clean_ooxml_filename, detect_svg_active_scripts, disarm_ooxml_bytes, inspect_file_bytes,
+    inspect_filename, inspect_pdf_bytes, inspect_zip_or_ooxml_reader, is_bidi_control_char,
     is_ooxml_extension, ThreatFinding, ThreatKind, ThreatSeverity,
 };
 use crate::{
@@ -31,10 +35,11 @@ use crate::{
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 /// Maximum file size read completely into memory for deep shield inspection (64 MiB).
-/// Larger files (e.g. multi-GB videos) have their first 64 KiB sniffed for magic bytes
-/// while still receiving full streaming SHA-256 hashing.
+/// Larger `.zip`/OOXML/PDF/SVG files are still inspected via streaming/tail/ZipArchive reader.
 const MAX_FULL_INSPECT_BYTES: u64 = 64 * 1024 * 1024;
 const HEADER_SNIFF_BYTES: usize = 64 * 1024;
+const LARGE_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+const LARGE_STREAM_OVERLAP_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScanVerdict {
@@ -216,10 +221,10 @@ pub struct OneClickSafeCopyReport {
     pub copy: SafeCopyReport,
 }
 
-/// Maximum directory recursion depth when scanning root `$RECYCLE.BIN` / `RECYCLER` worm traps.
-const RECYCLE_TRAP_MAX_DEPTH: usize = 3;
-/// Maximum total entries inspected inside root `$RECYCLE.BIN` / `RECYCLER` worm traps.
-const RECYCLE_TRAP_MAX_ENTRIES: usize = 200;
+/// Maximum directory recursion depth when scanning root worm-trap folders (`$RECYCLE.BIN`, `RECYCLER`, `System Volume Information`, `.Trashes`).
+const RECYCLE_TRAP_MAX_DEPTH: usize = 6;
+/// Maximum total entries inspected inside root worm-trap folders.
+const RECYCLE_TRAP_MAX_ENTRIES: usize = 1000;
 
 const SKIPPED_ROOT_DIRS: &[&str] = &[
     QUARANTINE_DIR_NAME,
@@ -239,45 +244,142 @@ const SKIPPED_ROOT_FILES: &[&str] = &[
     MANIFEST_SIG_FILENAME,
 ];
 
-/// Return the default personal key directory: `$HOME/.usbat` on Unix or `%USERPROFILE%\.usbat` on Windows.
-pub fn default_personal_key_dir() -> PathBuf {
+fn resolve_personal_key_home() -> Option<PathBuf> {
     #[cfg(windows)]
-    let base = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
 
     #[cfg(not(windows))]
-    let base = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    base.join(".usbat")
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
 }
 
-/// Load existing personal Ed25519 keypair (`personal.key` / `personal.pub`) or generate a fresh one.
-/// On Unix, `personal.key` is strictly written with `0600` permissions.
-pub fn ensure_personal_keypair(dir: Option<&Path>) -> Result<PersonalKeyPaths, String> {
-    let key_dir = dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_personal_key_dir);
-    fs::create_dir_all(&key_dir)
-        .map_err(|e| format!("Không thể tạo thư mục khóa cá nhân '{}': {}", key_dir.display(), e))?;
+/// Return the default personal key directory: `$HOME/.usbat` on Unix or `%USERPROFILE%\.usbat` on Windows
+/// (falls back to `<temp>/usbat-fallback-keys` only for read-only key lookup when neither env var is set).
+pub fn default_personal_key_dir() -> PathBuf {
+    resolve_personal_key_home()
+        .map(|h| h.join(".usbat"))
+        .unwrap_or_else(|| std::env::temp_dir().join("usbat-fallback-keys"))
+}
+
+fn reject_symlink_path(path: &Path, label: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Từ chối truy cập {} '{}': đường dẫn là liên kết tượng trưng (symlink) không an toàn.",
+                label,
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_private_key_secure(path: &Path) -> Result<Zeroizing<String>, String> {
+    reject_symlink_path(path, "tệp khóa bí mật")?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(unix_o_nofollow_flag());
+    }
+
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("Không thể đọc khóa bí mật '{}': {}", path.display(), e))?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "Không thể đọc thông tin tệp khóa bí mật '{}': {}",
+            path.display(),
+            e
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Đường dẫn khóa bí mật '{}' không phải tệp hợp lệ.",
+            path.display()
+        ));
+    }
 
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o700));
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                format!(
+                    "Tệp khóa bí mật '{}' có quyền quá mở ({:03o}) và không thể siết về 0600: {}",
+                    path.display(),
+                    mode,
+                    e
+                )
+            })?;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = apply_windows_owner_only_dacl(path, false);
+    }
+
+    let mut raw = Zeroizing::new(String::new());
+    file.read_to_string(&mut raw)
+        .map_err(|e| format!("Không thể đọc khóa bí mật '{}': {}", path.display(), e))?;
+    Ok(Zeroizing::new(raw.trim().to_string()))
+}
+
+/// Load existing personal Ed25519 keypair (`personal.key` / `personal.pub`) or generate a fresh one.
+/// Fails closed if `dir` is `None` and neither `HOME` nor `USERPROFILE` is set.
+/// Enforces `0600` + `O_NOFOLLOW` on Unix and Owner-only Protected DACL on Windows.
+pub fn ensure_personal_keypair(dir: Option<&Path>) -> Result<PersonalKeyPaths, String> {
+    let key_dir = match dir {
+        Some(custom) => custom.to_path_buf(),
+        None => {
+            let home = resolve_personal_key_home().ok_or_else(|| {
+                "Không xác định được thư mục người dùng (HOME / USERPROFILE chưa được thiết lập) để lưu khóa bảo vệ cá nhân an toàn."
+                    .to_string()
+            })?;
+            home.join(".usbat")
+        }
+    };
+
+    reject_symlink_path(&key_dir, "thư mục khóa cá nhân")?;
+    fs::create_dir_all(&key_dir)
+        .map_err(|e| format!("Không thể tạo thư mục khóa cá nhân '{}': {}", key_dir.display(), e))?;
+    reject_symlink_path(&key_dir, "thư mục khóa cá nhân")?;
+
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            format!(
+                "Không thể đặt quyền 0700 cho thư mục khóa '{}': {}",
+                key_dir.display(),
+                e
+            )
+        })?;
+    }
+
+    #[cfg(windows)]
+    {
+        apply_windows_owner_only_dacl(&key_dir, true)?;
     }
 
     let private_key_path = key_dir.join("personal.key");
     let public_key_path = key_dir.join("personal.pub");
 
+    reject_symlink_path(&private_key_path, "tệp khóa bí mật")?;
+    reject_symlink_path(&public_key_path, "tệp khóa công khai")?;
+
     if private_key_path.exists() {
-        let signing_key_hex = fs::read_to_string(&private_key_path)
-            .map_err(|e| format!("Không thể đọc khóa bí mật '{}': {}", private_key_path.display(), e))?
-            .trim()
-            .to_string();
+        let signing_key_hex = read_private_key_secure(&private_key_path)?;
         let signing_key = parse_signing_key(&signing_key_hex)?;
         let derived_vk_hex = hex::encode(signing_key.verifying_key().to_bytes());
 
@@ -311,14 +413,15 @@ pub fn ensure_personal_keypair(dir: Option<&Path>) -> Result<PersonalKeyPaths, S
         return Ok(PersonalKeyPaths {
             private_key_path,
             public_key_path,
-            signing_key_hex,
+            signing_key_hex: (*signing_key_hex).clone(),
             verifying_key_hex: derived_vk_hex,
             newly_created: false,
         });
     }
 
     let kp = generate_ed25519_keypair();
-    write_private_key_file(&private_key_path, &kp.signing_key_hex)?;
+    let sk_zero = Zeroizing::new(kp.signing_key_hex);
+    write_private_key_file(&private_key_path, &sk_zero)?;
     fs::write(&public_key_path, format!("{}\n", kp.verifying_key_hex)).map_err(|e| {
         format!(
             "Không thể ghi khóa công khai '{}': {}",
@@ -330,25 +433,33 @@ pub fn ensure_personal_keypair(dir: Option<&Path>) -> Result<PersonalKeyPaths, S
     Ok(PersonalKeyPaths {
         private_key_path,
         public_key_path,
-        signing_key_hex: kp.signing_key_hex,
+        signing_key_hex: (*sk_zero).clone(),
         verifying_key_hex: kp.verifying_key_hex,
         newly_created: true,
     })
 }
 
 fn write_private_key_file(path: &Path, signing_key_hex: &str) -> Result<(), String> {
-    let payload = format!("{}\n", signing_key_hex);
+    reject_symlink_path(path, "tệp khóa bí mật")?;
+    let payload = Zeroizing::new(format!("{}\n", signing_key_hex));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("Không thể tạo tệp khóa bí mật '{}': {}", path.display(), e))?;
-        file.write_all(payload.as_bytes())
-            .map_err(|e| format!("Không thể ghi khóa bí mật '{}': {}", path.display(), e))?;
+        opts.mode(0o600).custom_flags(unix_o_nofollow_flag());
+    }
+
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("Không thể tạo tệp khóa bí mật '{}': {}", path.display(), e))?;
+    file.write_all(payload.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("Không thể ghi khóa bí mật '{}': {}", path.display(), e))?;
+    drop(file);
+
+    #[cfg(unix)]
+    {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
             format!(
                 "Không thể đặt quyền 0600 cho khóa bí mật '{}': {}",
@@ -356,22 +467,25 @@ fn write_private_key_file(path: &Path, signing_key_hex: &str) -> Result<(), Stri
                 e
             )
         })?;
-        Ok(())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        fs::write(path, payload)
-            .map_err(|e| format!("Không thể ghi khóa bí mật '{}': {}", path.display(), e))
+        apply_windows_owner_only_dacl(path, false)?;
     }
+
+    Ok(())
 }
 
 fn parse_signing_key(signing_key_hex: &str) -> Result<SigningKey, String> {
-    let seed_bytes = hex::decode(signing_key_hex.trim())
-        .map_err(|e| format!("Khóa bí mật Ed25519 không đúng định dạng hex: {}", e))?;
-    let seed: [u8; 32] = seed_bytes.try_into().map_err(|_| {
+    let seed_bytes = Zeroizing::new(
+        hex::decode(signing_key_hex.trim())
+            .map_err(|e| format!("Khóa bí mật Ed25519 không đúng định dạng hex: {}", e))?,
+    );
+    let seed_arr: [u8; 32] = seed_bytes.as_slice().try_into().map_err(|_| {
         "Khóa bí mật Ed25519 phải có độ dài chính xác 32 byte (64 ký tự hex).".to_string()
     })?;
+    let seed = Zeroizing::new(seed_arr);
     Ok(SigningKey::from_bytes(&seed))
 }
 
@@ -414,7 +528,8 @@ fn verify_vault_signature(
 }
 
 /// Seal all user files under `mount_path` into Ed25519-signed `usbat-vault.json` + `usbat-vault.sig`.
-/// Refuses to seal if any `Critical` or `High` threat is found unless `force_with_warnings == true`.
+/// Refuses to seal if any `Critical` or `High` threat is found (including macOS bundle dirs and
+/// worm-trap folders) unless `force_with_warnings == true`.
 pub fn seal_usb(
     mount_path: &Path,
     signing_key_hex: &str,
@@ -425,10 +540,14 @@ pub fn seal_usb(
     let signing_key = parse_signing_key(signing_key_hex)?;
     let verifying_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
 
-    let files = walk_usb_files(mount_path)?;
+    let (files, dirs) = walk_usb_entries(mount_path)?;
     let mut threats_found: Vec<ThreatFinding> = Vec::new();
     let mut files_sha256: BTreeMap<String, String> = BTreeMap::new();
     let mut total_bytes: u64 = 0;
+
+    for (rel_dir, _) in &dirs {
+        threats_found.extend(inspect_filename(rel_dir));
+    }
 
     for (rel_path, abs_path) in &files {
         let (digest, size, findings) = inspect_and_hash_file(rel_path, abs_path)?;
@@ -436,6 +555,8 @@ pub fn seal_usb(
         files_sha256.insert(rel_path.clone(), digest);
         threats_found.extend(findings);
     }
+
+    scan_recycle_worm_trap(mount_path, &mut threats_found);
 
     let has_blocking_threat = threats_found
         .iter()
@@ -514,7 +635,7 @@ pub fn seal_usb(
     })
 }
 
-/// Scan all user files under `mount_path` for malware/active content AND verify the
+/// Scan all user files & bundle directories under `mount_path` for malware/active content AND verify the
 /// Ed25519 full-tree vault manifest (`usbat-vault.json` + `usbat-vault.sig`) if present.
 pub fn scan_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<ScanReport, String> {
     ensure_mount_dir(mount_path)?;
@@ -568,9 +689,24 @@ pub fn scan_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<Sc
                     }
                 }
             } else {
+                let sig_struct_ok = hex::decode(sig_str.trim())
+                    .map(|b| b.len() == 64)
+                    .unwrap_or(false);
                 match serde_json::from_slice::<VaultManifest>(&manifest_bytes) {
-                    Ok(m) if m.schema_version >= 2 => {
-                        loaded_manifest = Some(m);
+                    Ok(m) if sig_struct_ok && m.schema_version >= 2 => {
+                        // Do NOT trust unverified manifest or return Clean without verifying_key_hex!
+                        manifest_signature_valid = None;
+                        findings.push(ThreatFinding {
+                            relative_path: VAULT_MANIFEST_FILENAME.to_string(),
+                            kind: ThreatKind::TamperedVaultManifest,
+                            severity: ThreatSeverity::Medium,
+                            detail_vi:
+                                "USB có dấu niêm phong (usbat-vault.json) nhưng chưa có khóa công khai của chủ sở hữu để xác thực toàn vẹn dữ liệu."
+                                    .to_string(),
+                            detected_magic: None,
+                            quarantine_recommended: false,
+                            disarmable_ooxml: false,
+                        });
                     }
                     Ok(_) | Err(_) => {
                         manifest_signature_valid = Some(false);
@@ -578,7 +714,8 @@ pub fn scan_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<Sc
                             relative_path: VAULT_MANIFEST_FILENAME.to_string(),
                             kind: ThreatKind::TamperedVaultManifest,
                             severity: ThreatSeverity::Critical,
-                            detail_vi: "Tệp usbat-vault.json bị hỏng cấu trúc JSON.".to_string(),
+                            detail_vi: "Tệp usbat-vault.json hoặc chữ ký usbat-vault.sig bị hỏng cấu trúc."
+                                .to_string(),
                             detected_magic: None,
                             quarantine_recommended: false,
                             disarmable_ooxml: false,
@@ -589,8 +726,29 @@ pub fn scan_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<Sc
         }
     }
 
-    let files = walk_usb_files(mount_path)?;
+    let (files, dirs) = walk_usb_entries(mount_path)?;
     let mut actual_hashes: BTreeMap<String, String> = BTreeMap::new();
+
+    for (rel_dir, abs_dir) in &dirs {
+        findings.extend(inspect_filename(rel_dir));
+
+        #[cfg(windows)]
+        if is_windows_hidden_user_entry(rel_dir, abs_dir) {
+            findings.push(ThreatFinding {
+                relative_path: rel_dir.clone(),
+                kind: ThreatKind::HiddenSuspiciousFile,
+                severity: ThreatSeverity::Medium,
+                detail_vi:
+                    "Thư mục người dùng bị đặt thuộc tính Ẩn (HIDDEN) — dấu hiệu virus shortcut USB ẩn thư mục thật."
+                        .to_string(),
+                detected_magic: None,
+                quarantine_recommended: false,
+                disarmable_ooxml: false,
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = abs_dir;
+    }
 
     for (rel_path, abs_path) in &files {
         let (digest, _size, file_findings) = inspect_and_hash_file(rel_path, abs_path)?;
@@ -613,26 +771,7 @@ pub fn scan_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<Sc
         }
     }
 
-    #[cfg(windows)]
-    {
-        for (rel_dir, abs_dir) in walk_usb_dirs(mount_path)? {
-            if is_windows_hidden_user_entry(&rel_dir, &abs_dir) {
-                findings.push(ThreatFinding {
-                    relative_path: rel_dir,
-                    kind: ThreatKind::HiddenSuspiciousFile,
-                    severity: ThreatSeverity::Medium,
-                    detail_vi:
-                        "Thư mục người dùng bị đặt thuộc tính Ẩn (HIDDEN) — dấu hiệu virus shortcut USB ẩn thư mục thật."
-                            .to_string(),
-                    detected_magic: None,
-                    quarantine_recommended: false,
-                    disarmable_ooxml: false,
-                });
-            }
-        }
-    }
-
-    // Compare actual files against sealed vault manifest if available
+    // Compare actual files against cryptographically verified vault manifest if available
     if let Some(manifest) = &loaded_manifest {
         for (rel_path, actual_hash) in &actual_hashes {
             match manifest.files_sha256.get(rel_path) {
@@ -682,8 +821,7 @@ pub fn scan_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<Sc
         }
     }
 
-    // Bounded worm-trap inspection inside root `$RECYCLE.BIN` / `RECYCLER`
-    // (never sealed into manifest; flags only executable/shortcut/script worm payloads)
+    // Bounded worm-trap inspection inside root `$RECYCLE.BIN`, `RECYCLER`, `System Volume Information`, `.Trashes`
     scan_recycle_worm_trap(mount_path, &mut findings);
 
     let verdict = compute_scan_verdict(&findings);
@@ -745,6 +883,8 @@ fn scan_recycle_worm_trap(mount_path: &Path, findings: &mut Vec<ThreatFinding>) 
         let dir_name = entry.file_name().to_string_lossy().into_owned();
         if !dir_name.eq_ignore_ascii_case("$recycle.bin")
             && !dir_name.eq_ignore_ascii_case("recycler")
+            && !dir_name.eq_ignore_ascii_case("system volume information")
+            && !dir_name.eq_ignore_ascii_case(".trashes")
         {
             continue;
         }
@@ -770,7 +910,7 @@ fn scan_recycle_dir_recursive(
         return;
     }
 
-    // ACL-hardened `$RECYCLE.BIN` on Windows intentionally denies read access — tolerate silently.
+    // ACL-hardened `$RECYCLE.BIN` / `System Volume Information` on Windows intentionally denies read access — tolerate silently.
     let Ok(entries) = fs::read_dir(current) else {
         return;
     };
@@ -792,6 +932,23 @@ fn scan_recycle_dir_recursive(
         *visited += 1;
         let path = entry.path();
         if ft.is_dir() {
+            if let Ok(rel_path) = path.strip_prefix(mount_root) {
+                let rel_norm = path_to_forward_slash(rel_path);
+                for mut f in inspect_filename(&rel_norm) {
+                    if matches!(
+                        f.kind,
+                        ThreatKind::ExecutableBinary
+                            | ThreatKind::MaliciousShortcutLnk
+                            | ThreatKind::DangerousScript
+                            | ThreatKind::BidiFilenameSpoof
+                            | ThreatKind::DoubleExtensionSpoof
+                    ) {
+                        f.quarantine_recommended = true;
+                        f.detail_vi = format!("[Bẫy mã độc thư mục hệ thống USB] {}", f.detail_vi);
+                        findings.push(f);
+                    }
+                }
+            }
             if depth < RECYCLE_TRAP_MAX_DEPTH {
                 scan_recycle_dir_recursive(mount_root, &path, depth + 1, visited, findings);
             }
@@ -832,13 +989,13 @@ fn compute_scan_verdict(findings: &[ThreatFinding]) -> ScanVerdict {
     }
 
     let is_tampered = findings.iter().any(|f| {
-        matches!(
-            f.kind,
-            ThreatKind::TamperedVaultManifest
-                | ThreatKind::InjectedUnauthorizedFile
-                | ThreatKind::ModifiedOrRansomwareFile
-                | ThreatKind::DeletedSealedFile
-        )
+        (f.kind == ThreatKind::TamperedVaultManifest && f.severity != ThreatSeverity::Medium)
+            || matches!(
+                f.kind,
+                ThreatKind::InjectedUnauthorizedFile
+                    | ThreatKind::ModifiedOrRansomwareFile
+                    | ThreatKind::DeletedSealedFile
+            )
     });
     if is_tampered {
         return ScanVerdict::Tampered;
@@ -853,6 +1010,7 @@ fn compute_scan_verdict(findings: &[ThreatFinding]) -> ScanVerdict {
                         | ThreatKind::MaliciousShortcutLnk
                         | ThreatKind::DangerousScript
                         | ThreatKind::OfficeMacroOrActive
+                        | ThreatKind::PdfActiveContent
                         | ThreatKind::BidiFilenameSpoof
                         | ThreatKind::DoubleExtensionSpoof
                         | ThreatKind::ZipBombOrEncrypted
@@ -866,8 +1024,8 @@ fn compute_scan_verdict(findings: &[ThreatFinding]) -> ScanVerdict {
 }
 
 /// Quarantine all threats (`quarantine_recommended == true`) into `<mount>/.usbat_quarantine/`
-/// with original extension stripped and execute bits removed, unhide worm-hidden user folders/files,
-/// and re-scan the USB.
+/// with original extension stripped and execute bits removed (including macOS `.app`/`.workflow`/`.action`
+/// bundle directories), unhide worm-hidden user folders/files, and re-scan the USB.
 pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<CleanReport, String> {
     ensure_mount_dir(mount_path)?;
     let pre_scan = scan_usb(mount_path, verifying_key_hex)?;
@@ -879,14 +1037,24 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
         }
     }
 
+    // Sort parent directories BEFORE nested children so moving e.g. `Payload.app` skips inner entries cleanly
+    let mut quarantine_list: Vec<String> = to_quarantine.into_iter().collect();
+    quarantine_list.sort_by(|a, b| {
+        a.matches('/')
+            .count()
+            .cmp(&b.matches('/').count())
+            .then_with(|| a.cmp(b))
+    });
+
     let mut actions: Vec<CleanAction> = Vec::new();
     let mut quarantined_count = 0usize;
+    let mut quarantined_dir_prefixes: Vec<String> = Vec::new();
     #[cfg(windows)]
     let mut unhidden_count = 0usize;
     #[cfg(not(windows))]
     let unhidden_count = 0usize;
 
-    if !to_quarantine.is_empty() {
+    if !quarantine_list.is_empty() {
         let ts = Utc::now().format("%Y%m%d_%H%M%S").to_string();
         let quarantine_dir = mount_path.join(QUARANTINE_DIR_NAME);
         if let Ok(meta) = fs::symlink_metadata(&quarantine_dir) {
@@ -898,14 +1066,27 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
             }
         }
         fs::create_dir_all(&quarantine_dir).map_err(|e| {
+            let ro_tag = if is_readonly_io_error(&e) {
+                " [read-only]"
+            } else {
+                ""
+            };
             format!(
-                "Không thể tạo thư mục cách ly '{}': {}",
+                "Không thể tạo thư mục cách ly '{}'{}: {}",
                 quarantine_dir.display(),
+                ro_tag,
                 e
             )
         })?;
 
-        for rel_path in to_quarantine {
+        for rel_path in quarantine_list {
+            if quarantined_dir_prefixes
+                .iter()
+                .any(|prefix| rel_path.starts_with(prefix))
+            {
+                continue;
+            }
+
             let src_path = match safe_join_under(mount_path, &rel_path) {
                 Ok(p) => p,
                 Err(e) => {
@@ -919,14 +1100,19 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
                 }
             };
 
-            match fs::symlink_metadata(&src_path) {
-                Ok(m) if m.file_type().is_file() && !m.file_type().is_symlink() => {}
+            let src_meta = match fs::symlink_metadata(&src_path) {
+                Ok(m) if !m.file_type().is_symlink() && (m.file_type().is_file() || m.file_type().is_dir()) => m,
                 _ => continue,
-            }
+            };
+            let is_dir_bundle = src_meta.file_type().is_dir();
 
-            let hash_prefix = match hash_file_streaming(&src_path) {
-                Ok((h, _)) => h.chars().take(12).collect::<String>(),
-                Err(_) => "000000000000".to_string(),
+            let hash_prefix = if is_dir_bundle {
+                "bundle".to_string()
+            } else {
+                match hash_file_streaming(&src_path) {
+                    Ok((h, _)) => h.chars().take(12).collect::<String>(),
+                    Err(_) => "000000000000".to_string(),
+                }
             };
             let base_sanitized = sanitize_quarantine_stem(&rel_path);
             let mut candidate_name =
@@ -947,18 +1133,39 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
                 let _ = clear_windows_hidden_system_readonly(&src_path);
             }
 
-            move_file_safely(&src_path, &dest_path).map_err(|e| {
-                format!(
-                    "Không thể cách ly '{}' sang '{}': {}",
-                    src_path.display(),
-                    dest_path.display(),
-                    e
-                )
-            })?;
+            let move_res = if is_dir_bundle {
+                move_dir_safely(&src_path, &dest_path)
+            } else {
+                move_file_safely(&src_path, &dest_path)
+            };
 
-            #[cfg(unix)]
-            {
-                let _ = fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o400));
+            if let Err(e) = move_res {
+                actions.push(CleanAction {
+                    original_path: rel_path,
+                    action: "SKIPPED".to_string(),
+                    destination: None,
+                    detail_vi: format!(
+                        "Không thể cách ly '{}' sang '{}': {}",
+                        src_path.display(),
+                        dest_path.display(),
+                        e
+                    ),
+                });
+                continue;
+            }
+
+            if is_dir_bundle {
+                quarantined_dir_prefixes.push(format!("{}/", rel_path));
+                disarm_quarantined_dir_permissions(&dest_path);
+            } else {
+                #[cfg(unix)]
+                {
+                    let _ = fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o400));
+                }
+                #[cfg(windows)]
+                {
+                    let _ = set_windows_readonly_attribute(&dest_path);
+                }
             }
 
             quarantined_count += 1;
@@ -966,7 +1173,7 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
                 original_path: rel_path,
                 action: "QUARANTINED".to_string(),
                 destination: Some(format!("{}/{}", QUARANTINE_DIR_NAME, candidate_name)),
-                detail_vi: "Đã cách ly tệp nguy hiểm, tước đuôi gốc và thu hồi quyền thực thi."
+                detail_vi: "Đã cách ly mục nguy hiểm, tước đuôi gốc và thu hồi quyền thực thi."
                     .to_string(),
             });
         }
@@ -975,7 +1182,8 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
     // Unhide worm-hidden user directories and files on Windows
     #[cfg(windows)]
     {
-        for (rel_dir, abs_dir) in walk_usb_dirs(mount_path)? {
+        let (post_files, post_dirs) = walk_usb_entries(mount_path)?;
+        for (rel_dir, abs_dir) in post_dirs {
             if is_windows_hidden_user_entry(&rel_dir, &abs_dir)
                 && clear_windows_hidden_system_readonly(&abs_dir).is_ok()
             {
@@ -989,7 +1197,7 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
                 });
             }
         }
-        for (rel_file, abs_file) in walk_usb_files(mount_path)? {
+        for (rel_file, abs_file) in post_files {
             if is_windows_hidden_user_entry(&rel_file, &abs_file)
                 && clear_windows_hidden_system_readonly(&abs_file).is_ok()
             {
@@ -1007,7 +1215,7 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
 
     let post_scan = scan_usb(mount_path, verifying_key_hex)?;
     let summary_vi = format!(
-        "Đã cách ly {} tệp nguy hiểm, khôi phục hiện {} mục bị ẩn. Kết quả quét lại: {:?}.",
+        "Đã cách ly {} mục nguy hiểm, khôi phục hiện {} mục bị ẩn. Kết quả quét lại: {:?}.",
         quarantined_count, unhidden_count, post_scan.verdict
     );
 
@@ -1320,22 +1528,48 @@ pub fn restore_from_quarantine(
         })?;
     }
 
-    // Verify canonical parent still resides inside canonical mount_path
-    if let (Ok(canon_mount), Some(parent)) = (fs::canonicalize(mount_path), final_dest_abs.parent()) {
-        if let Ok(canon_parent) = fs::canonicalize(parent) {
-            if canon_parent != canon_mount && !canon_parent.starts_with(&canon_mount) {
-                return Err(CoreError::new(
-                    ErrorCode::Err02InvalidInput,
-                    StageId::InputValidation,
-                    "Đường dẫn khôi phục sau chuẩn hóa thoát ra ngoài thư mục USB — đã chặn!",
-                    "Chỉ được phép khôi phục tệp về bên trong ổ USB hiện tại.",
-                ));
-            }
-        }
+    // Fail-closed canonicalization check: parent MUST reside inside canonical mount_path
+    let canon_mount = fs::canonicalize(mount_path).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!("Không thể chuẩn hóa đường dẫn USB '{}': {}", mount_path.display(), e),
+            "Kiểm tra lại kết nối ổ USB.",
+        )
+    })?;
+    let parent = final_dest_abs.parent().ok_or_else(|| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            "Không xác định được thư mục đích hợp lệ trên USB.",
+            "Chỉ định đường dẫn khôi phục hợp lệ.",
+        )
+    })?;
+    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!("Không thể chuẩn hóa thư mục đích '{}': {}", parent.display(), e),
+            "Kiểm tra lại thư mục đích trên USB.",
+        )
+    })?;
+    if canon_parent != canon_mount && !canon_parent.starts_with(&canon_mount) {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            "Đường dẫn khôi phục sau chuẩn hóa thoát ra ngoài thư mục USB — đã chặn!",
+            "Chỉ được phép khôi phục tệp về bên trong ổ USB hiện tại.",
+        ));
     }
 
-    // Atomic no-overwrite creation (`create_new(true)` uses O_CREAT|O_EXCL / CREATE_NEW)
-    let mut reader = File::open(&src_path).map_err(|e| {
+    // Open source with O_NOFOLLOW (Unix) + atomic no-overwrite creation (`create_new(true)`)
+    let mut src_opts = OpenOptions::new();
+    src_opts.read(true);
+    #[cfg(unix)]
+    {
+        src_opts.custom_flags(unix_o_nofollow_flag());
+    }
+    let mut reader = src_opts.open(&src_path).map_err(|e| {
         CoreError::new(
             ErrorCode::Err10ProvisionIoFailed,
             StageId::ProvisionStructure,
@@ -1348,7 +1582,7 @@ pub fn restore_from_quarantine(
     open_opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        open_opts.mode(0o644);
+        open_opts.mode(0o644).custom_flags(unix_o_nofollow_flag());
     }
 
     let mut writer = open_opts.open(&final_dest_abs).map_err(|e| {
@@ -1579,16 +1813,19 @@ fn append_restored_suffix(rel_path: &str, counter: usize) -> String {
 }
 
 /// Safely copy clean & disarmed documents from `mount_path` into `dest_dir`.
-/// Always blocks executables, `.lnk` shortcuts, dangerous scripts, BiDi/double-extension spoofs,
-/// and zip bombs/encrypted archives; disarms OOXML Office macros/ActiveX/OLE/external links when
-/// `CdrMode::OfficeStructuralDisarm` is active; blocks PDFs with active content when
-/// `block_pdf_active == true` (or converts via `dangerzone-cli` under `CdrMode::DangerzoneSubprocess`).
+/// Always blocks executables, `.lnk` shortcuts, dangerous scripts, macOS bundle directories,
+/// BiDi/double-extension spoofs, and zip bombs/encrypted archives; disarms OOXML Office macros/ActiveX/OLE/external links
+/// when `CdrMode::OfficeStructuralDisarm` is active; blocks PDFs with active content when `block_pdf_active == true`
+/// (or converts via `dangerzone-cli` under `CdrMode::DangerzoneSubprocess`).
+/// Writes inspected `<= 64 MiB` bytes directly without TOCTOU re-read, enforces zero symlinks in `dest_dir`,
+/// and opens outputs with `create_new(true)`.
 pub fn safe_copy_from_usb(
     mount_path: &Path,
     dest_dir: &Path,
     options: &SafeCopyOptions,
 ) -> Result<SafeCopyReport, String> {
     ensure_mount_dir(mount_path)?;
+    reject_symlink_path(dest_dir, "thư mục đích")?;
     fs::create_dir_all(dest_dir).map_err(|e| {
         format!(
             "Không thể tạo thư mục đích '{}': {}",
@@ -1596,15 +1833,39 @@ pub fn safe_copy_from_usb(
             e
         )
     })?;
+    let dest_meta = fs::symlink_metadata(dest_dir).map_err(|e| {
+        format!(
+            "Không thể kiểm tra thư mục đích '{}': {}",
+            dest_dir.display(),
+            e
+        )
+    })?;
+    if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
+        return Err(format!(
+            "Thư mục đích '{}' là liên kết tượng trưng (symlink) hoặc không phải thư mục hợp lệ.",
+            dest_dir.display()
+        ));
+    }
 
-    // Prevent infinite recursion when dest_dir is inside mount_path
-    if let (Ok(canon_src), Ok(canon_dst)) = (fs::canonicalize(mount_path), fs::canonicalize(dest_dir))
-    {
-        if canon_dst == canon_src || canon_dst.starts_with(&canon_src) {
-            return Err(
-                "Thư mục đích không được nằm trùng hoặc nằm bên trong ổ USB nguồn.".to_string(),
-            );
-        }
+    // Prevent infinite recursion when dest_dir is inside mount_path (fail closed if canonicalize fails)
+    let canon_src = fs::canonicalize(mount_path).map_err(|e| {
+        format!(
+            "Không thể chuẩn hóa đường dẫn USB nguồn '{}': {}",
+            mount_path.display(),
+            e
+        )
+    })?;
+    let canon_dst = fs::canonicalize(dest_dir).map_err(|e| {
+        format!(
+            "Không thể chuẩn hóa thư mục đích '{}': {}",
+            dest_dir.display(),
+            e
+        )
+    })?;
+    if canon_dst == canon_src || canon_dst.starts_with(&canon_src) {
+        return Err(
+            "Thư mục đích không được nằm trùng hoặc nằm bên trong ổ USB nguồn.".to_string(),
+        );
     }
 
     // Optional vault integrity note when verifying_key_hex is supplied
@@ -1621,7 +1882,7 @@ pub fn safe_copy_from_usb(
         }
     }
 
-    let files = walk_usb_files(mount_path)?;
+    let (files, _dirs) = walk_usb_entries(mount_path)?;
     let mut items: Vec<SafeCopyItem> = Vec::new();
     let mut copied_count = 0usize;
     let mut disarmed_count = 0usize;
@@ -1648,14 +1909,46 @@ pub fn safe_copy_from_usb(
             continue;
         }
 
-        let meta = fs::metadata(&abs_path)
-            .map_err(|e| format!("Không thể đọc thông tin tệp '{}': {}", abs_path.display(), e))?;
+        // Block any file residing inside a dangerous ancestor directory (e.g., `.app`, `.workflow`, `.action`, BiDi dir)
+        if let Some(dir_block_msg) = find_ancestor_dir_threat(&rel_path) {
+            blocked_count += 1;
+            items.push(SafeCopyItem {
+                source_rel: rel_path,
+                dest_rel: None,
+                status: "BLOCKED".to_string(),
+                detail_vi: format!("ĐÃ CHẶN: {}", dir_block_msg),
+            });
+            continue;
+        }
+
+        let meta = match fs::symlink_metadata(&abs_path) {
+            Ok(m) => m,
+            Err(e) => {
+                return Err(format!(
+                    "Không thể đọc thông tin tệp '{}': {}",
+                    abs_path.display(),
+                    e
+                ));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            blocked_count += 1;
+            items.push(SafeCopyItem {
+                source_rel: rel_path,
+                dest_rel: None,
+                status: "BLOCKED".to_string(),
+                detail_vi:
+                    "ĐÃ CHẶN: Tệp nguồn là liên kết tượng trưng (symlink) hoặc không phải tệp thường."
+                        .to_string(),
+            });
+            continue;
+        }
+
         let file_size = meta.len();
+        let (opt_bytes, header_bytes, findings) =
+            inspect_file_for_copy(&rel_path, &abs_path, file_size)?;
 
-        let inspect_bytes = read_bytes_for_inspection(&abs_path, file_size)?;
-        let findings = inspect_file_bytes(&rel_path, &inspect_bytes);
-
-        // 1. Hard-block all executables, shortcuts, scripts, BiDi/double-ext spoofs, zip bombs/encrypted archives
+        // 1. Hard-block all executables, shortcuts, scripts, BiDi/double-ext spoofs, zip bombs/encrypted/corrupt archives
         if let Some(blocking) = findings.iter().find(|f| {
             matches!(
                 f.kind,
@@ -1683,15 +1976,31 @@ pub fn safe_copy_from_usb(
         let has_pdf_threat = findings
             .iter()
             .any(|f| f.kind == ThreatKind::PdfActiveContent);
-        let is_ooxml = is_ooxml_extension(Path::new(&rel_path)) || has_office_threat;
+        let is_ooxml = is_ooxml_extension(Path::new(&rel_path));
         let is_pdf = rel_path.to_ascii_lowercase().ends_with(".pdf")
-            || inspect_bytes.starts_with(b"%PDF-");
+            || header_bytes.starts_with(b"%PDF-");
 
-        // 2. OOXML Office CDR path
-        if is_ooxml {
+        // 2. OOXML Office CDR path (or legacy OLE2/RTF Office threats)
+        if is_ooxml || has_office_threat {
             match options.cdr_mode {
                 CdrMode::OfficeStructuralDisarm => {
-                    if file_size > MAX_FULL_INSPECT_BYTES {
+                    if !is_ooxml {
+                        // Legacy OLE2 (.doc/.xls) or RTF with active macro/object cannot be structurally disarmed
+                        let detail = findings
+                            .iter()
+                            .find(|f| f.kind == ThreatKind::OfficeMacroOrActive)
+                            .map(|f| f.detail_vi.as_str())
+                            .unwrap_or("Tài liệu Office định dạng cũ/RTF chứa thành phần động nguy hiểm.");
+                        blocked_count += 1;
+                        items.push(SafeCopyItem {
+                            source_rel: rel_path,
+                            dest_rel: None,
+                            status: "BLOCKED".to_string(),
+                            detail_vi: format!("ĐÃ CHẶN: {}", detail),
+                        });
+                        continue;
+                    }
+                    let Some(ref inspect_bytes) = opt_bytes else {
                         blocked_count += 1;
                         items.push(SafeCopyItem {
                             source_rel: rel_path,
@@ -1702,12 +2011,12 @@ pub fn safe_copy_from_usb(
                                     .to_string(),
                         });
                         continue;
-                    }
+                    };
                     let orig_ext = Path::new(&rel_path)
                         .extension()
                         .and_then(|e| e.to_str())
                         .unwrap_or("");
-                    match disarm_ooxml_bytes(&inspect_bytes, orig_ext) {
+                    match disarm_ooxml_bytes(inspect_bytes, orig_ext) {
                         Ok(disarmed) => {
                             let dest_rel = remap_rel_filename(&rel_path, clean_ooxml_filename);
                             let post_findings =
@@ -1725,8 +2034,7 @@ pub fn safe_copy_from_usb(
                                 continue;
                             }
 
-                            let dest_abs = safe_join_under(dest_dir, &dest_rel)?;
-                            write_clean_output_bytes(&dest_abs, &disarmed.clean_bytes)?;
+                            write_clean_output_bytes(dest_dir, &dest_rel, &disarmed.clean_bytes)?;
 
                             let modified = !disarmed.removed_parts.is_empty()
                                 || disarmed.stripped_external_rels > 0
@@ -1770,7 +2078,7 @@ pub fn safe_copy_from_usb(
                 }
                 CdrMode::DangerzoneSubprocess => {
                     let dest_rel = format!("{}.safe.pdf", rel_path);
-                    let dest_abs = safe_join_under(dest_dir, &dest_rel)?;
+                    let dest_abs = prepare_clean_dest_parent(dest_dir, &dest_rel)?;
                     match run_dangerzone_subprocess(&abs_path, &dest_abs) {
                         Ok(()) => {
                             disarmed_count += 1;
@@ -1816,9 +2124,9 @@ pub fn safe_copy_from_usb(
         }
 
         // 3. PDF Active-Content / Dangerzone path
-        if is_pdf {
-            if options.cdr_mode == CdrMode::DangerzoneSubprocess {
-                let dest_abs = safe_join_under(dest_dir, &rel_path)?;
+        if is_pdf || has_pdf_threat {
+            if is_pdf && options.cdr_mode == CdrMode::DangerzoneSubprocess {
+                let dest_abs = prepare_clean_dest_parent(dest_dir, &rel_path)?;
                 match run_dangerzone_subprocess(&abs_path, &dest_abs) {
                     Ok(()) => {
                         disarmed_count += 1;
@@ -1861,9 +2169,12 @@ pub fn safe_copy_from_usb(
             }
         }
 
-        // 4. Clean regular document / media copy
-        let dest_abs = safe_join_under(dest_dir, &rel_path)?;
-        copy_clean_file_streaming(&abs_path, &dest_abs)?;
+        // 4. Clean regular document / media copy (write already-inspected bytes directly for <=64 MiB to eliminate TOCTOU!)
+        if let Some(ref clean_bytes) = opt_bytes {
+            write_clean_output_bytes(dest_dir, &rel_path, clean_bytes)?;
+        } else {
+            copy_clean_file_streaming(dest_dir, &rel_path, &abs_path)?;
+        }
         copied_count += 1;
         items.push(SafeCopyItem {
             source_rel: rel_path.clone(),
@@ -2004,7 +2315,7 @@ pub fn default_safe_copy_dest_dir() -> PathBuf {
 }
 
 /// Safely open a local folder in OS file manager without invoking any shell:
-/// Windows: `explorer.exe <path>`, macOS: `open <path>`, Linux: `xdg-open <path>`.
+/// Windows: `explorer.exe <path>`, macOS: `/usr/bin/open <path>`, Linux: `xdg-open <path>`.
 /// Returns `Ok(true)` if spawned cleanly, `Ok(false)` if unavailable/headless.
 pub fn open_folder_in_file_manager(dir: &Path) -> Result<bool, CoreError> {
     if !dir.exists() || !dir.is_dir() {
@@ -2055,7 +2366,7 @@ pub fn open_folder_in_file_manager(dir: &Path) -> Result<bool, CoreError> {
     #[cfg(target_os = "macos")]
     {
         use std::process::Stdio;
-        match Command::new("open")
+        match Command::new("/usr/bin/open")
             .arg(&canon)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2100,8 +2411,10 @@ pub fn open_folder_in_file_manager(dir: &Path) -> Result<bool, CoreError> {
 
 /// 1-Click "Bảo vệ USB này":
 /// 1. Ensures personal keypair silently (zero user prompts).
-/// 2. Scans USB; if threats exist, automatically quarantines & unhides (`clean_usb`).
-/// 3. Seals clean files (`seal_usb` with force=true if residual non-critical warning after clean).
+/// 2. Scans USB; refuses auto-seal (`NEEDS_ATTENTION`) if `scan_before.verdict == ScanVerdict::Tampered`.
+/// 3. Automatically quarantines & unhides threats (`clean_usb`), then seals clean files.
+///
+/// Allows `force = true` ONLY when remaining warnings are purely `disarmable_ooxml` or benign `Medium` hints.
 /// Returns calm everyday Vietnamese summary.
 pub fn oneclick_protect(
     mount_path: &Path,
@@ -2122,6 +2435,25 @@ pub fn oneclick_protect(
 
     let scan_before = scan_usb(mount_path, Some(&kp.verifying_key_hex))
         .map_err(|msg| map_vault_err(msg, StageId::ProvisionStructure))?;
+
+    let mount_str = mount_path.display().to_string();
+
+    // Never silently overwrite an already-sealed USB that shows signs of tampering/modification!
+    if scan_before.verdict == ScanVerdict::Tampered {
+        return Ok(OneClickProtectReport {
+            mount_path: mount_str,
+            status: "NEEDS_ATTENTION".to_string(),
+            files_protected: 0,
+            threats_cleaned: 0,
+            unhidden_count: 0,
+            headline_vi: "Phát hiện USB đã bị thay đổi so với lần bảo vệ trước".to_string(),
+            detail_vi: "USB này đã từng được bảo vệ nhưng có tệp bị sửa đổi, bị xóa hoặc thêm tệp lạ vào sau đó. Hệ thống từ chối ghi đè dấu bảo vệ mới để tránh xác nhận nhầm dữ liệu đã bị thay đổi; hãy bấm \"Quét & Làm sạch\" hoặc \"Lấy tài liệu sạch\" để kiểm tra trước."
+                .to_string(),
+            scan_before,
+            clean: None,
+            seal: None,
+        });
+    }
 
     let clean = if scan_before.verdict != ScanVerdict::Clean {
         let report = clean_usb(mount_path, Some(&kp.verifying_key_hex))
@@ -2145,11 +2477,13 @@ pub fn oneclick_protect(
     let final_seal = if first_seal.sealed {
         first_seal
     } else {
-        let has_critical_remaining = first_seal
-            .threats_found
-            .iter()
-            .any(|f| f.severity == ThreatSeverity::Critical);
-        if !has_critical_remaining {
+        // Refuse force-seal if ANY Critical OR non-disarmable High finding remains
+        // (e.g. PdfActiveContent, DangerousScript, MaliciousShortcutLnk, ExecutableBinary, OLE2/RTF)!
+        let has_unacceptable_remaining = first_seal.threats_found.iter().any(|f| {
+            f.severity == ThreatSeverity::Critical
+                || (f.severity == ThreatSeverity::High && !f.disarmable_ooxml)
+        });
+        if !has_unacceptable_remaining {
             seal_usb(mount_path, &kp.signing_key_hex, effective_label, true)
                 .map_err(|msg| map_vault_err(msg, StageId::SignManifestAndBitLocker))?
         } else {
@@ -2157,12 +2491,11 @@ pub fn oneclick_protect(
         }
     };
 
-    let mount_str = mount_path.display().to_string();
     if !final_seal.sealed {
         let remaining_count = final_seal.threats_found.len();
         let headline_vi = "USB cần được kiểm tra thêm trước khi bảo vệ".to_string();
         let detail_vi = format!(
-            "Vẫn còn {} tệp nguy hiểm mức nghiêm trọng chưa thể tự dọn sạch. Hãy kiểm tra lại ổ USB hoặc dùng \"Lấy tài liệu sạch\" để sao chép tài liệu an toàn về máy.",
+            "Vẫn còn {} tệp nguy hiểm mức cao hoặc chưa thể tự dọn sạch. Hãy kiểm tra lại ổ USB hoặc dùng \"Lấy tài liệu sạch\" để sao chép tài liệu an toàn về máy.",
             remaining_count
         );
         return Ok(OneClickProtectReport {
@@ -2249,7 +2582,7 @@ pub fn oneclick_protect(
 /// 1. Scans USB (auto-loading personal verifying key if present).
 /// 2. If Clean -> returns immediately without writing a single byte.
 /// 3. If Suspicious/Infected/Tampered -> automatically calls `clean_usb` to quarantine threats
-///    and unhide hidden folders/files, returning everyday Vietnamese summary.
+///    and unhide hidden folders/files (or gracefully returns `STILL_NEEDS_ATTENTION` if USB is Read-Only).
 pub fn oneclick_scan_and_clean(
     mount_path: &Path,
     key_dir: Option<&Path>,
@@ -2291,8 +2624,37 @@ pub fn oneclick_scan_and_clean(
         }
     }
 
-    let clean_report = clean_usb(mount_path, vk_hex.as_deref())
-        .map_err(|msg| map_vault_err(msg, StageId::ProvisionStructure))?;
+    let clean_report = match clean_usb(mount_path, vk_hex.as_deref()) {
+        Ok(report) => report,
+        Err(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            let is_ro = lower.contains("read-only")
+                || lower.contains("read only")
+                || lower.contains("permission denied")
+                || lower.contains("access is denied")
+                || lower.contains("write protected")
+                || lower.contains("chỉ đọc")
+                || lower.contains("erofs")
+                || lower.contains("eacces");
+            if is_ro {
+                return Ok(OneClickCleanReport {
+                    mount_path: mount_str,
+                    status: "STILL_NEEDS_ATTENTION".to_string(),
+                    threats_found,
+                    threats_cleaned: 0,
+                    unhidden_count: 0,
+                    headline_vi:
+                        "USB đang bật chế độ chỉ đọc — không thể tự dọn tệp trên USB".to_string(),
+                    detail_vi: "Phát hiện mối nguy trên USB nhưng ổ đang khóa chống ghi nên không thể di chuyển tệp xấu vào kho cách ly. Hãy bấm \"Lấy tài liệu sạch\" để chép các tài liệu an toàn về máy tính."
+                        .to_string(),
+                    friendly_findings,
+                    scan,
+                    clean: None,
+                });
+            }
+            return Err(map_vault_err(msg, StageId::ProvisionStructure));
+        }
+    };
 
     let threats_cleaned = clean_report.quarantined_count;
     let unhidden_count = clean_report.unhidden_count;
@@ -2457,6 +2819,34 @@ pub fn oneclick_safe_copy(
 fn resolve_default_desktop_or_home_dir() -> PathBuf {
     #[cfg(windows)]
     {
+        use std::ffi::c_void;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath};
+
+        let mut raw_pwstr: windows_sys::core::PWSTR = null_mut();
+        let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, 0, null_mut(), &mut raw_pwstr) };
+        let kfm_desktop = if hr >= 0 && !raw_pwstr.is_null() {
+            let mut len = 0usize;
+            while unsafe { *raw_pwstr.add(len) } != 0 {
+                len += 1;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(raw_pwstr, len) };
+            Some(PathBuf::from(String::from_utf16_lossy(slice)))
+        } else {
+            None
+        };
+        if !raw_pwstr.is_null() {
+            unsafe {
+                CoTaskMemFree(raw_pwstr as *const c_void);
+            }
+        }
+        if let Some(desktop) = kfm_desktop {
+            if desktop.is_dir() {
+                return desktop;
+            }
+        }
+
         let home = std::env::var_os("USERPROFILE")
             .filter(|v| !v.is_empty())
             .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
@@ -2523,19 +2913,22 @@ fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
 }
 
 fn load_existing_personal_verifying_key(key_dir: Option<&Path>) -> Option<String> {
-    let dir = key_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_personal_key_dir);
+    let dir = match key_dir {
+        Some(d) => d.to_path_buf(),
+        None => resolve_personal_key_home()?.join(".usbat"),
+    };
     let pub_path = dir.join("personal.pub");
-    if let Ok(raw) = fs::read_to_string(&pub_path) {
-        let trimmed = raw.trim();
-        if trimmed.len() == 64 && hex::decode(trimmed).is_ok() {
-            return Some(trimmed.to_string());
+    if reject_symlink_path(&pub_path, "tệp khóa công khai").is_ok() {
+        if let Ok(raw) = fs::read_to_string(&pub_path) {
+            let trimmed = raw.trim();
+            if trimmed.len() == 64 && hex::decode(trimmed).is_ok() {
+                return Some(trimmed.to_string());
+            }
         }
     }
     let priv_path = dir.join("personal.key");
-    if let Ok(raw) = fs::read_to_string(&priv_path) {
-        if let Ok(sk) = parse_signing_key(raw.trim()) {
+    if let Ok(raw) = read_private_key_secure(&priv_path) {
+        if let Ok(sk) = parse_signing_key(&raw) {
             return Some(hex::encode(sk.verifying_key().to_bytes()));
         }
     }
@@ -2637,22 +3030,18 @@ fn ensure_mount_dir(mount_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Recursively walk regular files under `mount_path` without following symlinks,
+/// Recursively walk regular files AND subdirectories under `mount_path` without following symlinks,
 /// skipping quarantine/system folders and USB An Toàn vault/manifest metadata files.
-fn walk_usb_files(mount_path: &Path) -> Result<Vec<(String, PathBuf)>, String> {
-    let mut results = Vec::new();
-    walk_recursive(mount_path, mount_path, &mut results, None)?;
-    results.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(results)
-}
-
-#[cfg(windows)]
-fn walk_usb_dirs(mount_path: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+#[allow(clippy::type_complexity)]
+fn walk_usb_entries(
+    mount_path: &Path,
+) -> Result<(Vec<(String, PathBuf)>, Vec<(String, PathBuf)>), String> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     walk_recursive(mount_path, mount_path, &mut files, Some(&mut dirs))?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(dirs)
+    Ok((files, dirs))
 }
 
 fn walk_recursive(
@@ -2720,39 +3109,263 @@ fn path_to_forward_slash(path: &Path) -> String {
         .join("/")
 }
 
+fn find_ancestor_dir_threat(rel_path: &str) -> Option<String> {
+    let mut parts = rel_path.split('/').collect::<Vec<_>>();
+    if parts.len() <= 1 {
+        return None;
+    }
+    parts.pop();
+    let mut acc = String::new();
+    for seg in parts {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        let dir_findings = inspect_filename(&acc);
+        if let Some(blocking) = dir_findings.iter().find(|f| {
+            matches!(
+                f.kind,
+                ThreatKind::DangerousScript
+                    | ThreatKind::ExecutableBinary
+                    | ThreatKind::MaliciousShortcutLnk
+                    | ThreatKind::BidiFilenameSpoof
+                    | ThreatKind::DoubleExtensionSpoof
+            )
+        }) {
+            return Some(format!(
+                "Tệp nằm trong thư mục/gói thực thi bị cấm '{}': {}",
+                acc, blocking.detail_vi
+            ));
+        }
+    }
+    None
+}
+
+fn open_file_no_follow(abs_path: &Path) -> Result<File, String> {
+    reject_symlink_path(abs_path, "tệp")?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(unix_o_nofollow_flag());
+    }
+    opts.open(abs_path)
+        .map_err(|e| format!("Không thể mở tệp '{}': {}", abs_path.display(), e))
+}
+
+fn read_all_no_follow(abs_path: &Path) -> Result<Vec<u8>, String> {
+    let mut f = open_file_no_follow(abs_path)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)
+        .map_err(|e| format!("Không thể đọc tệp '{}': {}", abs_path.display(), e))?;
+    Ok(buf)
+}
+
+fn read_tail_bytes_no_follow(abs_path: &Path, size: u64, max_len: usize) -> Result<Vec<u8>, String> {
+    let mut f = open_file_no_follow(abs_path)?;
+    let start = size.saturating_sub(max_len as u64);
+    f.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("Không thể đọc cuối tệp '{}': {}", abs_path.display(), e))?;
+    let mut buf = Vec::new();
+    f.take(max_len as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Không thể đọc phần cuối tệp '{}': {}", abs_path.display(), e))?;
+    Ok(buf)
+}
+
+fn inspect_large_file_on_disk(
+    rel_path: &str,
+    abs_path: &Path,
+    size: u64,
+    header: &[u8],
+) -> Result<Vec<ThreatFinding>, String> {
+    let path_obj = Path::new(rel_path);
+    let is_zip_ext = path_obj
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("zip"))
+        .unwrap_or(false);
+    let is_ooxml_ext = is_ooxml_extension(path_obj);
+    let has_pk = header.starts_with(b"PK\x03\x04") || header.starts_with(b"PK\x05\x06");
+
+    if is_zip_ext || is_ooxml_ext || has_pk {
+        let mut findings = Vec::new();
+        for f in inspect_file_bytes(rel_path, header) {
+            if f.kind != ThreatKind::ZipBombOrEncrypted {
+                findings.push(f);
+            }
+        }
+        let f = open_file_no_follow(abs_path)?;
+        let zip_findings = inspect_zip_or_ooxml_reader(rel_path, BufReader::new(f));
+        for zf in zip_findings {
+            if !findings
+                .iter()
+                .any(|existing| existing.kind == zf.kind && existing.severity == zf.severity)
+            {
+                findings.push(zf);
+            }
+        }
+        return Ok(findings);
+    }
+
+    let mut findings = inspect_file_bytes(rel_path, header);
+
+    let is_pdf_ext = path_obj
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false);
+    let is_pdf = is_pdf_ext || header.windows(5).any(|w| w == b"%PDF-");
+
+    if is_pdf && !findings.iter().any(|f| f.kind == ThreatKind::PdfActiveContent && f.severity == ThreatSeverity::High) {
+        let tail = read_tail_bytes_no_follow(abs_path, size, HEADER_SNIFF_BYTES)?;
+        let mut pdf_findings = Vec::new();
+        inspect_pdf_bytes(rel_path, &tail, &mut pdf_findings);
+
+        // Also perform overlapping streaming chunk scan across the full >64 MiB PDF
+        if pdf_findings.is_empty() {
+            let mut f = open_file_no_follow(abs_path)?;
+            let mut window = Vec::with_capacity(LARGE_STREAM_CHUNK_BYTES + LARGE_STREAM_OVERLAP_BYTES);
+            let mut chunk = vec![0u8; LARGE_STREAM_CHUNK_BYTES];
+            loop {
+                let n = f
+                    .read(&mut chunk)
+                    .map_err(|e| format!("Lỗi đọc PDF lớn '{}': {}", abs_path.display(), e))?;
+                if n == 0 {
+                    break;
+                }
+                window.extend_from_slice(&chunk[..n]);
+                inspect_pdf_bytes(rel_path, &window, &mut pdf_findings);
+                if pdf_findings
+                    .iter()
+                    .any(|pf| pf.severity == ThreatSeverity::High)
+                {
+                    break;
+                }
+                if window.len() > LARGE_STREAM_OVERLAP_BYTES {
+                    let keep_from = window.len() - LARGE_STREAM_OVERLAP_BYTES;
+                    window.drain(..keep_from);
+                }
+            }
+        }
+
+        for pf in pdf_findings {
+            if pf.severity == ThreatSeverity::High {
+                findings.retain(|f| f.kind != ThreatKind::PdfActiveContent);
+                findings.push(pf);
+                break;
+            } else if !findings.iter().any(|f| f.kind == ThreatKind::PdfActiveContent) {
+                findings.push(pf);
+            }
+        }
+    }
+
+    let is_svg_ext = path_obj
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("svg"))
+        .unwrap_or(false);
+    if is_svg_ext && !findings.iter().any(|f| f.kind == ThreatKind::DangerousScript) {
+        let tail = read_tail_bytes_no_follow(abs_path, size, HEADER_SNIFF_BYTES)?;
+        if let Some(hits) = detect_svg_active_scripts(rel_path, &tail) {
+            findings.push(ThreatFinding {
+                relative_path: rel_path.to_string(),
+                kind: ThreatKind::DangerousScript,
+                severity: ThreatSeverity::High,
+                detail_vi: format!(
+                    "Phát hiện mã kịch bản nhúng nguy hiểm ở phần cuối tệp SVG ({}).",
+                    hits.join(", ")
+                ),
+                detected_magic: Some("SVG/Script".to_string()),
+                quarantine_recommended: true,
+                disarmable_ooxml: false,
+            });
+        } else {
+            let mut f = open_file_no_follow(abs_path)?;
+            let mut window = Vec::with_capacity(LARGE_STREAM_CHUNK_BYTES + LARGE_STREAM_OVERLAP_BYTES);
+            let mut chunk = vec![0u8; LARGE_STREAM_CHUNK_BYTES];
+            loop {
+                let n = f
+                    .read(&mut chunk)
+                    .map_err(|e| format!("Lỗi đọc SVG lớn '{}': {}", abs_path.display(), e))?;
+                if n == 0 {
+                    break;
+                }
+                window.extend_from_slice(&chunk[..n]);
+                if let Some(hits) = detect_svg_active_scripts(rel_path, &window) {
+                    findings.push(ThreatFinding {
+                        relative_path: rel_path.to_string(),
+                        kind: ThreatKind::DangerousScript,
+                        severity: ThreatSeverity::High,
+                        detail_vi: format!(
+                            "Phát hiện mã kịch bản nhúng nguy hiểm bên trong tệp SVG ({}).",
+                            hits.join(", ")
+                        ),
+                        detected_magic: Some("SVG/Script".to_string()),
+                        quarantine_recommended: true,
+                        disarmable_ooxml: false,
+                    });
+                    break;
+                }
+                if window.len() > LARGE_STREAM_OVERLAP_BYTES {
+                    let keep_from = window.len() - LARGE_STREAM_OVERLAP_BYTES;
+                    window.drain(..keep_from);
+                }
+            }
+        }
+    }
+
+    Ok(findings)
+}
+
+type InspectForCopyResult = (Option<Vec<u8>>, Vec<u8>, Vec<ThreatFinding>);
+
+fn inspect_file_for_copy(
+    rel_path: &str,
+    abs_path: &Path,
+    size: u64,
+) -> Result<InspectForCopyResult, String> {
+    if size <= MAX_FULL_INSPECT_BYTES {
+        let bytes = read_all_no_follow(abs_path)?;
+        let header = bytes[..bytes.len().min(HEADER_SNIFF_BYTES)].to_vec();
+        let findings = inspect_file_bytes(rel_path, &bytes);
+        Ok((Some(bytes), header, findings))
+    } else {
+        let header = read_header_bytes(abs_path, HEADER_SNIFF_BYTES)?;
+        let findings = inspect_large_file_on_disk(rel_path, abs_path, size, &header)?;
+        Ok((None, header, findings))
+    }
+}
+
 fn inspect_and_hash_file(
     rel_path: &str,
     abs_path: &Path,
 ) -> Result<(String, u64, Vec<ThreatFinding>), String> {
-    let meta = fs::metadata(abs_path)
+    let meta = fs::symlink_metadata(abs_path)
         .map_err(|e| format!("Không thể đọc siêu dữ liệu '{}': {}", abs_path.display(), e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "Tệp '{}' là symlink hoặc không phải tệp thường.",
+            abs_path.display()
+        ));
+    }
     let size = meta.len();
 
     if size <= MAX_FULL_INSPECT_BYTES {
-        let bytes = fs::read(abs_path)
-            .map_err(|e| format!("Không thể đọc tệp '{}': {}", abs_path.display(), e))?;
+        let bytes = read_all_no_follow(abs_path)?;
         let digest = sha256_hex(&bytes);
         let findings = inspect_file_bytes(rel_path, &bytes);
         Ok((digest, bytes.len() as u64, findings))
     } else {
         let (digest, actual_size) = hash_file_streaming(abs_path)?;
         let header = read_header_bytes(abs_path, HEADER_SNIFF_BYTES)?;
-        let findings = inspect_file_bytes(rel_path, &header);
+        let findings = inspect_large_file_on_disk(rel_path, abs_path, actual_size, &header)?;
         Ok((digest, actual_size, findings))
     }
 }
 
-fn read_bytes_for_inspection(abs_path: &Path, size: u64) -> Result<Vec<u8>, String> {
-    if size <= MAX_FULL_INSPECT_BYTES {
-        fs::read(abs_path).map_err(|e| format!("Không thể đọc tệp '{}': {}", abs_path.display(), e))
-    } else {
-        read_header_bytes(abs_path, HEADER_SNIFF_BYTES)
-    }
-}
-
 fn read_header_bytes(abs_path: &Path, max_len: usize) -> Result<Vec<u8>, String> {
-    let mut f = File::open(abs_path)
-        .map_err(|e| format!("Không thể mở tệp '{}': {}", abs_path.display(), e))?;
+    let mut f = open_file_no_follow(abs_path)?;
     let mut buf = Vec::with_capacity(max_len);
     (&mut f)
         .take(max_len as u64)
@@ -2762,8 +3375,7 @@ fn read_header_bytes(abs_path: &Path, max_len: usize) -> Result<Vec<u8>, String>
 }
 
 fn hash_file_streaming(abs_path: &Path) -> Result<(String, u64), String> {
-    let mut file = File::open(abs_path)
-        .map_err(|e| format!("Không thể mở tệp '{}' để tính SHA-256: {}", abs_path.display(), e))?;
+    let mut file = open_file_no_follow(abs_path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -2781,6 +3393,7 @@ fn hash_file_streaming(abs_path: &Path) -> Result<(String, u64), String> {
 }
 
 fn write_file_verified(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    reject_symlink_path(path, "tệp chứng thực")?;
     let mut file = File::create(path)
         .map_err(|e| format!("Không thể tạo tệp '{}': {}", path.display(), e))?;
     file.write_all(bytes)
@@ -2880,6 +3493,70 @@ fn move_file_safely(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+fn move_dir_safely(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            copy_dir_no_symlinks(src, dst)?;
+            fs::remove_dir_all(src)?;
+            Ok(())
+        }
+    }
+}
+
+fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry_res in fs::read_dir(src)? {
+        let entry = entry_res?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let s_path = entry.path();
+        let d_path = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_no_symlinks(&s_path, &d_path)?;
+        } else if ft.is_file() {
+            fs::copy(&s_path, &d_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn disarm_quarantined_dir_permissions(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            disarm_quarantined_dir_permissions(&path);
+        } else if ft.is_file() {
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o400));
+            }
+            #[cfg(windows)]
+            {
+                let _ = set_windows_readonly_attribute(&path);
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+}
+
 fn remap_rel_filename<F>(rel_path: &str, mapper: F) -> String
 where
     F: FnOnce(&str) -> String,
@@ -2890,37 +3567,92 @@ where
     }
 }
 
-fn write_clean_output_bytes(dest_abs: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = dest_abs.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Không thể tạo thư mục '{}': {}", parent.display(), e))?;
+/// Ensure every directory segment along `dest_rel` under `dest_dir` is a real non-symlink directory,
+/// verify `canon_parent` stays inside `canon_dest_dir`, and verify final destination path is not a symlink.
+fn prepare_clean_dest_parent(dest_dir: &Path, dest_rel: &str) -> Result<PathBuf, String> {
+    let dest_abs = safe_join_under(dest_dir, dest_rel)?;
+    let segments: Vec<&str> = dest_rel.split('/').collect();
+    let mut cur = dest_dir.to_path_buf();
+    for seg in &segments[..segments.len().saturating_sub(1)] {
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "Thư mục đích trung gian '{}' là liên kết tượng trưng (symlink) hoặc không hợp lệ — đã chặn.",
+                    cur.display()
+                ));
+            }
+        } else {
+            fs::create_dir(&cur)
+                .map_err(|e| format!("Không thể tạo thư mục '{}': {}", cur.display(), e))?;
+        }
     }
-    fs::write(dest_abs, bytes)
+
+    reject_symlink_path(&dest_abs, "tệp đích")?;
+
+    let canon_root = fs::canonicalize(dest_dir).map_err(|e| {
+        format!(
+            "Không thể chuẩn hóa thư mục đích '{}': {}",
+            dest_dir.display(),
+            e
+        )
+    })?;
+    let parent = dest_abs
+        .parent()
+        .ok_or_else(|| "Không xác định được thư mục cha của tệp đích.".to_string())?;
+    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+        format!(
+            "Không thể chuẩn hóa thư mục cha '{}': {}",
+            parent.display(),
+            e
+        )
+    })?;
+    if canon_parent != canon_root && !canon_parent.starts_with(&canon_root) {
+        return Err(format!(
+            "Đường dẫn đích '{}' sau chuẩn hóa thoát ra ngoài thư mục đích.",
+            dest_rel
+        ));
+    }
+
+    Ok(dest_abs)
+}
+
+fn open_clean_output_file_new(dest_abs: &Path) -> Result<File, String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o644).custom_flags(unix_o_nofollow_flag());
+    }
+    opts.open(dest_abs)
+        .map_err(|e| format!("Không thể tạo tệp sạch '{}': {}", dest_abs.display(), e))
+}
+
+fn write_clean_output_bytes(dest_dir: &Path, dest_rel: &str, bytes: &[u8]) -> Result<(), String> {
+    let dest_abs = prepare_clean_dest_parent(dest_dir, dest_rel)?;
+    let mut f = open_clean_output_file_new(&dest_abs)?;
+    f.write_all(bytes)
+        .and_then(|_| f.sync_all())
         .map_err(|e| format!("Không thể ghi tệp sạch '{}': {}", dest_abs.display(), e))?;
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(dest_abs, fs::Permissions::from_mode(0o644));
+        let _ = fs::set_permissions(&dest_abs, fs::Permissions::from_mode(0o644));
     }
     Ok(())
 }
 
-fn copy_clean_file_streaming(src: &Path, dst: &Path) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Không thể tạo thư mục '{}': {}", parent.display(), e))?;
-    }
-    let mut reader = File::open(src)
-        .map_err(|e| format!("Không thể mở tệp nguồn '{}': {}", src.display(), e))?;
-    let mut writer = File::create(dst)
-        .map_err(|e| format!("Không thể tạo tệp đích '{}': {}", dst.display(), e))?;
+fn copy_clean_file_streaming(dest_dir: &Path, dest_rel: &str, src: &Path) -> Result<(), String> {
+    let dest_abs = prepare_clean_dest_parent(dest_dir, dest_rel)?;
+    let mut reader = open_file_no_follow(src)?;
+    let mut writer = open_clean_output_file_new(&dest_abs)?;
     io::copy(&mut reader, &mut writer)
-        .map_err(|e| format!("Lỗi sao chép tệp sang '{}': {}", dst.display(), e))?;
+        .map_err(|e| format!("Lỗi sao chép tệp sang '{}': {}", dest_abs.display(), e))?;
     writer
         .sync_all()
-        .map_err(|e| format!("Lỗi đồng bộ tệp '{}': {}", dst.display(), e))?;
+        .map_err(|e| format!("Lỗi đồng bộ tệp '{}': {}", dest_abs.display(), e))?;
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o644));
+        let _ = fs::set_permissions(&dest_abs, fs::Permissions::from_mode(0o644));
     }
     Ok(())
 }
@@ -2994,7 +3726,7 @@ fn detect_linux_fs_hint(mount_path: &Path) -> String {
         let _dev = cols.next();
         let Some(mp) = cols.next() else { continue };
         let Some(fstype) = cols.next() else { continue };
-        let mp_unescaped = mp.replace("\\040", " ");
+        let mp_unescaped = crate::mount::unescape_proc_mount_field(mp);
         if canon_str.starts_with(&mp_unescaped) && mp_unescaped.len() >= best_len {
             best_len = mp_unescaped.len();
             best_fs = match fstype {
@@ -3012,6 +3744,162 @@ fn detect_linux_fs_hint(mount_path: &Path) -> String {
 fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn apply_windows_owner_only_dacl(path: &Path, is_dir: bool) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let mut token: HANDLE = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(format!(
+            "OpenProcessToken thất bại khi bảo vệ khóa cá nhân (Win32 error {}).",
+            unsafe { GetLastError() }
+        ));
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut ret_len = 0u32;
+    let mut buf = vec![0u64; 256 / std::mem::size_of::<u64>()];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * std::mem::size_of::<u64>()) as u32,
+            &mut ret_len,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "GetTokenInformation(TokenUser) thất bại (Win32 error {}).",
+            unsafe { GetLastError() }
+        ));
+    }
+    let token_user = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER) };
+    let mut sid_w: windows_sys::core::PWSTR = null_mut();
+    if unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_w) } == 0 || sid_w.is_null() {
+        return Err(format!(
+            "ConvertSidToStringSidW thất bại (Win32 error {}).",
+            unsafe { GetLastError() }
+        ));
+    }
+    let mut sid_len = 0usize;
+    while unsafe { *sid_w.add(sid_len) } != 0 {
+        sid_len += 1;
+    }
+    let user_sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_w, sid_len) });
+    unsafe {
+        LocalFree(sid_w as HLOCAL);
+    }
+
+    let sddl = if is_dir {
+        format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})", user_sid)
+    } else {
+        format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{})", user_sid)
+    };
+    let sddl_w: Vec<u16> = std::ffi::OsStr::new(&sddl)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut sd_ptr: PSECURITY_DESCRIPTOR = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd_ptr,
+            null_mut(),
+        )
+    } == 0
+        || sd_ptr.is_null()
+    {
+        return Err(format!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW thất bại (Win32 error {}).",
+            unsafe { GetLastError() }
+        ));
+    }
+
+    let mut dacl_present = 0i32;
+    let mut dacl_ptr: *mut ACL = null_mut();
+    let mut dacl_defaulted = 0i32;
+    let got = unsafe {
+        GetSecurityDescriptorDacl(sd_ptr, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+    };
+    if got == 0 || dacl_present == 0 {
+        unsafe {
+            LocalFree(sd_ptr as HLOCAL);
+        }
+        return Err("Không trích xuất được DACL bảo vệ khóa cá nhân.".to_string());
+    }
+
+    let mut path_w = to_wide_null(path.as_os_str());
+    let sec_res = unsafe {
+        SetNamedSecurityInfoW(
+            path_w.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl_ptr,
+            null_mut(),
+        )
+    };
+    unsafe {
+        LocalFree(sd_ptr as HLOCAL);
+    }
+    let _ = null::<u16>();
+
+    if sec_res != ERROR_SUCCESS {
+        return Err(format!(
+            "SetNamedSecurityInfoW thất bại khi thiết lập ACL cho '{}' (Win32 error {}).",
+            path.display(),
+            sec_res
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_windows_readonly_attribute(abs_path: &Path) -> Result<(), String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_READONLY, INVALID_FILE_ATTRIBUTES,
+    };
+
+    let wide = to_wide_null(abs_path.as_os_str());
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return Err("Không thể đọc thuộc tính tệp Windows.".to_string());
+    }
+    let ok = unsafe { SetFileAttributesW(wide.as_ptr(), attrs | FILE_ATTRIBUTE_READONLY) };
+    if ok == 0 {
+        return Err("SetFileAttributesW thất bại khi đặt FILE_ATTRIBUTE_READONLY.".to_string());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -3063,7 +3951,7 @@ fn is_windows_hidden_user_entry(rel_path: &str, abs_path: &Path) -> bool {
         GetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, INVALID_FILE_ATTRIBUTES,
     };
 
-    // Root AUTORUN.INF and ATTT.ico are intentionally hidden by USB An Toàn v3.0
+    // Root AUTORUN.INF and ATTT.ico are intentionally hidden by USB An Toàn
     if !rel_path.contains('/')
         && (rel_path.eq_ignore_ascii_case("autorun.inf")
             || rel_path.eq_ignore_ascii_case("attt.ico"))

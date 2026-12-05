@@ -68,38 +68,38 @@ pub fn build_canonical_acl_matrix(
     profile: ProvisionProfile,
     include_autorun_icon: bool,
 ) -> AclPolicyMatrix {
-    // Root: Owner Administrators, Protected DACL, Deny Write/Create/Delete/DAC/Owner to Everyone,
-    // Allow Full to SYSTEM & Administrators, Allow Read/List/Traverse (0x001200a9) to Everyone on Root only.
+    // Root: Owner Administrators, Protected DACL (`D:P` blocks inherited ACEs),
+    // Allow Full to SYSTEM & Administrators, Allow Read/List/Traverse (0x001200a9) to Everyone on Root only
+    // (never add `D` ACE for `S-1-1-0` which includes Administrators/SYSTEM!).
     let root_sddl = format!(
-        "O:{adm}G:{adm}D:P(D;;0x000d0156;;;{ev})(A;OICI;FA;;;{sys})(A;OICI;FA;;;{adm})(A;;0x001200a9;;;{ev})",
+        "O:{adm}G:{adm}D:P(A;OICI;FA;;;{sys})(A;OICI;FA;;;{adm})(A;;0x001200a9;;;{ev})",
         adm = SID_ADMINISTRATORS,
         sys = SID_SYSTEM,
         ev = SID_EVERYONE
     );
 
-    // DATA_* directory SDDL depends on ProvisionProfile
+    // DATA_* directory SDDL depends on ProvisionProfile (no self-locking `D` on `DATA_*` itself!)
     let data_sddl = match profile {
         ProvisionProfile::DataOnlyNoExec => format!(
-            // Deny DELETE|WRITE_DAC|WRITE_OWNER on DATA_* itself (prevents self-deletion/rename/ACL tamper)
-            // Deny FILE_EXECUTE (0x00000020) with OI|CI|IO (files-only inherit-only execution block)
-            // Allow Full to SYSTEM & Admins; Allow Modify-minus-Execute (0x001301df) to Everyone
-            "O:{adm}G:{adm}D:P(D;;0x000d0000;;;{ev})(D;OICIIO;0x00000020;;;{ev})(A;OICI;FA;;;{sys})(A;OICI;FA;;;{adm})(A;OICI;0x001301df;;;{ev})",
+            // Deny FILE_EXECUTE (0x00000020) strictly inherit-only onto child files (`OIIO`)
+            // Allow Full to SYSTEM & Admins; Allow Traverse/Read/Write-children without DELETE/WRITE_DAC/WRITE_OWNER (0x001201bf) on DATA_* itself;
+            // Allow Modify-minus-Execute (0x001301df) inherit-only onto children (`OICIIO`)
+            "O:{adm}G:{adm}D:P(D;OIIO;0x00000020;;;{ev})(A;OICI;FA;;;{sys})(A;OICI;FA;;;{adm})(A;;0x001201bf;;;{ev})(A;OICIIO;0x001301df;;;{ev})",
             adm = SID_ADMINISTRATORS,
             sys = SID_SYSTEM,
             ev = SID_EVERYONE
         ),
         ProvisionProfile::StandardWritable => format!(
-            // Deny DELETE|WRITE_DAC|WRITE_OWNER on DATA_* itself
-            // Allow Full to SYSTEM & Admins; Allow full Modify+Exec (0x001301ff) to Everyone
-            "O:{adm}G:{adm}D:P(D;;0x000d0000;;;{ev})(A;OICI;FA;;;{sys})(A;OICI;FA;;;{adm})(A;OICI;0x001301ff;;;{ev})",
+            // Allow Full to SYSTEM & Admins; Allow non-destructive DATA_* access (0x001201bf) on folder itself + full Modify+Exec (0x001301ff) inherit-only (`OICIIO`)
+            "O:{adm}G:{adm}D:P(A;OICI;FA;;;{sys})(A;OICI;FA;;;{adm})(A;;0x001201bf;;;{ev})(A;OICIIO;0x001301ff;;;{ev})",
             adm = SID_ADMINISTRATORS,
             sys = SID_SYSTEM,
             ev = SID_EVERYONE
         ),
         ProvisionProfile::ReadOnlyDistribution => format!(
-            // Deny Write/Delete/Modify/DAC/Owner recursively + Deny FILE_EXECUTE on files
-            // Allow Full to SYSTEM & Admins; Allow Read/List (0x001200a9) to Everyone
-            "O:{adm}G:{adm}D:P(D;OICI;0x000d0156;;;{ev})(D;OICIIO;0x00000020;;;{ev})(A;OICI;FA;;;{sys})(A;OICI;FA;;;{adm})(A;OICI;0x001200a9;;;{ev})",
+            // Deny FILE_EXECUTE inherit-only (`OIIO`); Allow Full to SYSTEM & Admins;
+            // Allow Read/List/Traverse (0x001200a9) on DATA_* itself + Read-Only (0x00120089) inherit-only (`OICIIO`)
+            "O:{adm}G:{adm}D:P(D;OIIO;0x00000020;;;{ev})(A;OICI;FA;;;{sys})(A;OICI;FA;;;{adm})(A;;0x001200a9;;;{ev})(A;OICIIO;0x00120089;;;{ev})",
             adm = SID_ADMINISTRATORS,
             sys = SID_SYSTEM,
             ev = SID_EVERYONE
@@ -107,18 +107,18 @@ pub fn build_canonical_acl_matrix(
     };
 
     // Modern NTFS system directories ($RECYCLE.BIN & System Volume Information):
-    // Owner=SYSTEM (S-1-5-18), Protected DACL, Deny ALL to Everyone, Allow Full to SYSTEM, Read/List to Admins.
+    // Owner=SYSTEM (S-1-5-18), Protected DACL, Full to SYSTEM, Read/List to Admins, READ_CONTROL (0x00020000) to Everyone so Standard User Verify succeeds.
     let system_dir_sddl = format!(
-        "O:{sys}G:{sys}D:P(D;OICI;FA;;;{ev})(A;OICI;FA;;;{sys})(A;OICI;0x001200a9;;;{adm})",
+        "O:{sys}G:{sys}D:P(A;OICI;FA;;;{sys})(A;OICI;0x001200a9;;;{adm})(A;;0x00020000;;;{ev})",
         sys = SID_SYSTEM,
         adm = SID_ADMINISTRATORS,
         ev = SID_EVERYONE
     );
 
     // Protected read-only root files (manifest + signature + optional icon/autorun):
-    // Deny Write/Delete/Execute/DAC/Owner (0x000d0176) to Everyone; Allow Read-Only (FR) to Everyone so non-admin Verify works.
+    // Protected DACL: Full to SYSTEM & Administrators, Read-Only (FR) to Everyone so non-admin Verify works.
     let locked_file_sddl = format!(
-        "O:{adm}G:{adm}D:P(D;;0x000d0176;;;{ev})(A;;FA;;;{sys})(A;;FA;;;{adm})(A;;FR;;;{ev})",
+        "O:{adm}G:{adm}D:P(A;;FA;;;{sys})(A;;FA;;;{adm})(A;;FR;;;{ev})",
         adm = SID_ADMINISTRATORS,
         sys = SID_SYSTEM,
         ev = SID_EVERYONE
@@ -242,7 +242,7 @@ fn parse_rights_mask(raw: &str) -> Option<u32> {
     if let Some(hex_str) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         return u32::from_str_radix(hex_str, 16).ok();
     }
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let mut mask = 0u32;
@@ -433,12 +433,11 @@ pub fn verify_sddl_matches(expected: &str, actual: &str) -> bool {
     exp_denies == act_denies && exp_allows == act_allows
 }
 
-/// Evaluate effective NTFS permissions for `S-1-1-0` (Everyone) from a parsed SDDL.
-/// Returns `(effective_self_mask, effective_child_file_mask)`.
-fn effective_everyone_masks(sddl: &str) -> (u32, u32) {
-    let Some(parsed) = parse_sddl(sddl) else {
-        return (0, 0);
-    };
+/// Evaluate effective NTFS permissions for `S-1-1-0` (Everyone) from a parsed SDDL
+/// respecting Windows ACE order and Protected DACL (`D:P`) status.
+/// Returns `Some((protected_dacl, effective_self_mask, effective_child_file_mask))`.
+fn effective_everyone_masks(sddl: &str) -> Option<(bool, u32, u32)> {
+    let parsed = parse_sddl(sddl)?;
 
     let mut self_denied = 0u32;
     let mut self_allowed = 0u32;
@@ -455,10 +454,10 @@ fn effective_everyone_masks(sddl: &str) -> (u32, u32) {
         match ace.ace_type.as_str() {
             "D" => {
                 if !is_io {
-                    self_denied |= ace.rights_mask;
+                    self_denied |= ace.rights_mask & !self_allowed;
                 }
                 if is_oi {
-                    child_denied |= ace.rights_mask;
+                    child_denied |= ace.rights_mask & !child_allowed;
                 }
             }
             "A" => {
@@ -473,7 +472,11 @@ fn effective_everyone_masks(sddl: &str) -> (u32, u32) {
         }
     }
 
-    (self_allowed & !self_denied, child_allowed & !child_denied)
+    Some((
+        parsed.protected,
+        self_allowed & !self_denied,
+        child_allowed & !child_denied,
+    ))
 }
 
 /// Shared effective-access evaluator used by both `MockBackend` and `Win32Backend`
@@ -485,25 +488,60 @@ pub(crate) fn evaluate_effective_access_from_sddls(
     svi_sddl: &str,
     volume_readonly: bool,
 ) -> EffectiveAccessProbe {
-    let (root_self, _) = effective_everyone_masks(root_sddl);
-    let (data_self, data_child) = effective_everyone_masks(data_sddl);
-    let (recycle_self, _) = effective_everyone_masks(recycle_sddl);
-    let (svi_self, _) = effective_everyone_masks(svi_sddl);
+    let root_parsed = effective_everyone_masks(root_sddl);
+    let data_parsed = effective_everyone_masks(data_sddl);
+    let recycle_parsed = effective_everyone_masks(recycle_sddl);
+    let svi_parsed = effective_everyone_masks(svi_sddl);
 
-    let root_everyone_can_list = (root_self & FILE_READ_DATA) != 0;
-    let root_everyone_can_write =
-        !volume_readonly && (root_self & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE)) != 0;
+    let disallowed_root_write_bits = FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_DELETE_CHILD
+        | FILE_WRITE_ATTRIBUTES
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER;
+    let disallowed_sys_bits = FILE_READ_DATA
+        | FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_EXECUTE
+        | FILE_DELETE_CHILD
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER;
 
-    let data_everyone_can_write = !volume_readonly
-        && (data_self & FILE_WRITE_DATA) != 0
-        && (data_self & FILE_APPEND_DATA) != 0;
-    let data_everyone_can_delete_self = !volume_readonly && (data_self & DELETE) != 0;
-    let data_everyone_can_execute = (data_child & FILE_EXECUTE) != 0;
+    let (root_everyone_can_list, root_everyone_can_write) = match root_parsed {
+        Some((protected, root_self, _)) => (
+            (root_self & FILE_READ_DATA) != 0,
+            !volume_readonly
+                && (!protected || (root_self & disallowed_root_write_bits) != 0),
+        ),
+        None => (false, !volume_readonly),
+    };
 
-    let recycle_bin_everyone_blocked =
-        (recycle_self & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA)) == 0;
-    let svi_everyone_blocked =
-        (svi_self & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA)) == 0;
+    let (data_everyone_can_write, data_everyone_can_delete_self, data_everyone_can_execute) =
+        match data_parsed {
+            Some((protected, data_self, data_child)) => (
+                !volume_readonly
+                    && (data_self & FILE_WRITE_DATA) != 0
+                    && (data_self & FILE_APPEND_DATA) != 0,
+                !volume_readonly
+                    && (!protected || (data_self & (DELETE | WRITE_DAC | WRITE_OWNER)) != 0),
+                !protected || (data_child & FILE_EXECUTE) != 0,
+            ),
+            None => (false, !volume_readonly, true),
+        };
+
+    let recycle_bin_everyone_blocked = match recycle_parsed {
+        Some((protected, recycle_self, _)) => {
+            protected && (recycle_self & disallowed_sys_bits) == 0
+        }
+        None => false,
+    };
+    let svi_everyone_blocked = match svi_parsed {
+        Some((protected, svi_self, _)) => protected && (svi_self & disallowed_sys_bits) == 0,
+        None => false,
+    };
 
     EffectiveAccessProbe {
         root_everyone_can_list,
@@ -530,6 +568,18 @@ mod tests {
         for target in &matrix.targets {
             assert!(!contains_orphan_local_sid(&target.sddl));
             assert!(verify_sddl_matches(&target.sddl, &target.sddl));
+            // Verify no self-locking (D;;...;S-1-1-0) ACE shadows BA/SY on the target itself
+            let parsed = parse_sddl(&target.sddl).unwrap();
+            assert!(parsed.protected);
+            assert!(
+                !parsed
+                    .aces
+                    .iter()
+                    .any(|a| a.ace_type == "D" && a.sid == SID_EVERYONE && !a.flags.iter().any(|f| f == "IO")),
+                "Target '{}' must not contain non-IO Deny on Everyone shadowing BA/SY: {}",
+                target.relative_path,
+                target.sddl
+            );
         }
     }
 
@@ -537,11 +587,34 @@ mod tests {
     fn verify_sddl_handles_windows_alias_roundtrip_and_rejects_orphan_sids() {
         let matrix = build_canonical_acl_matrix("DATA_2345ABCD", ProvisionProfile::DataOnlyNoExec, false);
         let root = &matrix.targets[0];
-        let win_roundtrip = "O:BAG:BAD:PAI(D;;0x000d0156;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;WD)";
+        let win_roundtrip = "O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;WD)";
         assert!(verify_sddl_matches(&root.sddl, win_roundtrip));
 
-        let with_orphan = "O:BAG:BAD:P(D;;0x000d0156;;;WD)(A;OICI;FA;;;S-1-5-21-123456-7890-1111-1001)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;WD)";
+        let with_orphan = "O:BAG:BAD:P(A;OICI;FA;;;S-1-5-21-123456-7890-1111-1001)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;WD)";
         assert!(contains_orphan_local_sid(with_orphan));
         assert!(!verify_sddl_matches(&root.sddl, with_orphan));
+    }
+
+    #[test]
+    fn effective_access_catches_unprotected_dacl_and_disallowed_everyone_rights() {
+        let matrix = build_canonical_acl_matrix("DATA_2345ABCD", ProvisionProfile::DataOnlyNoExec, false);
+        let root = &matrix.targets[0].sddl;
+        let data = &matrix.targets[1].sddl;
+        let rec = &matrix.targets[2].sddl;
+        let svi = &matrix.targets[3].sddl;
+
+        let ok = evaluate_effective_access_from_sddls(root, data, rec, svi, false);
+        assert!(ok.root_everyone_can_list);
+        assert!(!ok.root_everyone_can_write);
+        assert!(ok.data_everyone_can_write);
+        assert!(!ok.data_everyone_can_delete_self);
+        assert!(!ok.data_everyone_can_execute);
+        assert!(ok.recycle_bin_everyone_blocked);
+        assert!(ok.svi_everyone_blocked);
+
+        // Removing D:P protection on Root or SVI fails probe
+        let unprotected_root = root.replace("D:P", "D:");
+        let bad = evaluate_effective_access_from_sddls(&unprotected_root, data, rec, svi, false);
+        assert!(bad.root_everyone_can_write);
     }
 }

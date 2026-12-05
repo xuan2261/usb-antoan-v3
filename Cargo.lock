@@ -827,7 +827,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "usbat-cli"
-version = "3.3.0"
+version = "3.3.1"
 dependencies = [
  "chrono",
  "clap",
@@ -837,14 +837,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "usbat-core",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "usbat-core"
-version = "3.3.0"
+version = "3.3.1"
 dependencies = [
  "chrono",
  "ed25519-dalek",
+ "flate2",
  "hex",
  "rand",
  "serde",
@@ -853,12 +855,13 @@ dependencies = [
  "tempfile",
  "thiserror",
  "windows-sys 0.59.0",
+ "zeroize",
  "zip",
 ]
 
 [[package]]
 name = "usbat-gui"
-version = "3.3.0"
+version = "3.3.1"
 dependencies = [
  "chrono",
  "serde",
@@ -1110,6 +1113,20 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zip"

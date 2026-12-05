@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.3.0"
+version = "3.3.1"
 edition = "2021"
 authors = ["USBAnToan Project"]
 license = "Proprietary"
@@ -23,11 +23,15 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 thiserror = "2.0"
 clap = { version = "4.5", features = ["derive"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+zeroize = { version = "1.8", features = ["derive"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_Memory",
@@ -41,6 +45,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
     "Win32_Graphics_Gdi",
 ] }
 

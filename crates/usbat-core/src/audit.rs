@@ -1,8 +1,15 @@
 //! Tamper-evident append-only hash-chained JSONL audit logger (`prev_hash` -> `entry_hash = SHA256(...)`).
 
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -12,6 +19,157 @@ use crate::TOOL_VERSION;
 
 pub const GENESIS_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
+
+#[cfg(unix)]
+pub(crate) fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+mod os_lock {
+    use super::*;
+
+    const LOCK_EX: std::ffi::c_int = 2;
+    const LOCK_UN: std::ffi::c_int = 8;
+
+    unsafe extern "C" {
+        fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    pub(super) struct AuditFileLock {
+        file: File,
+    }
+
+    impl AuditFileLock {
+        pub(super) fn acquire_exclusive(file: File) -> Result<Self, String> {
+            let fd = file.as_raw_fd();
+            loop {
+                let rc = unsafe { flock(fd, LOCK_EX) };
+                if rc == 0 {
+                    return Ok(Self { file });
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(4) {
+                    // EINTR: retry
+                    continue;
+                }
+                return Err(format!("Không thể khóa độc quyền (flock) nhật ký kiểm toán: {}", err));
+            }
+        }
+
+        pub(super) fn file_mut(&mut self) -> &mut File {
+            &mut self.file
+        }
+    }
+
+    impl Drop for AuditFileLock {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = flock(self.file.as_raw_fd(), LOCK_UN);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod os_lock {
+    use super::*;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    pub(super) struct AuditFileLock {
+        file: File,
+    }
+
+    impl AuditFileLock {
+        pub(super) fn acquire_exclusive(file: File) -> Result<Self, String> {
+            let handle = file.as_raw_handle() as HANDLE;
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                LockFileEx(
+                    handle,
+                    LOCKFILE_EXCLUSIVE_LOCK,
+                    0,
+                    u32::MAX,
+                    u32::MAX,
+                    &mut overlapped,
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "Không thể khóa độc quyền (LockFileEx) nhật ký kiểm toán: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(Self { file })
+        }
+
+        pub(super) fn file_mut(&mut self) -> &mut File {
+            &mut self.file
+        }
+    }
+
+    impl Drop for AuditFileLock {
+        fn drop(&mut self) {
+            let handle = self.file.as_raw_handle() as HANDLE;
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            unsafe {
+                let _ = UnlockFileEx(handle, 0, u32::MAX, u32::MAX, &mut overlapped);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -66,6 +224,50 @@ fn compute_entry_hash(entry: &AuditEntry) -> Result<String, String> {
     Ok(sha256_hex(&bytes))
 }
 
+fn reject_if_symlink(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Từ chối mở nhật ký kiểm toán '{}': đường dẫn là liên kết tượng trưng (symlink).",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn open_audit_rw_locked(path: &Path) -> Result<File, String> {
+    reject_if_symlink(path)?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600).custom_flags(unix_o_nofollow_flag());
+    }
+
+    let file = opts.open(path).map_err(|e| {
+        format!(
+            "Không thể mở tệp nhật ký kiểm toán '{}': {}",
+            path.display(),
+            e
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            format!(
+                "Không thể đặt quyền 0600 cho tệp nhật ký kiểm toán '{}': {}",
+                path.display(),
+                e
+            )
+        })?;
+    }
+
+    Ok(file)
+}
+
 pub struct AuditLogger {
     path: PathBuf,
     last_sequence: u64,
@@ -91,27 +293,9 @@ impl AuditLogger {
             }
         }
 
-        let mut last_sequence = 0u64;
-        let mut last_hash = GENESIS_HASH.to_string();
-
-        if path_buf.exists() {
-            let (_count, seq, hash) = verify_chain_internal(&path_buf)?;
-            last_sequence = seq;
-            last_hash = hash;
-        }
-
-        // Verify appendability immediately (catches read-only directory / file permissions)
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path_buf)
-            .map_err(|e| {
-                format!(
-                    "Không thể mở tệp nhật ký kiểm toán '{}' để ghi nối tiếp: {}",
-                    path_buf.display(),
-                    e
-                )
-            })?;
+        let file = open_audit_rw_locked(&path_buf)?;
+        let mut locked = os_lock::AuditFileLock::acquire_exclusive(file)?;
+        let (_count, last_sequence, last_hash) = verify_chain_from_file(locked.file_mut())?;
 
         Ok(Self {
             path: path_buf,
@@ -132,9 +316,15 @@ impl AuditLogger {
         error_code: Option<&str>,
         detail: &str,
     ) -> Result<AuditEntry, String> {
-        let sequence = self.last_sequence + 1;
+        let file = open_audit_rw_locked(&self.path)?;
+        let mut locked = os_lock::AuditFileLock::acquire_exclusive(file)?;
+
+        let (tail_seq, tail_hash, needs_leading_newline) =
+            read_and_verify_tail(locked.file_mut(), self.last_sequence)?;
+
+        let sequence = tail_seq + 1;
         let timestamp_utc = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-        let prev_hash = self.last_hash.clone();
+        let prev_hash = tail_hash;
 
         let mut entry = AuditEntry {
             sequence,
@@ -156,20 +346,15 @@ impl AuditLogger {
         let line = serde_json::to_string(&entry)
             .map_err(|e| format!("Lỗi tuần tự hóa bản ghi kiểm toán: {}", e))?;
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| {
-                format!(
-                    "Không thể ghi vào tệp nhật ký kiểm toán '{}': {}",
-                    self.path.display(),
-                    e
-                )
-            })?;
-
-        writeln!(file, "{}", line).map_err(|e| format!("Lỗi ghi dòng nhật ký kiểm toán: {}", e))?;
-        file.sync_data()
+        let f = locked.file_mut();
+        f.seek(SeekFrom::End(0))
+            .map_err(|e| format!("Lỗi định vị cuối tệp nhật ký kiểm toán: {}", e))?;
+        if needs_leading_newline {
+            f.write_all(b"\n")
+                .map_err(|e| format!("Lỗi ghi ký tự xuống dòng nhật ký kiểm toán: {}", e))?;
+        }
+        writeln!(f, "{}", line).map_err(|e| format!("Lỗi ghi dòng nhật ký kiểm toán: {}", e))?;
+        f.sync_data()
             .map_err(|e| format!("Lỗi đồng bộ (flush) tệp nhật ký kiểm toán: {}", e))?;
 
         self.last_sequence = entry.sequence;
@@ -178,14 +363,98 @@ impl AuditLogger {
     }
 }
 
-fn verify_chain_internal(path: &Path) -> Result<(usize, u64, String), String> {
-    let file = fs::File::open(path).map_err(|e| {
+fn read_and_verify_tail(file: &mut File, min_expected_seq: u64) -> Result<(u64, String, bool), String> {
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Lỗi đọc kích thước nhật ký kiểm toán: {}", e))?
+        .len();
+
+    if file_len == 0 {
+        if min_expected_seq > 0 {
+            return Err(
+                "Nhật ký kiểm toán đã bị cắt rỗng bất thường — từ chối ghi nối tiếp.".to_string(),
+            );
+        }
+        return Ok((0, GENESIS_HASH.to_string(), false));
+    }
+
+    const TAIL_WINDOW: u64 = 64 * 1024;
+    let start_pos = file_len.saturating_sub(TAIL_WINDOW);
+    file.seek(SeekFrom::Start(start_pos))
+        .map_err(|e| format!("Lỗi đọc phần cuối nhật ký kiểm toán: {}", e))?;
+    let mut tail_bytes = Vec::new();
+    file.read_to_end(&mut tail_bytes)
+        .map_err(|e| format!("Lỗi đọc dữ liệu phần cuối nhật ký kiểm toán: {}", e))?;
+
+    let needs_leading_newline = tail_bytes.last().copied() != Some(b'\n');
+
+    // If the window started in the middle of a complete line, skip the partial first line;
+    // if no newline exists in the window while `start_pos > 0`, fall back to full chain read.
+    let tail_text_slice = if start_pos > 0 {
+        if let Some(first_nl) = tail_bytes.iter().position(|&b| b == b'\n') {
+            &tail_bytes[first_nl + 1..]
+        } else {
+            let (_count, seq, hash) = verify_chain_from_file(file)?;
+            if seq < min_expected_seq {
+                return Err(format!(
+                    "Nhật ký kiểm toán bị thu ngắn trái phép (sequence={} < kỳ vọng {}).",
+                    seq, min_expected_seq
+                ));
+            }
+            return Ok((seq, hash, needs_leading_newline));
+        }
+    } else {
+        &tail_bytes[..]
+    };
+
+    let text = std::str::from_utf8(tail_text_slice).map_err(|e| {
         format!(
-            "Không thể mở tệp nhật ký kiểm toán '{}' để kiểm tra toàn vẹn: {}",
-            path.display(),
+            "Phần cuối nhật ký kiểm toán chứa dữ liệu UTF-8 không hợp lệ: {}",
             e
         )
     })?;
+    let last_line = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty());
+
+    let Some(line) = last_line else {
+        let (_count, seq, hash) = verify_chain_from_file(file)?;
+        if seq < min_expected_seq {
+            return Err(format!(
+                "Nhật ký kiểm toán bị thu ngắn trái phép (sequence={} < kỳ vọng {}).",
+                seq, min_expected_seq
+            ));
+        }
+        return Ok((seq, hash, needs_leading_newline));
+    };
+
+    let entry: AuditEntry = serde_json::from_str(line).map_err(|e| {
+        format!(
+            "Bản ghi cuối của nhật ký kiểm toán bị hỏng JSON (nghi ngờ can thiệp): {}",
+            e
+        )
+    })?;
+    let recomputed = compute_entry_hash(&entry)?;
+    if entry.entry_hash != recomputed {
+        return Err(format!(
+            "PHÁT HIỆN SỬA ĐỔI BẢN GHI CUỐI (entry_hash mismatch) tại sequence={}.",
+            entry.sequence
+        ));
+    }
+    if entry.sequence < min_expected_seq {
+        return Err(format!(
+            "Nhật ký kiểm toán bị thu ngắn hoặc xóa bản ghi (sequence={} < kỳ vọng {}).",
+            entry.sequence, min_expected_seq
+        ));
+    }
+
+    Ok((entry.sequence, entry.entry_hash, needs_leading_newline))
+}
+
+fn verify_chain_from_file(file: &mut File) -> Result<(usize, u64, String), String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Lỗi định vị đầu tệp nhật ký kiểm toán: {}", e))?;
     let reader = BufReader::new(file);
 
     let mut count = 0usize;
@@ -236,6 +505,24 @@ fn verify_chain_internal(path: &Path) -> Result<(usize, u64, String), String> {
     }
 
     Ok((count, expected_seq - 1, expected_prev_hash))
+}
+
+fn verify_chain_internal(path: &Path) -> Result<(usize, u64, String), String> {
+    reject_if_symlink(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(unix_o_nofollow_flag());
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        format!(
+            "Không thể mở tệp nhật ký kiểm toán '{}' để kiểm tra toàn vẹn: {}",
+            path.display(),
+            e
+        )
+    })?;
+    verify_chain_from_file(&mut file)
 }
 
 /// Verify the complete SHA-256 hash chain of a JSONL audit log.

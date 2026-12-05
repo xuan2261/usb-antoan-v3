@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
@@ -53,8 +53,8 @@ use windows_sys::Win32::System::Ioctl::{
     DEVICE_SEEK_PENALTY_DESCRIPTOR, DISK_ATTRIBUTE_READ_ONLY, DRIVE_LAYOUT_INFORMATION_EX,
     FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, GET_LENGTH_INFORMATION,
     IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_IS_WRITABLE,
-    IOCTL_DISK_SET_DISK_ATTRIBUTES, IOCTL_STORAGE_QUERY_PROPERTY, SET_DISK_ATTRIBUTES,
-    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, VOLUME_DISK_EXTENTS,
+    IOCTL_DISK_SET_DISK_ATTRIBUTES, IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX,
+    SET_DISK_ATTRIBUTES, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -73,10 +73,13 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use crate::acl::{evaluate_effective_access_from_sddls, AclTargetSpec};
-use crate::backend::{EffectiveAccessProbe, SystemBackend, VolumeFsInfo};
+use crate::backend::{
+    parse_bitlocker_recovery_password, prevalidate_bitlocker_save_path, EffectiveAccessProbe,
+    SystemBackend, VolumeFsInfo,
+};
 use crate::model::{BitLockerConfig, BusType, DriveInfo, FormatMode, LockingProcess};
 
-/// Windows Event Log source name for USB An Toàn v3.0.
+/// Windows Event Log source name for USB An Toàn v3.3.
 pub const EVENT_LOG_SOURCE: &str = "USBAnToan";
 
 /// System-wide Named Mutex preventing concurrent destructive provisioning (`SC-11`).
@@ -142,7 +145,7 @@ impl ProvisionerMutexGuard {
             let err = unsafe { GetLastError() };
             if err == ERROR_ACCESS_DENIED {
                 return Err(format!(
-                    "Một phiên cấp phát USB An Toàn v3.0 khác đang chạy ({}).",
+                    "Một phiên cấp phát USB An Toàn v3.3 khác đang chạy ({}).",
                     PROVISIONER_MUTEX_NAME
                 ));
             }
@@ -158,7 +161,7 @@ impl ProvisionerMutexGuard {
             Ok(Self { handle })
         } else if wait_res == WAIT_TIMEOUT {
             Err(format!(
-                "Một phiên cấp phát USB An Toàn v3.0 khác đang thực thi ({}) — vui lòng đợi hoàn tất.",
+                "Một phiên cấp phát USB An Toàn v3.3 khác đang thực thi ({}) — vui lòng đợi hoàn tất.",
                 PROVISIONER_MUTEX_NAME
             ))
         } else {
@@ -274,38 +277,47 @@ fn enable_privilege(privilege_name: &str) -> bool {
             }],
         };
 
-        AdjustTokenPrivileges(
+        let ok = AdjustTokenPrivileges(
             token,
             0,
             &tp,
             size_of::<TOKEN_PRIVILEGES>() as u32,
             null_mut(),
             null_mut(),
-        ) != 0
+        );
+        ok != 0 && GetLastError() == ERROR_SUCCESS
     }
+}
+
+fn get_windows_directory() -> String {
+    let mut buf = vec![0u16; MAX_PATH as usize];
+    let mut len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len as usize > buf.len() {
+        buf.resize(len as usize + 1, 0u16);
+        len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    }
+    if len > 0 {
+        let usable = (len as usize).min(buf.len());
+        let s = wide_slice_to_string(&buf[..usable]);
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    "C:\\Windows".to_string()
 }
 
 fn get_windows_drive_letter() -> char {
-    let mut buf = [0u16; MAX_PATH as usize];
-    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
-    if len > 0 {
-        let s = wide_slice_to_string(&buf[..len as usize]);
-        if let Some(ch) = s.chars().next() {
-            return ch.to_ascii_uppercase();
-        }
-    }
-    'C'
+    get_windows_directory()
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C')
 }
 
 fn get_windows_system32_path(exe_name: &str) -> PathBuf {
-    let mut buf = [0u16; MAX_PATH as usize];
-    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
-    let win_dir = if len > 0 {
-        wide_slice_to_string(&buf[..len as usize])
-    } else {
-        "C:\\Windows".to_string()
-    };
-    PathBuf::from(win_dir).join("System32").join(exe_name)
+    PathBuf::from(get_windows_directory())
+        .join("System32")
+        .join(exe_name)
 }
 
 fn query_physical_disk_number(vol_handle: HANDLE) -> Option<u32> {
@@ -392,7 +404,7 @@ fn query_storage_properties(
         QueryType: PropertyStandardQuery,
         AdditionalParameters: [0],
     };
-    let mut out_buf = vec![0u8; 4096];
+    let mut out_buf = vec![0u64; 4096 / size_of::<u64>()];
     let mut bytes_returned = 0u32;
     let ok = unsafe {
         DeviceIoControl(
@@ -401,13 +413,18 @@ fn query_storage_properties(
             &query as *const _ as *const c_void,
             size_of::<STORAGE_PROPERTY_QUERY>() as u32,
             out_buf.as_mut_ptr() as *mut c_void,
-            out_buf.len() as u32,
+            (out_buf.len() * size_of::<u64>()) as u32,
             &mut bytes_returned,
             null_mut(),
         )
     };
+    let max_out_bytes = out_buf.len() * size_of::<u64>();
     if ok != 0 && (bytes_returned as usize) >= size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
-        let desc = unsafe { &*(out_buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
+        let valid_len = (bytes_returned as usize).min(max_out_bytes);
+        let desc =
+            unsafe { std::ptr::read_unaligned(out_buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
+        let out_bytes =
+            unsafe { std::slice::from_raw_parts(out_buf.as_ptr() as *const u8, valid_len) };
         removable = desc.RemovableMedia != 0;
         bus_type = match desc.BusType {
             x if x == BusTypeUsb => BusType::Usb,
@@ -418,9 +435,9 @@ fn query_storage_properties(
             x if x == BusTypeVirtual || x == BusTypeFileBackedVirtual => BusType::Virtual,
             _ => BusType::Unknown,
         };
-        vendor = extract_cstr_at(&out_buf, desc.VendorIdOffset);
-        model = extract_cstr_at(&out_buf, desc.ProductIdOffset);
-        serial = extract_cstr_at(&out_buf, desc.SerialNumberOffset);
+        vendor = extract_cstr_at(out_bytes, desc.VendorIdOffset);
+        model = extract_cstr_at(out_bytes, desc.ProductIdOffset);
+        serial = extract_cstr_at(out_bytes, desc.SerialNumberOffset);
     }
 
     // 2. StorageDeviceSeekPenaltyProperty -> Spinning HDD detection
@@ -448,9 +465,9 @@ fn query_storage_properties(
         incurs_seek_penalty = seek_desc.IncursSeekPenalty != 0;
     }
 
-    // 3. Partition count via IOCTL_DISK_GET_DRIVE_LAYOUT_EX (best-effort)
+    // 3. Partition count via IOCTL_DISK_GET_DRIVE_LAYOUT_EX (aligned Vec<u64> + read_unaligned)
     let mut partition_count = 1u32;
-    let mut layout_buf = vec![0u8; 8192];
+    let mut layout_buf = vec![0u64; 8192 / size_of::<u64>()];
     let mut layout_ret = 0u32;
     let layout_ok = unsafe {
         DeviceIoControl(
@@ -459,24 +476,30 @@ fn query_storage_properties(
             null(),
             0,
             layout_buf.as_mut_ptr() as *mut c_void,
-            layout_buf.len() as u32,
+            (layout_buf.len() * size_of::<u64>()) as u32,
             &mut layout_ret,
             null_mut(),
         )
     };
+    let max_layout_bytes = layout_buf.len() * size_of::<u64>();
     if layout_ok != 0 && (layout_ret as usize) >= size_of::<DRIVE_LAYOUT_INFORMATION_EX>() {
-        let layout = unsafe { &*(layout_buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
+        let valid_layout_len = (layout_ret as usize).min(max_layout_bytes);
+        let layout = unsafe {
+            std::ptr::read_unaligned(layout_buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX)
+        };
         if layout.PartitionCount > 0 {
-            // Count actual non-zero partitions safely using exact field offset
-            let base_ptr = layout.PartitionEntry.as_ptr();
             let mut active = 0u32;
             let header_size = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
-            let entry_size =
-                size_of::<windows_sys::Win32::System::Ioctl::PARTITION_INFORMATION_EX>();
-            let max_entries = (layout_ret as usize).saturating_sub(header_size) / entry_size;
+            let entry_size = size_of::<PARTITION_INFORMATION_EX>();
+            let max_entries = valid_layout_len.saturating_sub(header_size) / entry_size;
             let count = (layout.PartitionCount as usize).min(max_entries);
+            let raw_bytes = layout_buf.as_ptr() as *const u8;
             for i in 0..count {
-                let entry = unsafe { &*base_ptr.add(i) };
+                let entry = unsafe {
+                    std::ptr::read_unaligned(
+                        raw_bytes.add(header_size + i * entry_size) as *const PARTITION_INFORMATION_EX
+                    )
+                };
                 if entry.PartitionLength > 0 && entry.PartitionNumber > 0 {
                     active += 1;
                 }
@@ -816,15 +839,13 @@ impl SystemBackend for Win32Backend {
                 )
             };
 
-            let mut physical_disk_number = 0u32;
+            let mut physical_disk_number_opt: Option<u32> = None;
             let mut size_bytes = total_bytes;
             let mut is_writable = (fs_flags & FILE_READ_ONLY_VOLUME) == 0;
 
             if vol_handle != INVALID_HANDLE_VALUE && !vol_handle.is_null() {
                 let _vol_guard = OwnedHandle(vol_handle);
-                if let Some(dn) = query_physical_disk_number(vol_handle) {
-                    physical_disk_number = dn;
-                }
+                physical_disk_number_opt = query_physical_disk_number(vol_handle);
                 if let Some(len) = query_volume_length(vol_handle) {
                     size_bytes = len;
                 }
@@ -857,7 +878,19 @@ impl SystemBackend for Win32Backend {
                 model,
                 serial_number,
                 partition_count,
-            ) = query_storage_properties(physical_disk_number);
+            ) = match physical_disk_number_opt {
+                Some(dn) => query_storage_properties(dn),
+                None => (
+                    BusType::Unknown,
+                    false,
+                    false,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    1,
+                ),
+            };
+            let physical_disk_number = physical_disk_number_opt.unwrap_or(u32::MAX);
 
             if drive_type == DRIVE_REMOVABLE_TYPE {
                 removable_media = true;
@@ -1019,7 +1052,7 @@ impl SystemBackend for Win32Backend {
         }
         let _lib_guard = OwnedLibrary(hmod);
 
-        let proc_ptr = unsafe { GetProcAddress(hmod, b"FormatEx\0".as_ptr()) };
+        let proc_ptr = unsafe { GetProcAddress(hmod, c"FormatEx".as_ptr().cast::<u8>()) };
         let Some(proc_fn) = proc_ptr else {
             let err = unsafe { GetLastError() };
             return Err((
@@ -1211,6 +1244,47 @@ impl SystemBackend for Win32Backend {
             ));
         }
 
+        // Apply NTFS file attributes (Hidden / System / ReadOnly) BEFORE SetNamedSecurityInfoW
+        // because hardened $RECYCLE.BIN / System Volume Information deny FILE_WRITE_ATTRIBUTES afterward.
+        if !spec.relative_path.is_empty() {
+            let mut attrs = 0u32;
+            if spec.hidden {
+                attrs |= FILE_ATTRIBUTE_HIDDEN;
+            }
+            if spec.system {
+                attrs |= FILE_ATTRIBUTE_SYSTEM;
+            }
+            if spec.readonly {
+                attrs |= FILE_ATTRIBUTE_READONLY;
+            }
+            let need_set = if attrs != 0 {
+                true
+            } else {
+                let cur = unsafe { GetFileAttributesW(path_w.as_ptr()) };
+                cur != INVALID_FILE_ATTRIBUTES
+                    && (cur & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY))
+                        != 0
+            };
+            if need_set {
+                let target_attrs = if attrs == 0 {
+                    FILE_ATTRIBUTE_NORMAL
+                } else {
+                    attrs
+                };
+                let attr_ok = unsafe { SetFileAttributesW(path_w.as_ptr(), target_attrs) };
+                if attr_ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    unsafe {
+                        LocalFree(sd_ptr as HLOCAL);
+                    }
+                    return Err(format!(
+                        "SetFileAttributesW thất bại trên '{}' (Win32 error {}).",
+                        target_path, err
+                    ));
+                }
+            }
+        }
+
         let mut path_mut = path_w.clone();
         let sec_res = unsafe {
             SetNamedSecurityInfoW(
@@ -1235,30 +1309,6 @@ impl SystemBackend for Win32Backend {
                 "SetNamedSecurityInfoW thất bại trên '{}' (Win32 error {}).",
                 target_path, sec_res
             ));
-        }
-
-        // Apply NTFS file attributes (Hidden / System / ReadOnly) for non-root entries
-        if !spec.relative_path.is_empty() {
-            let mut attrs = 0u32;
-            if spec.hidden {
-                attrs |= FILE_ATTRIBUTE_HIDDEN;
-            }
-            if spec.system {
-                attrs |= FILE_ATTRIBUTE_SYSTEM;
-            }
-            if spec.readonly {
-                attrs |= FILE_ATTRIBUTE_READONLY;
-            }
-            if attrs != 0 {
-                let attr_ok = unsafe { SetFileAttributesW(path_w.as_ptr(), attrs) };
-                if attr_ok == 0 {
-                    let err = unsafe { GetLastError() };
-                    return Err(format!(
-                        "SetFileAttributesW thất bại trên '{}' (Win32 error {}).",
-                        target_path, err
-                    ));
-                }
-            }
         }
 
         Ok(())
@@ -1327,14 +1377,10 @@ impl SystemBackend for Win32Backend {
         drive_letter: char,
         data_dir: &str,
     ) -> Result<EffectiveAccessProbe, String> {
-        let root_sddl = self.read_sddl(drive_letter, "").unwrap_or_default();
-        let data_sddl = self.read_sddl(drive_letter, data_dir).unwrap_or_default();
-        let recycle_sddl = self
-            .read_sddl(drive_letter, "$RECYCLE.BIN")
-            .unwrap_or_default();
-        let svi_sddl = self
-            .read_sddl(drive_letter, "System Volume Information")
-            .unwrap_or_default();
+        let root_sddl = self.read_sddl(drive_letter, "")?;
+        let data_sddl = self.read_sddl(drive_letter, data_dir)?;
+        let recycle_sddl = self.read_sddl(drive_letter, "$RECYCLE.BIN")?;
+        let svi_sddl = self.read_sddl(drive_letter, "System Volume Information")?;
 
         // Check volume read-only flag without requiring write access
         let root_w = to_wide_null(&format!("{}:\\", drive_letter.to_ascii_uppercase()));
@@ -1368,18 +1414,20 @@ impl SystemBackend for Win32Backend {
         cfg: &BitLockerConfig,
     ) -> Result<String, String> {
         let letter = drive_letter.to_ascii_uppercase();
-        let save_path = cfg
+        if cfg.passphrase.is_some() {
+            return Err(
+                "Bảo vệ BitLocker To Go bằng passphrase tùy chọn qua dòng lệnh chưa được hỗ trợ tự động; vui lòng để trống passphrase để dùng Khóa Khôi phục 48 số."
+                    .to_string(),
+            );
+        }
+
+        let raw_save_path = cfg
             .recovery_key_saved_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Thiếu đường dẫn lưu BitLocker Recovery Key.".to_string())?;
-        let last4 = cfg
-            .recovery_key_confirmed_last4
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| s.len() == 4)
-            .ok_or_else(|| "Thiếu xác nhận 4 ký tự cuối BitLocker Recovery Key.".to_string())?;
+        let validated_save_path = prevalidate_bitlocker_save_path(raw_save_path, letter, true)?;
 
         // Invoke System32\manage-bde.exe directly with argument array (no cmd.exe shell)
         let mut args = vec![
@@ -1410,19 +1458,39 @@ impl SystemBackend for Win32Backend {
             ));
         }
 
-        let mut f = File::create(save_path).map_err(|e| {
-            format!(
-                "Không thể lưu phiếu BitLocker Recovery Key tới '{}': {}",
-                save_path, e
-            )
-        })?;
-        writeln!(f, "USB An Toan v3.0 — BitLocker To Go Recovery Receipt")
+        let recovery_pw = parse_bitlocker_recovery_password(&stdout);
+
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&validated_save_path)
+            .map_err(|e| {
+                format!(
+                    "Không thể lưu phiếu BitLocker Recovery Key tới '{}': {}",
+                    validated_save_path.display(),
+                    e
+                )
+            })?;
+        writeln!(f, "USB An Toan v3.3 — BitLocker To Go Recovery Receipt")
             .and_then(|_| writeln!(f, "Drive: {}:", letter))
+            .and_then(|_| {
+                if let Some(ref pw) = recovery_pw {
+                    writeln!(f, "Recovery Password: {}", pw)
+                } else {
+                    Ok(())
+                }
+            })
             .and_then(|_| writeln!(f, "{}", stdout))
             .and_then(|_| f.sync_all())
             .map_err(|e| format!("Lỗi ghi tệp BitLocker Recovery Key: {}", e))?;
 
-        Ok(format!("****-{}", last4))
+        let parsed_pw = recovery_pw.ok_or_else(|| {
+            "manage-bde.exe hoàn tất nhưng không xuất ra Recovery Password 48 chữ số hợp lệ trong stdout."
+                .to_string()
+        })?;
+        let real_last4 = &parsed_pw[parsed_pw.len() - 4..];
+        Ok(format!("****-{}", real_last4))
     }
 
     fn set_volume_readonly(&self, drive_letter: char, readonly: bool) -> Result<(), String> {
@@ -1478,11 +1546,11 @@ impl SystemBackend for Win32Backend {
         attrs.Version = size_of::<SET_DISK_ATTRIBUTES>() as u32;
         attrs.Persist = 1;
         attrs.Attributes = if readonly {
-            DISK_ATTRIBUTE_READ_ONLY as u64
+            DISK_ATTRIBUTE_READ_ONLY
         } else {
             0
         };
-        attrs.AttributesMask = DISK_ATTRIBUTE_READ_ONLY as u64;
+        attrs.AttributesMask = DISK_ATTRIBUTE_READ_ONLY;
 
         let mut ret = 0u32;
         let ok = unsafe {
@@ -1536,7 +1604,7 @@ impl SystemBackend for Win32Backend {
         let ok = unsafe {
             ReportEventW(
                 handle,
-                event_type as u16,
+                event_type,
                 0,
                 0x3000_0001,
                 null_mut(),
@@ -1546,18 +1614,24 @@ impl SystemBackend for Win32Backend {
                 null(),
             )
         };
+        let err = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
 
         unsafe {
             DeregisterEventSource(handle);
         }
 
         if ok == 0 {
-            Err(format!(
-                "ReportEventW thất bại (Win32 error {}).",
-                unsafe { GetLastError() }
-            ))
+            Err(format!("ReportEventW thất bại (Win32 error {}).", err))
         } else {
             Ok(())
         }
+    }
+
+    fn acquire_provision_lock(&self) -> Result<Box<dyn std::any::Any>, String> {
+        Ok(Box::new(ProvisionerMutexGuard::try_acquire()?))
     }
 }

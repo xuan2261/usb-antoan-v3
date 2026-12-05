@@ -678,10 +678,10 @@ overlay /var/lib/docker/overlay2 overlay rw 0 0
         resolve_target_usb_path_from(Some(PathBuf::from("/custom/usb")), &[]).unwrap(),
         PathBuf::from("/custom/usb")
     );
-    assert!(resolve_target_usb_path_from(Some(PathBuf::new()), &[u_e.clone()]).is_err());
+    assert!(resolve_target_usb_path_from(Some(PathBuf::new()), std::slice::from_ref(&u_e)).is_err());
     assert!(resolve_target_usb_path_from(None, &[]).is_err());
     assert_eq!(
-        resolve_target_usb_path_from(None, &[u_e.clone()]).unwrap(),
+        resolve_target_usb_path_from(None, std::slice::from_ref(&u_e)).unwrap(),
         PathBuf::from("E:\\")
     );
     let multi_err = resolve_target_usb_path_from(None, &[u_e, u_f]).unwrap_err();
