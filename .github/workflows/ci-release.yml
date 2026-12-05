@@ -1,0 +1,323 @@
+name: CI & Windows Release (USB An Toan v3.0.0)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  linux-gates:
+    name: Linux Gates (Tests, OPSEC, XML/WXS, GNU Cross-Build & PE Gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (with x86_64-pc-windows-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-gnu-gates
+
+      - name: Install MinGW-w64 cross-toolchain and python3-pefile
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64 \
+            mingw-w64-tools \
+            python3-pefile
+
+      - name: Run workspace tests on Linux (Gate G1)
+        run: cargo test --workspace
+
+      - name: Run strict OPSEC, brand sanitization & version-drift gate (Gate G3)
+        run: |
+          /usr/bin/python3 scripts/docs_release_gate.py \
+            --strict \
+            --include-code \
+            Cargo.toml crates/ deploy/ docs/ plans/ scripts/ README.md CHANGELOG.md .github/
+
+      - name: Validate GPO/WDAC/AppLocker/SIEM XML and WiX v4 WXS well-formedness (Gate G4)
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import glob
+          import sys
+          import xml.etree.ElementTree as ET
+
+          targets = sorted(glob.glob("deploy/gpo-wdac/*.xml")) + ["deploy/wix/USBAnToan_v3.wxs"]
+          if not targets:
+              sys.exit("ERROR: No XML/WXS files discovered")
+          for path in targets:
+              tree = ET.parse(path)
+              root = tree.getroot()
+              print(f"[XML OK] {path} (root={root.tag})")
+          PY
+
+      - name: Cross-build Windows x64 GNU release binaries (Gate G2)
+        run: cargo build --release --workspace --target x86_64-pc-windows-gnu
+
+      - name: Verify PE32+ hardening and brand sanitization (x86_64-pc-windows-gnu)
+        run: |
+          /usr/bin/python3 scripts/verify_pe_hardening.py \
+            --expected-version 3.0.0.0 \
+            --expected-company USBAnToan \
+            --expected-product "USB An Toan v3.0" \
+            target/x86_64-pc-windows-gnu/release/usbat-cli.exe \
+            target/x86_64-pc-windows-gnu/release/USBAnToan_v3.exe
+
+  windows-msvc-build-pilot:
+    name: Windows x64 MSVC Build, WiX v4 MSI & Live VHDX Pilot
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-msvc-release
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pefile for PE hardening gate
+        run: |
+          python -m pip install --upgrade pip pefile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Add Windows SDK bin (rc.exe) to PATH
+        run: |
+          if (Get-Command rc.exe -ErrorAction SilentlyContinue) {
+            Write-Host "rc.exe already on PATH: $((Get-Command rc.exe).Source)"
+          } else {
+            $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+            $rc = Get-ChildItem -Path (Join-Path $kitsRoot '*\x64\rc.exe') -ErrorAction SilentlyContinue |
+              Sort-Object {
+                try { [version]$_.Directory.Parent.Name } catch { [version]'0.0.0.0' }
+              } -Descending |
+              Select-Object -First 1
+            if (-not $rc) {
+              $fallback = Join-Path $kitsRoot 'x64\rc.exe'
+              if (Test-Path -LiteralPath $fallback) {
+                $rc = Get-Item -LiteralPath $fallback
+              }
+            }
+            if (-not $rc) {
+              throw "Windows SDK rc.exe not found under $kitsRoot"
+            }
+            Write-Host "Using Windows SDK rc.exe: $($rc.FullName)"
+            Add-Content -Path $env:GITHUB_PATH -Value $rc.Directory.FullName
+          }
+
+      - name: Run workspace tests natively on Windows x64 MSVC (Gate G1)
+        run: |
+          cargo test --workspace --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build native Windows x64 MSVC release binaries (Static CRT + CFG + CET)
+        run: |
+          cargo build --release --workspace --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify PE32+ hardening, Static CRT, CFG & brand sanitization (MSVC)
+        run: |
+          python scripts/verify_pe_hardening.py `
+            --expected-version 3.0.0.0 `
+            --expected-company USBAnToan `
+            --expected-product "USB An Toan v3.0" `
+            target/x86_64-pc-windows-msvc/release/usbat-cli.exe `
+            target/x86_64-pc-windows-msvc/release/USBAnToan_v3.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          python -c 'import sys, pefile; [(pe := pefile.PE(p, fast_load=True), dc := pe.OPTIONAL_HEADER.DllCharacteristics, pe.close(), sys.exit(1) if not (dc & 0x4000) else print(p, hex(dc))) for p in sys.argv[1:]]' `
+            target/x86_64-pc-windows-msvc/release/usbat-cli.exe `
+            target/x86_64-pc-windows-msvc/release/USBAnToan_v3.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build x64 MSI installer with WiX Toolset v4 (Gate G4)
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 4.*
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $dotnetTools = Join-Path $env:USERPROFILE '.dotnet\tools'
+          if (Test-Path -LiteralPath $dotnetTools) {
+            $env:PATH = "$dotnetTools;$env:PATH"
+          }
+          wix --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $binDir = (Resolve-Path 'target\x86_64-pc-windows-msvc\release').Path
+          $iconPath = (Resolve-Path 'crates\usbat-gui\assets\usbat_v3.ico').Path
+          wix build `
+            -arch x64 `
+            -d "BinDir=$binDir" `
+            -d "IconPath=$iconPath" `
+            deploy\wix\USBAnToan_v3.wxs `
+            -o dist\USBAnToan_v3.msi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Remove-Item -LiteralPath dist\USBAnToan_v3.wixpdb -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path -LiteralPath dist\USBAnToan_v3.msi)) {
+            throw "WiX v4 MSI build succeeded without producing dist\USBAnToan_v3.msi"
+          }
+          Get-Item -LiteralPath dist\USBAnToan_v3.msi | Select-Object Name, Length
+
+      - name: Run Live Gate G5 VHDX Pilot on Windows x64 (Elevated Admin)
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\Run-WindowsVHDX-Pilot.ps1 `
+            -BinDir target\x86_64-pc-windows-msvc\release `
+            -ReportPath dist\pilot-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath dist\pilot-report.json)) {
+            throw "Pilot completed without writing dist\pilot-report.json"
+          }
+
+      - name: Stage Windows x64 release artifacts, PilotBundle ZIP & SHA256SUMS.txt
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item -LiteralPath target\x86_64-pc-windows-msvc\release\USBAnToan_v3.exe -Destination dist\USBAnToan_v3.exe -Force
+          Copy-Item -LiteralPath target\x86_64-pc-windows-msvc\release\usbat-cli.exe -Destination dist\usbat-cli.exe -Force
+
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'usbat_pilot_bundle_stage'
+          $bundleDir = Join-Path $stageRoot 'USBAnToan_v3.0.0'
+          if (Test-Path -LiteralPath $stageRoot) {
+            Remove-Item -LiteralPath $stageRoot -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path (Join-Path $bundleDir 'bin') -Force | Out-Null
+
+          Copy-Item -LiteralPath dist\USBAnToan_v3.exe -Destination (Join-Path $bundleDir 'bin\USBAnToan_v3.exe') -Force
+          Copy-Item -LiteralPath dist\usbat-cli.exe -Destination (Join-Path $bundleDir 'bin\usbat-cli.exe') -Force
+          Copy-Item -LiteralPath dist\USBAnToan_v3.msi -Destination (Join-Path $bundleDir 'bin\USBAnToan_v3.msi') -Force
+          Copy-Item -Path deploy -Destination (Join-Path $bundleDir 'deploy') -Recurse -Force
+          Copy-Item -Path scripts -Destination (Join-Path $bundleDir 'scripts') -Recurse -Force
+          Copy-Item -Path docs -Destination (Join-Path $bundleDir 'docs') -Recurse -Force
+          Copy-Item -LiteralPath README.md -Destination (Join-Path $bundleDir 'README.md') -Force
+          Copy-Item -LiteralPath plans\v3-upgrade\QA_CHECKLIST.md -Destination (Join-Path $bundleDir 'QA_CHECKLIST.md') -Force
+
+          $zipPath = Join-Path (Resolve-Path 'dist').Path 'USBAnToan_v3.0.0_Windows_x64_PilotBundle.zip'
+          if (Test-Path -LiteralPath $zipPath) {
+            Remove-Item -LiteralPath $zipPath -Force
+          }
+          Compress-Archive -Path $bundleDir -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          Remove-Item -LiteralPath $stageRoot -Recurse -Force
+
+          $hashTargets = @(
+            'USBAnToan_v3.exe',
+            'usbat-cli.exe',
+            'USBAnToan_v3.msi',
+            'USBAnToan_v3.0.0_Windows_x64_PilotBundle.zip',
+            'pilot-report.json'
+          )
+          $sumLines = foreach ($name in $hashTargets) {
+            $itemPath = Join-Path 'dist' $name
+            if (-not (Test-Path -LiteralPath $itemPath)) {
+              throw "Missing staged release artifact: $itemPath"
+            }
+            $hash = (Get-FileHash -LiteralPath $itemPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $sumsPath = Join-Path (Resolve-Path 'dist').Path 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText(
+            $sumsPath,
+            ($sumLines -join "`n") + "`n",
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+
+          Write-Host "=== SHA256SUMS.txt ==="
+          Get-Content -LiteralPath $sumsPath
+
+      - name: Upload Windows x64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-release
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            dist/USBAnToan_v3.exe
+            dist/usbat-cli.exe
+            dist/USBAnToan_v3.msi
+            dist/USBAnToan_v3.0.0_Windows_x64_PilotBundle.zip
+            dist/SHA256SUMS.txt
+            dist/pilot-report.json
+
+  github-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - linux-gates
+      - windows-msvc-build-pilot
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download verified Windows x64 release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-release
+          path: release-assets
+
+      - name: Verify SHA256SUMS.txt before publishing
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          ASSETS=(
+            release-assets/USBAnToan_v3.exe
+            release-assets/usbat-cli.exe
+            release-assets/USBAnToan_v3.msi
+            release-assets/USBAnToan_v3.0.0_Windows_x64_PilotBundle.zip
+            release-assets/SHA256SUMS.txt
+            release-assets/pilot-report.json
+          )
+          for asset in "${ASSETS[@]}"; do
+            test -f "$asset"
+          done
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "USB An Toan ${TAG}" \
+              --generate-notes
+          fi
