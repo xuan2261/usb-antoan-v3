@@ -27,15 +27,16 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-    GetTokenInformation, LookupPrivilegeValueW, TokenElevation, ACL, DACL_SECURITY_INFORMATION,
-    LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
-    TOKEN_PRIVILEGES, TOKEN_QUERY,
+    AdjustTokenPrivileges, GetSecurityDescriptorDacl, GetSecurityDescriptorGroup,
+    GetSecurityDescriptorOwner, GetTokenInformation, LookupPrivilegeValueW,
+    SetKernelObjectSecurity, TokenElevation, ACL, DACL_SECURITY_INFORMATION,
+    GROUP_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusTypeFileBackedVirtual, BusTypeNvme, BusTypeRAID, BusTypeSas, BusTypeSata, BusTypeScsi,
@@ -45,7 +46,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    INVALID_FILE_ATTRIBUTES, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
+    INVALID_FILE_ATTRIBUTES, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING, READ_CONTROL,
 };
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_ERROR_TYPE,
@@ -1294,12 +1295,20 @@ impl SystemBackend for Win32Backend {
             ));
         }
 
+        let mut group_sid: *mut c_void = null_mut();
+        let mut group_defaulted = 0i32;
+        let has_group = unsafe {
+            GetSecurityDescriptorGroup(sd_ptr, &mut group_sid, &mut group_defaulted) != 0
+                && !group_sid.is_null()
+        };
+
         let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         let open_flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        let full_sec_access = READ_CONTROL | WRITE_DAC | WRITE_OWNER;
         let mut raw_handle = unsafe {
             CreateFileW(
                 path_w.as_ptr(),
-                WRITE_DAC | WRITE_OWNER,
+                full_sec_access,
                 share_mode,
                 null(),
                 OPEN_EXISTING,
@@ -1312,11 +1321,12 @@ impl SystemBackend for Win32Backend {
             let err = unsafe { GetLastError() };
             if err != ERROR_ACCESS_DENIED {
                 return Err(format!(
-                    "CreateFileW(WRITE_DAC | WRITE_OWNER) thất bại trên '{}' (Win32 error {}).",
+                    "CreateFileW(READ_CONTROL | WRITE_DAC | WRITE_OWNER) thất bại trên '{}' (Win32 error {}).",
                     target_path, err
                 ));
             }
 
+            // Stage 1 fallback: open WRITE_OWNER to claim Admin ownership on pre-locked dirs (e.g. System Volume Information)
             let own_raw = unsafe {
                 CreateFileW(
                     path_w.as_ptr(),
@@ -1356,48 +1366,87 @@ impl SystemBackend for Win32Backend {
             }
             let admin_sd_guard = OwnedSecurityDescriptor(admin_sd);
 
-            let mut admin_owner_sid: *mut c_void = null_mut();
-            let mut admin_owner_defaulted = 0i32;
-            let got_admin_owner = unsafe {
-                GetSecurityDescriptorOwner(
-                    admin_sd,
-                    &mut admin_owner_sid,
-                    &mut admin_owner_defaulted,
-                )
+            let take_ok = unsafe {
+                SetKernelObjectSecurity(own_handle.0, OWNER_SECURITY_INFORMATION, admin_sd)
             };
-            if got_admin_owner == 0 || admin_owner_sid.is_null() {
-                let sid_err = unsafe { GetLastError() };
-                return Err(format!(
-                    "GetSecurityDescriptorOwner(O:S-1-5-32-544) thất bại cho '{}' (Win32 error {}).",
-                    target_path, sid_err
-                ));
-            }
-
-            let take_res = unsafe {
-                SetSecurityInfo(
-                    own_handle.0,
-                    SE_FILE_OBJECT,
-                    OWNER_SECURITY_INFORMATION,
-                    admin_owner_sid,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                )
+            let take_err = if take_ok == 0 {
+                unsafe { GetLastError() }
+            } else {
+                0
             };
             drop(admin_sd_guard);
             drop(own_handle);
 
-            if take_res != ERROR_SUCCESS {
+            if take_ok == 0 {
                 return Err(format!(
-                    "SetSecurityInfo(OWNER_SECURITY_INFORMATION) thất bại trên '{}' (Win32 error {}).",
-                    target_path, take_res
+                    "SetKernelObjectSecurity(OWNER_SECURITY_INFORMATION) thất bại trên '{}' (Win32 error {}).",
+                    target_path, take_err
                 ));
             }
 
+            // Stage 2 fallback: open READ_CONTROL | WRITE_DAC as new Owner to grant Admins full control temporarily
+            let dac_raw = unsafe {
+                CreateFileW(
+                    path_w.as_ptr(),
+                    READ_CONTROL | WRITE_DAC,
+                    share_mode,
+                    null(),
+                    OPEN_EXISTING,
+                    open_flags,
+                    null_mut(),
+                )
+            };
+            if dac_raw != INVALID_HANDLE_VALUE && !dac_raw.is_null() {
+                let dac_handle = OwnedHandle(dac_raw);
+                let tmp_sddl_w = to_wide_null(
+                    "O:S-1-5-32-544D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)",
+                );
+                let mut tmp_sd: PSECURITY_DESCRIPTOR = null_mut();
+                let conv_tmp = unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        tmp_sddl_w.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut tmp_sd,
+                        null_mut(),
+                    )
+                };
+                if conv_tmp == 0 || tmp_sd.is_null() {
+                    let conv_err = unsafe { GetLastError() };
+                    return Err(format!(
+                        "ConvertStringSecurityDescriptorToSecurityDescriptorW(fallback DACL) thất bại cho '{}' (Win32 error {}).",
+                        target_path, conv_err
+                    ));
+                }
+                let tmp_sd_guard = OwnedSecurityDescriptor(tmp_sd);
+
+                let dac_ok = unsafe {
+                    SetKernelObjectSecurity(
+                        dac_handle.0,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        tmp_sd,
+                    )
+                };
+                let dac_err = if dac_ok == 0 {
+                    unsafe { GetLastError() }
+                } else {
+                    0
+                };
+                drop(tmp_sd_guard);
+                drop(dac_handle);
+
+                if dac_ok == 0 {
+                    return Err(format!(
+                        "SetKernelObjectSecurity(fallback DACL) thất bại trên '{}' (Win32 error {}).",
+                        target_path, dac_err
+                    ));
+                }
+            }
+
+            // Stage 3 fallback: reopen with full security rights (READ_CONTROL | WRITE_DAC | WRITE_OWNER)
             raw_handle = unsafe {
                 CreateFileW(
                     path_w.as_ptr(),
-                    WRITE_DAC | WRITE_OWNER,
+                    full_sec_access,
                     share_mode,
                     null(),
                     OPEN_EXISTING,
@@ -1408,7 +1457,7 @@ impl SystemBackend for Win32Backend {
             if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_null() {
                 let reopen_err = unsafe { GetLastError() };
                 return Err(format!(
-                    "CreateFileW(WRITE_DAC | WRITE_OWNER) sau khi nhận quyền sở hữu thất bại trên '{}' (Win32 error {}).",
+                    "CreateFileW(READ_CONTROL | WRITE_DAC | WRITE_OWNER) sau khi nhận quyền sở hữu thất bại trên '{}' (Win32 error {}).",
                     target_path, reopen_err
                 ));
             }
@@ -1416,7 +1465,7 @@ impl SystemBackend for Win32Backend {
 
         let handle = OwnedHandle(raw_handle);
 
-        // Apply NTFS file attributes (Hidden / System / ReadOnly) BEFORE final SetSecurityInfo
+        // Apply NTFS file attributes (Hidden / System / ReadOnly) BEFORE final SetKernelObjectSecurity
         // because hardened $RECYCLE.BIN / System Volume Information deny FILE_WRITE_ATTRIBUTES afterward.
         // Grant Administrators temporary Full Access first so pre-hardened SVI/Recycle objects allow SetFileAttributesW.
         if !spec.relative_path.is_empty() {
@@ -1460,41 +1509,23 @@ impl SystemBackend for Win32Backend {
                 }
                 let tmp_sd_guard = OwnedSecurityDescriptor(tmp_sd);
 
-                let mut tmp_dacl_present = 0i32;
-                let mut tmp_dacl: *mut ACL = null_mut();
-                let mut tmp_dacl_defaulted = 0i32;
-                let got_tmp_dacl = unsafe {
-                    GetSecurityDescriptorDacl(
+                let tmp_ok = unsafe {
+                    SetKernelObjectSecurity(
+                        handle.0,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                         tmp_sd,
-                        &mut tmp_dacl_present,
-                        &mut tmp_dacl,
-                        &mut tmp_dacl_defaulted,
                     )
                 };
-                if got_tmp_dacl == 0 || tmp_dacl_present == 0 || tmp_dacl.is_null() {
-                    let err = unsafe { GetLastError() };
-                    return Err(format!(
-                        "GetSecurityDescriptorDacl(temp DACL) thất bại cho '{}' (Win32 error {}).",
-                        target_path, err
-                    ));
-                }
-
-                let tmp_res = unsafe {
-                    SetSecurityInfo(
-                        handle.0,
-                        SE_FILE_OBJECT,
-                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                        null_mut(),
-                        null_mut(),
-                        tmp_dacl,
-                        null_mut(),
-                    )
+                let tmp_err = if tmp_ok == 0 {
+                    unsafe { GetLastError() }
+                } else {
+                    0
                 };
                 drop(tmp_sd_guard);
-                if tmp_res != ERROR_SUCCESS {
+                if tmp_ok == 0 {
                     return Err(format!(
-                        "SetSecurityInfo(temp DACL) thất bại trên '{}' (Win32 error {}).",
-                        target_path, tmp_res
+                        "SetKernelObjectSecurity(temp DACL) thất bại trên '{}' (Win32 error {}).",
+                        target_path, tmp_err
                     ));
                 }
 
@@ -1514,32 +1545,31 @@ impl SystemBackend for Win32Backend {
             }
         }
 
-        let sec_res = unsafe {
-            SetSecurityInfo(
-                handle.0,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION
-                    | DACL_SECURITY_INFORMATION
-                    | PROTECTED_DACL_SECURITY_INFORMATION,
-                owner_sid,
-                null_mut(),
-                dacl_ptr,
-                null_mut(),
-            )
+        let mut sec_info = OWNER_SECURITY_INFORMATION
+            | DACL_SECURITY_INFORMATION
+            | PROTECTED_DACL_SECURITY_INFORMATION;
+        if has_group {
+            sec_info |= GROUP_SECURITY_INFORMATION;
+        }
+        let sec_ok = unsafe { SetKernelObjectSecurity(handle.0, sec_info, sd_ptr) };
+        let sec_err = if sec_ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
         };
 
         drop(sd_guard);
 
-        if sec_res != ERROR_SUCCESS {
-            if sec_res == ERROR_INVALID_OWNER {
+        if sec_ok == 0 {
+            if sec_err == ERROR_INVALID_OWNER {
                 return Err(format!(
-                    "SetSecurityInfo thất bại trên '{}' (Win32 error {}: ERROR_INVALID_OWNER — thiếu đặc quyền SeRestorePrivilege để đặt chủ sở hữu '{}').",
-                    target_path, sec_res, spec.owner_sid
+                    "SetKernelObjectSecurity thất bại trên '{}' (Win32 error {}: ERROR_INVALID_OWNER — thiếu đặc quyền SeRestorePrivilege để đặt chủ sở hữu '{}').",
+                    target_path, sec_err, spec.owner_sid
                 ));
             }
             return Err(format!(
-                "SetSecurityInfo thất bại trên '{}' (Win32 error {}).",
-                target_path, sec_res
+                "SetKernelObjectSecurity thất bại trên '{}' (Win32 error {}).",
+                target_path, sec_err
             ));
         }
 
