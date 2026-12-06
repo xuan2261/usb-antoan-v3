@@ -702,13 +702,18 @@ jobs:
           if ($msiProps['Manufacturer'] -ne 'USBAnToan') {
             throw "Unexpected MSI Manufacturer: '$($msiProps['Manufacturer'])'"
           }
-          if ($msiProps['ENABLEAUTOSTART'] -ne '0') {
-            throw "Unexpected MSI ENABLEAUTOSTART default: '$($msiProps['ENABLEAUTOSTART'])' (expected '0')"
+          if (-not [string]::IsNullOrEmpty($msiProps['ENABLEAUTOSTART'])) {
+            throw "Unexpected MSI ENABLEAUTOSTART default: '$($msiProps['ENABLEAUTOSTART'])' (expected unset/empty)"
+          }
+          foreach ($secProp in @('ENABLEAUTOSTART', 'WIN_MAJOR_VER', 'WIN_BUILD_NUM')) {
+            if ($msiProps['SecureCustomProperties'] -notmatch "(^|;)$secProp(;|$)") {
+              throw "Missing '$secProp' in MSI SecureCustomProperties: '$($msiProps['SecureCustomProperties'])'"
+            }
           }
           if ([string]::IsNullOrWhiteSpace($msiProps['UpgradeCode'])) {
             throw "Missing MSI UpgradeCode in Property table"
           }
-          Write-Host "[MSI OK] ProductName='$($msiProps['ProductName'])', ProductVersion='$($msiProps['ProductVersion'])', Manufacturer='$($msiProps['Manufacturer'])', ENABLEAUTOSTART=$($msiProps['ENABLEAUTOSTART']), UpgradeCode=$($msiProps['UpgradeCode'])"
+          Write-Host "[MSI OK] ProductName='$($msiProps['ProductName'])', ProductVersion='$($msiProps['ProductVersion'])', Manufacturer='$($msiProps['Manufacturer'])', ENABLEAUTOSTART=unset (SecureCustomProperties OK), UpgradeCode=$($msiProps['UpgradeCode'])"
 
       - name: Smoke-test live silent MSI install, Registry metadata, ENABLEAUTOSTART=1 & clean uninstall (CI-MSI-01)
         run: |
