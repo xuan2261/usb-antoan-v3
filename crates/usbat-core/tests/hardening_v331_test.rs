@@ -34,10 +34,14 @@ use usbat_core::backend::mock::MockBackend;
 use usbat_core::backend::{parse_bitlocker_recovery_password, prevalidate_bitlocker_save_path, SystemBackend};
 use usbat_core::manifest::generate_ed25519_keypair;
 use usbat_core::model::{
-    BitLockerConfig, ErrorCode, FormatMode, ProvisionProfile, ProvisionRequest, VerifyStatus,
+    BitLockerConfig, BusType, ErrorCode, FormatMode, ProvisionProfile, ProvisionRequest,
+    VerifyStatus,
 };
 use usbat_core::mount::{is_linux_block_removable_or_usb_in, parse_linux_proc_mounts};
 use usbat_core::pipeline::{ProvisionPipeline, VerifyEngine};
+use usbat_core::safety::{
+    evaluate_drive_safety, DriveSafetyVerdict, SafetyPolicy, MAX_LAB_VHDX_SIZE_BYTES,
+};
 use usbat_core::shield::{
     decode_xml_text, detect_svg_active_scripts, disarm_ooxml_bytes, inspect_file_bytes,
     ThreatKind, ThreatSeverity,
@@ -541,6 +545,7 @@ fn verify_engine_never_trusts_unverified_manifest_and_acl_has_no_self_lockout() 
         expected_volume_guid: drive.volume_guid.clone(),
         expected_serial: drive.serial_number.clone(),
         allow_fixed_usb_override: false,
+        allow_lab_vhdx_bus: false,
         volume_label: "USB_TEST".to_string(),
         data_dir_name: "DATA_2345ABCD".to_string(),
         profile: ProvisionProfile::DataOnlyNoExec,
@@ -657,6 +662,7 @@ fn audit_logger_locking_concurrent_appends_bitlocker_and_mount_hardening() {
         expected_volume_guid: drive.volume_guid,
         expected_serial: drive.serial_number,
         allow_fixed_usb_override: false,
+        allow_lab_vhdx_bus: false,
         volume_label: "USB".to_string(),
         data_dir_name: "DATA_2345ABCD".to_string(),
         profile: ProvisionProfile::DataOnlyNoExec,
@@ -1022,5 +1028,152 @@ fn v333_bug05a_shield_catches_new_vectors_on_disk_and_in_zip() {
     assert!(inspect_file_bytes("Report.pdf.appimage", b"ELF")
         .iter()
         .any(|f| f.kind == ThreatKind::DoubleExtensionSpoof && f.severity == ThreatSeverity::Critical));
+}
+
+#[test]
+fn v334_lab_vhdx_guard_blocks_by_default_and_caps_2gib() {
+    assert_eq!(MAX_LAB_VHDX_SIZE_BYTES, 2 * 1024 * 1024 * 1024);
+
+    let mut vhdx_1g = MockBackend::sample_removable_usb('V');
+    vhdx_1g.bus_type = BusType::Virtual;
+    vhdx_1g.removable_media = false;
+    vhdx_1g.incurs_seek_penalty = false;
+    vhdx_1g.size_bytes = 1024 * 1024 * 1024; // 1 GiB
+
+    // 1. Virtual drive is blocked by default (even if allow_fixed_usb_override = true)
+    assert!(matches!(
+        evaluate_drive_safety(&vhdx_1g, &SafetyPolicy::default()),
+        DriveSafetyVerdict::Blocked { .. }
+    ));
+    let fixed_only_policy = SafetyPolicy {
+        allow_fixed_usb_override: true,
+        allow_lab_vhdx_bus: false,
+        ..SafetyPolicy::default()
+    };
+    assert!(matches!(
+        evaluate_drive_safety(&vhdx_1g, &fixed_only_policy),
+        DriveSafetyVerdict::Blocked { .. }
+    ));
+
+    let backend_default = MockBackend::with_drives(vec![vhdx_1g.clone()]);
+    let req_default = ProvisionRequest {
+        target_drive_letter: 'V',
+        confirmed_drive_letter: 'V',
+        expected_volume_guid: vhdx_1g.volume_guid.clone(),
+        expected_serial: vhdx_1g.serial_number.clone(),
+        allow_fixed_usb_override: true,
+        allow_lab_vhdx_bus: false,
+        volume_label: "VHDX_LAB".to_string(),
+        data_dir_name: "DATA_2345ABCD".to_string(),
+        profile: ProvisionProfile::DataOnlyNoExec,
+        format_mode: FormatMode::QuickNtfs,
+        include_autorun_icon: false,
+        bitlocker: None,
+        unit_id: "LAB01".to_string(),
+        signing_key_hex: None,
+        dry_run: false,
+        operator_id: "op".to_string(),
+        workstation_name: "ws".to_string(),
+    };
+    let err_default = ProvisionPipeline::execute(&backend_default, &req_default, None, |_| {})
+        .unwrap_err();
+    assert_eq!(err_default.code, ErrorCode::Err03UnsafeDriveBlocked);
+
+    // Policy enabling lab VHDX gate (with fixed-media override, matching mounted VHDX properties)
+    let lab_policy = SafetyPolicy {
+        allow_fixed_usb_override: true,
+        allow_lab_vhdx_bus: true,
+        ..SafetyPolicy::default()
+    };
+
+    // 2. Virtual drive > 2 GiB (and 0 bytes) is blocked even with allow_lab_vhdx_bus = true
+    let mut vhdx_over_1b = vhdx_1g.clone();
+    vhdx_over_1b.size_bytes = MAX_LAB_VHDX_SIZE_BYTES + 1;
+    assert!(matches!(
+        evaluate_drive_safety(&vhdx_over_1b, &lab_policy),
+        DriveSafetyVerdict::Blocked { .. }
+    ));
+
+    let mut vhdx_3g = vhdx_1g.clone();
+    vhdx_3g.size_bytes = 3 * 1024 * 1024 * 1024;
+    assert!(matches!(
+        evaluate_drive_safety(&vhdx_3g, &lab_policy),
+        DriveSafetyVerdict::Blocked { .. }
+    ));
+
+    let mut vhdx_zero = vhdx_1g.clone();
+    vhdx_zero.size_bytes = 0;
+    assert!(matches!(
+        evaluate_drive_safety(&vhdx_zero, &lab_policy),
+        DriveSafetyVerdict::Blocked { .. }
+    ));
+
+    let backend_over = MockBackend::with_drives(vec![vhdx_over_1b.clone()]);
+    let mut req_over = req_default.clone();
+    req_over.allow_lab_vhdx_bus = true;
+    let err_over = ProvisionPipeline::execute(&backend_over, &req_over, None, |_| {}).unwrap_err();
+    assert_eq!(err_over.code, ErrorCode::Err03UnsafeDriveBlocked);
+
+    // 3. Virtual drive with is_system_or_boot, has_pagefile_or_hiber, or C: is blocked even with allow_lab_vhdx_bus = true
+    let mut vhdx_sys = vhdx_1g.clone();
+    vhdx_sys.is_system_or_boot = true;
+    assert!(matches!(
+        evaluate_drive_safety(&vhdx_sys, &lab_policy),
+        DriveSafetyVerdict::Blocked { .. }
+    ));
+
+    let mut vhdx_pagefile = vhdx_1g.clone();
+    vhdx_pagefile.has_pagefile_or_hiber = true;
+    assert!(matches!(
+        evaluate_drive_safety(&vhdx_pagefile, &lab_policy),
+        DriveSafetyVerdict::Blocked { .. }
+    ));
+
+    let mut vhdx_c = vhdx_1g.clone();
+    vhdx_c.drive_letter = 'C';
+    assert!(matches!(
+        evaluate_drive_safety(&vhdx_c, &lab_policy),
+        DriveSafetyVerdict::Blocked { .. }
+    ));
+
+    // 4. SATA / NVMe drives remain hard-blocked even with allow_lab_vhdx_bus = true
+    let mut sata_drive = vhdx_1g.clone();
+    sata_drive.bus_type = BusType::Sata;
+    assert!(matches!(
+        evaluate_drive_safety(&sata_drive, &lab_policy),
+        DriveSafetyVerdict::Blocked { .. }
+    ));
+
+    let mut nvme_drive = vhdx_1g.clone();
+    nvme_drive.bus_type = BusType::Nvme;
+    assert!(matches!(
+        evaluate_drive_safety(&nvme_drive, &lab_policy),
+        DriveSafetyVerdict::Blocked { .. }
+    ));
+
+    // 5. Virtual non-system <= 2 GiB drive IS allowed with explicit warning + succeeds end-to-end
+    let mut vhdx_2g_exact = vhdx_1g.clone();
+    vhdx_2g_exact.size_bytes = MAX_LAB_VHDX_SIZE_BYTES;
+    for candidate in [&vhdx_1g, &vhdx_2g_exact] {
+        match evaluate_drive_safety(candidate, &lab_policy) {
+            DriveSafetyVerdict::Allowed { warnings } => {
+                assert!(
+                    warnings.iter().any(|w| {
+                        w.contains("CẢNH BÁO LAB VHDX") && w.contains("--allow-lab-vhdx-bus")
+                    }),
+                    "Expected explicit lab VHDX warning, got: {:?}",
+                    warnings
+                );
+            }
+            other => panic!("Expected Allowed with lab warning, got {:?}", other),
+        }
+    }
+
+    let backend_ok = MockBackend::with_drives(vec![vhdx_2g_exact.clone()]);
+    let mut req_ok = req_default;
+    req_ok.allow_lab_vhdx_bus = true;
+    let res = ProvisionPipeline::execute(&backend_ok, &req_ok, None, |_| {}).unwrap();
+    assert!(res.success);
+    assert_eq!(res.verify_report.unwrap().status, VerifyStatus::Pass);
 }
 

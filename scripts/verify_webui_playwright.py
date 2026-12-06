@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-USB An Toàn v3.3.3 — Live Headless Chrome Playwright UI, WCAG & E2E Verification Gate
+USB An Toàn v3.3.4 — Live Headless Chrome Playwright UI, WCAG & E2E Verification Gate
 
 Spawns a real `usbat-cli ui --no-open --no-idle-exit` loopback server, drives a
 real headless Chromium/Chrome browser via `playwright.sync_api`, and fails closed
@@ -47,7 +47,7 @@ except ImportError as exc:  # pragma: no cover
     )
     sys.exit(1)
 
-TOOL_VERSION = "3.3.3"
+TOOL_VERSION = "3.3.4"
 DEFAULT_CHROME_CANDIDATES = (
     "/usr/bin/google-chrome",
     "/usr/bin/chromium",

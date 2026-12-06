@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Air-Gapped Windows Release Signing, Verification, Checksum, Ed25519 Signature & CycloneDX 1.5 SBOM Pipeline
-    for USB An Toan v3.3.3.
+    for USB An Toan v3.3.4.
 
 .DESCRIPTION
     Executes the complete offline release integrity pipeline on a clean air-gapped Windows signing station:
@@ -11,7 +11,7 @@
          strict -OfflineMode with zero internet calls).
       2. Verifies every signed artifact via `signtool.exe verify /pa /v` (fail-closed on any error).
       3. Emits a minimal CycloneDX 1.5 SBOM JSON (`sbom.cdx.json`) parsed offline from Cargo.lock +
-         release artifact SHA-256 hashes (including USBAnToan_v3.3.3_Windows_x64_PilotBundle.zip if present).
+         release artifact SHA-256 hashes (including USBAnToan_v3.3.4_Windows_x64_PilotBundle.zip if present).
       4. Generates deterministic `SHA256SUMS.txt` via PowerShell Get-FileHash (SHA-256) covering all
          release artifacts, PilotBundle ZIP (when present), and `sbom.cdx.json`.
       5. Generates an Ed25519 cryptographic release signature (`SHA256SUMS.txt.sig` + `RELEASE_VERIFYING_KEY.hex`)
@@ -19,7 +19,7 @@
 
 .PARAMETER DistDir
     Directory containing USBAnToan_v3.exe, usbat-cli.exe, (unless -SkipMsi) USBAnToan_v3.msi,
-    and optionally USBAnToan_v3.3.3_Windows_x64_PilotBundle.zip.
+    and optionally USBAnToan_v3.3.4_Windows_x64_PilotBundle.zip.
 
 .PARAMETER CertThumbprint
     40-hex-character SHA-1 thumbprint of the Internal PKI / HSM / USB Token Code Signing certificate
@@ -164,7 +164,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $Script:ProductName           = 'USB An Toan v3.3'
-$Script:ProductVersion        = '3.3.3'
+$Script:ProductVersion        = '3.3.4'
 $Script:Publisher             = 'USBAnToan'
 $Script:ExplicitSignerSubject = $PSBoundParameters.ContainsKey('SignerSubject')
 
@@ -448,6 +448,7 @@ function Invoke-Ed25519ReleaseSign {
     $seedHex = (Get-Content -Path $Ed25519PrivateKeyPath -Raw -Encoding ASCII).Trim()
     $seedBytes = Convert-HexToBytes -Hex $seedHex
     if ($seedBytes.Length -ne 32) {
+        [Array]::Clear($seedBytes, 0, $seedBytes.Length)
         throw "Expected 32-byte (64-hex-char) Ed25519 seed from usbat-cli keygen, got $($seedBytes.Length) bytes."
     }
 
@@ -457,11 +458,27 @@ function Invoke-Ed25519ReleaseSign {
     [Buffer]::BlockCopy($pkcs8Prefix, 0, $pkcs8Der, 0, $pkcs8Prefix.Length)
     [Buffer]::BlockCopy($seedBytes, 0, $pkcs8Der, $pkcs8Prefix.Length, $seedBytes.Length)
 
-    $tmpKeyDer = Join-Path $env:TEMP "usbat_ed25519_priv_$PID.der"
-    $tmpPubDer = Join-Path $env:TEMP "usbat_ed25519_pub_$PID.der"
-    $tmpSigBin = Join-Path $env:TEMP "usbat_ed25519_sig_$PID.bin"
+    $tmpSignDir = Join-Path $env:TEMP ("usbat_sign_" + [Guid]::NewGuid().ToString("N"))
+    $tmpKeyDer  = Join-Path $tmpSignDir 'priv.der'
+    $tmpPubDer  = Join-Path $tmpSignDir 'pub.der'
+    $tmpSigBin  = Join-Path $tmpSignDir 'sig.bin'
 
     try {
+        # Create isolated per-run directory with Protected CurrentUser-only NTFS DACL BEFORE writing key material
+        $null = New-Item -ItemType Directory -Path $tmpSignDir -Force
+        $currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $dirAcl = New-Object System.Security.AccessControl.DirectorySecurity
+        $dirAcl.SetAccessRuleProtection($true, $false)
+        $userRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $currentUserSid,
+            [System.Security.AccessControl.FileSystemRights]::FullControl,
+            ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        $dirAcl.SetAccessRule($userRule)
+        Set-Acl -LiteralPath $tmpSignDir -AclObject $dirAcl
+
         [System.IO.File]::WriteAllBytes($tmpKeyDer, $pkcs8Der)
 
         Write-Host "[ED25519] Signing SHA256SUMS.txt with Ed25519 key (usbat-cli keygen seed) ..."
@@ -496,13 +513,24 @@ function Invoke-Ed25519ReleaseSign {
 
         Write-Host "[ED25519] Verified signature written to $OutSigPath (pubkey -> $OutPubCopyPath)"
     } finally {
-        # Best-effort zeroization of temporary DER private key file
-        if (Test-Path $tmpKeyDer) {
-            $zeros = New-Object byte[] 48
-            [System.IO.File]::WriteAllBytes($tmpKeyDer, $zeros)
-            Remove-Item -Path $tmpKeyDer -Force -ErrorAction SilentlyContinue
+        if ($null -ne $seedBytes) {
+            [Array]::Clear($seedBytes, 0, $seedBytes.Length)
         }
-        Remove-Item -Path $tmpPubDer, $tmpSigBin -Force -ErrorAction SilentlyContinue
+        if ($null -ne $pkcs8Der) {
+            [Array]::Clear($pkcs8Der, 0, $pkcs8Der.Length)
+        }
+        if (Test-Path -LiteralPath $tmpKeyDer) {
+            try {
+                $keyLen = (Get-Item -LiteralPath $tmpKeyDer).Length
+                $zeros = New-Object byte[] ([Math]::Max(48, $keyLen))
+                [System.IO.File]::WriteAllBytes($tmpKeyDer, $zeros)
+            } catch {
+                # Best-effort overwrite before directory removal
+            }
+        }
+        if (Test-Path -LiteralPath $tmpSignDir) {
+            Remove-Item -LiteralPath $tmpSignDir -Recurse -Force
+        }
     }
 }
 

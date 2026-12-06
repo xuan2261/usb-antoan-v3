@@ -38,6 +38,7 @@ fn make_request(drive: &DriveInfo, signing_key_hex: Option<String>) -> Provision
         profile: ProvisionProfile::DataOnlyNoExec,
         format_mode: FormatMode::QuickNtfs,
         allow_fixed_usb_override: false,
+        allow_lab_vhdx_bus: false,
         include_autorun_icon: false,
         bitlocker: None,
         signing_key_hex,
@@ -938,7 +939,7 @@ fn err12_invalid_signing_key_and_err14_post_flight_auto_verify_gate() {
 
 #[test]
 fn contract_error_codes_and_root_constants_conformance() {
-    assert_eq!(usbat_core::TOOL_VERSION, "3.3.3");
+    assert_eq!(usbat_core::TOOL_VERSION, "3.3.4");
     assert_eq!(usbat_core::PUBLISHER, "USBAnToan");
     assert_eq!(usbat_core::MANIFEST_FILENAME, "usbat-manifest.json");
     assert_eq!(usbat_core::MANIFEST_SIG_FILENAME, "usbat-manifest.sig");

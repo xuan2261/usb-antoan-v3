@@ -9,10 +9,15 @@ use crate::model::{BusType, DriveInfo};
 /// Default maximum USB capacity allowed without explicit override (256 GiB).
 pub const DEFAULT_MAX_USB_SIZE_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 
+/// Maximum virtual disk capacity allowed when `allow_lab_vhdx_bus` is explicitly enabled (2 GiB).
+pub const MAX_LAB_VHDX_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyPolicy {
     pub max_default_size_bytes: u64,    // default 256 GiB
     pub allow_fixed_usb_override: bool, // default false
+    #[serde(default)]
+    pub allow_lab_vhdx_bus: bool,       // default false
     pub block_spinning_hdd: bool,       // default true (never allow spinning HDD)
     pub require_single_partition_warning: bool,
 }
@@ -22,6 +27,7 @@ impl Default for SafetyPolicy {
         Self {
             max_default_size_bytes: DEFAULT_MAX_USB_SIZE_BYTES,
             allow_fixed_usb_override: false,
+            allow_lab_vhdx_bus: false,
             block_spinning_hdd: true,
             require_single_partition_warning: true,
         }
@@ -37,7 +43,7 @@ pub enum DriveSafetyVerdict {
 /// Evaluate whether a candidate drive is safe to format and provision under `policy`.
 ///
 /// Hard blocks (never bypassed by `allow_fixed_usb_override`):
-/// - Non-USB bus (`SATA`, `NVMe`, `SCSI`, `RAID`, `Virtual`, `Unknown`)
+/// - Non-USB bus (`SATA`, `NVMe`, `SCSI`, `RAID`, `Unknown`, and `Virtual` unless `allow_lab_vhdx_bus` for non-system `<= 2 GiB` test VHDX)
 /// - System/Boot/EFI drive or `C:`
 /// - Drive hosting Pagefile or Hibernation file
 /// - Spinning HDD (`incurs_seek_penalty == true` when `block_spinning_hdd == true`)
@@ -74,12 +80,26 @@ pub fn evaluate_drive_safety(drive: &DriveInfo, policy: &SafetyPolicy) -> DriveS
         ));
     }
 
-    // 3. Hard-block Non-USB Bus
+    // 3. Hard-block Non-USB Bus (with narrow bounded CI lab VHDX exception for non-system Virtual <= 2 GiB)
     if drive.bus_type != BusType::Usb {
-        reasons.push(format!(
-            "Ổ đĩa [{}:] không kết nối qua giao tiếp USB (BusType={:?}) — bị chặn cứng.",
-            letter, drive.bus_type
-        ));
+        if drive.bus_type == BusType::Virtual
+            && policy.allow_lab_vhdx_bus
+            && !drive.is_system_or_boot
+            && letter != 'C'
+            && !drive.has_pagefile_or_hiber
+            && drive.size_bytes > 0
+            && drive.size_bytes <= MAX_LAB_VHDX_SIZE_BYTES
+        {
+            warnings.push(format!(
+                "CẢNH BÁO LAB VHDX: Đang cho phép ổ đĩa ảo kiểm thử [{}:] (BusType=Virtual, <= 2 GiB) theo cờ --allow-lab-vhdx-bus.",
+                letter
+            ));
+        } else {
+            reasons.push(format!(
+                "Ổ đĩa [{}:] không kết nối qua giao tiếp USB (BusType={:?}) — bị chặn cứng.",
+                letter, drive.bus_type
+            ));
+        }
     }
 
     // 4. Hard-block Spinning HDD (seek penalty)

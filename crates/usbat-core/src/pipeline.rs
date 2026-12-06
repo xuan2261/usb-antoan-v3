@@ -38,7 +38,7 @@ const MINIMAL_ICON_BYTES: &[u8] = &[
 pub struct ProvisionPipeline;
 
 impl ProvisionPipeline {
-    /// Execute the atomic, fail-closed USB An Toàn v3.3.3 provisioning state machine.
+    /// Execute the atomic, fail-closed USB An Toàn v3.3.4 provisioning state machine.
     ///
     /// Guarantees:
     /// - Never executes destructive disk operations before privilege check, input validation,
@@ -375,6 +375,7 @@ impl ProvisionPipeline {
 
         let policy = SafetyPolicy {
             allow_fixed_usb_override: req.allow_fixed_usb_override,
+            allow_lab_vhdx_bus: req.allow_lab_vhdx_bus,
             ..SafetyPolicy::default()
         };
 

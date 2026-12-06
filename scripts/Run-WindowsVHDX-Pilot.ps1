@@ -2,38 +2,36 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Turnkey Gate G5 Windows Pilot Validation Script for USB An Toan v3.3.3 (VHDX, Physical USB, Deep Shield, Autostart & Local Web UI E2E).
+    Turnkey Gate G5 Windows Pilot Validation Script for USB An Toan v3.3.4 (Live VHDX NTFS Provision, Physical USB, Deep Shield, Autostart & Local Web UI E2E).
 
 .DESCRIPTION
     Automates end-to-end Gate G5 release validation on a clean Windows 10 (1809+/LTSC) or Windows 11 x64
     machine using either an ephemeral 128 MB VHDX disk (default — zero physical hardware required for
-    initial validation) or a dedicated test physical USB drive (-PhysicalDriveLetter):
+    full NTFS validation) or a dedicated test physical USB drive (-PhysicalDriveLetter):
 
       Step 1  : Verify usbat-cli.exe & USBAnToan_v3.exe exist, compute SHA-256 hashes, and inspect Authenticode.
       Step 2  : Create, initialize (MBR/GPT), partition, format FAT32, and mount a temporary 128 MB VHDX
                 ($env:TEMP\USBAnToan_Pilot_Test.vhdx) — or attach to -PhysicalDriveLetter — and capture
                 drive metadata (Volume GUID, Serial, BusType) via `usbat-cli.exe inspect --json`.
       Step 3  : Generate an ephemeral Ed25519 signing/verifying keypair via `usbat-cli.exe keygen --json`.
-      Step 4  : Execute `usbat-cli.exe provision --drive <X> --confirm-drive <X> --label USB_ANTOAN
-                --profile data-only-noexec --format quick --allow-fixed-usb --signing-key-file ...
-                --audit-log ... --json`.
-                NOTE ON BUS TYPE:
-                  - On a native Windows VHDX, Windows reports BusType=Virtual (non-USB), which the
-                    Pre-Flight Safety Guard intentionally hard-blocks (ERR-03, exit code 4) even when
-                    --allow-fixed-usb is supplied. This validates Safety Guard non-USB enforcement.
-                  - On a real physical USB flash/SSD drive (-PhysicalDriveLetter <X>) or a VM virtual USB
-                    disk (QEMU/VMware/VirtualBox USB passthrough reporting BusType=USB), provision runs
-                    all 9 stages end-to-end and returns exit code 0.
+      Step 4  : Execute two-phase `usbat-cli.exe provision` in VHDX mode (or direct provision on Physical USB):
+                  - Phase 4a (VHDX): run `provision` WITHOUT `--allow-lab-vhdx-bus` and assert exit 4
+                    (`Err03UnsafeDriveBlocked`) confirming default Pre-Flight Safety Guard blocks Virtual bus.
+                  - Phase 4b (VHDX): run `provision` WITH `--allow-lab-vhdx-bus` (keeping `--allow-fixed-usb`,
+                    `--format quick`, `--signing-key-file`, `--audit-log`, `--json`) to provision real NTFS
+                    + Protected DACLs + Ed25519 manifest on the 128 MB VHDX (exit 0).
       Step 5  : Execute `usbat-cli.exe verify --drive <X> --verifying-key-file ... --json` and assert
-                exit code 0 (Pass) on provisioned drives (or exit code 2 Fail on unprovisioned VHDX).
+                exit code 0 (`Pass`, `manifest_verified == true`) on the provisioned drive.
       Step 6  : Inspect NTFS ACL enforcement via read-only `icacls` + `Get-Acl` SDDL across Root,
                 DATA_*, $RECYCLE.BIN, and System Volume Information (assert 0 Orphan S-1-5-21-* SIDs
                 and Protected DACL on every target).
-      Step 7  : Simulate offline tamper (temporarily drop an unauthorized file at Root via Admin while
-                preserving canonical Root SDDL) and assert `usbat-cli.exe verify` returns exit code 3
-                (Tampered), then restore clean state.
-      Step 8a : Verify audit log hash-chain via `usbat-cli.exe audit-verify --log ... --json` (exit 0).
-      Step 8b : Execute live v3.3.3 Deep Shield & Quarantine Restore E2E Test on an isolated temp sandbox dir:
+      Step 7  : Simulate offline tamper by writing an unauthorized file directly to Root as elevated runner
+                (canonical root_sddl grants Administrators FA with zero S-1-1-0 Deny ACE), assert
+                `usbat-cli.exe verify` returns exit code 3 (`Tampered`), remove the file in `finally`,
+                and assert post-cleanup `verify` returns exit code 0 (`Pass`).
+      Step 8a : Verify audit log hash-chain via `usbat-cli.exe audit-verify --log ... --json` (exit 0,
+                `entry_count >= 2` in VHDX mode proving FAIL + PASS chain, `>= 1` on Physical USB).
+      Step 8b : Execute live v3.3.4 Deep Shield & Quarantine Restore E2E Test on an isolated temp sandbox dir:
                 `usbat-cli.exe seal` -> drop synthetic malicious `.lnk` calling `cmd.exe` + fake PE (`MZ`)
                 `.pdf` + `.url` UNC leak + `.zip` containing disguised `MZ` executable + `.library-ms` UNC
                 vector -> assert `usbat-cli.exe scan` returns Infected/Tampered (exit 2/3) catching all
@@ -46,7 +44,8 @@
                 (single-use /?boot= -> HttpOnly cookie + X-USBAT-Token + Host/Origin 403 + 1-click API 200)
                 gate on Windows (exit 0).
       Step 9  : Always detach & delete temporary VHDX, delete Personal Shield sandbox dir, and zeroize
-                ephemeral private keys in `finally {}`, then emit a structured `pilot-report.json` summary.
+                ephemeral private keys in `finally {}`, then emit a structured `pilot-report.json` summary
+                (`overall_status == 'PASS'` when all 11 steps pass with zero skips).
 
 .PARAMETER BinDir
     Directory containing usbat-cli.exe and USBAnToan_v3.exe.
@@ -83,8 +82,7 @@
     Fail Step 1 if usbat-cli.exe or USBAnToan_v3.exe does not carry a Valid Authenticode signature.
 
 .PARAMETER RequireFullProvision
-    Fail overall Gate G5 exit code if Step 4 is blocked by BusType=Virtual (use when verifying
-    full end-to-end provisioning on a physical USB or VM virtual USB controller).
+    Fail overall Gate G5 exit code if Step 4 fails to complete full provisioning.
 
 .PARAMETER KeepWorkDir
     Keep the temporary working directory (audit log, public key) after completion for review.
@@ -92,8 +90,7 @@
 
 .EXAMPLE
     .\Run-WindowsVHDX-Pilot.ps1
-    Runs turnkey VHDX Pilot validation (binaries, VHDX mount, inspect, keygen, Safety Guard non-USB
-    verification, verify, audit-verify, Personal Shield E2E, baseline -Mode Audit -WhatIf, cleanup, and pilot-report.json).
+    Runs turnkey full 11/11-step VHDX Pilot validation (binaries, VHDX mount, inspect, keygen, Phase 4a Safety Guard check + Phase 4b NTFS provision, verify, Protected DACL check, offline tamper + post-cleanup verify, audit-verify, Personal Shield E2E, baseline -Mode Audit -WhatIf, cleanup, and pilot-report.json).
 
 .EXAMPLE
     .\Run-WindowsVHDX-Pilot.ps1 -PhysicalDriveLetter E -RequireFullProvision
@@ -153,7 +150,7 @@ $ErrorActionPreference = 'Stop'
 # Constants & State Tracking
 # ==============================================================================
 $Script:ProductName    = 'USB An Toan v3.3'
-$Script:ProductVersion = '3.3.3'
+$Script:ProductVersion = '3.3.4'
 $Script:RepoRoot       = Split-Path $PSScriptRoot -Parent
 $Script:StartUtc       = (Get-Date).ToUniversalTime()
 $Script:Steps          = New-Object System.Collections.Generic.List[object]
@@ -564,7 +561,7 @@ try {
     # --------------------------------------------------------------------------
     # STEP 4: Provision Target Drive (9-Stage Fail-Closed Pipeline)
     # --------------------------------------------------------------------------
-    $provArgs = @(
+    $provBaseArgs = @(
         'provision',
         '--drive', $targetLetter,
         '--confirm-drive', $targetLetter,
@@ -576,50 +573,77 @@ try {
         '--audit-log', $auditLogPath,
         '--json'
     )
-    $provRes = Invoke-CliJson -ExePath $cliExe -Arguments $provArgs
 
-    if ($provRes.ExitCode -eq 0 -and $null -ne $provRes.Json) {
-        $provisioned = $true
-        $dataDirName = [string]$provRes.Json.data_dir_name
-        Record-Step -StepId 'G5-04' -Name 'Provision NTFS + ACL + Manifest' -Status 'PASS' `
-            -Detail "Provisioned [${targetLetter}:] label=$VolumeLabel dir=$dataDirName profile=$Profile elapsed=$($provRes.Json.elapsed_ms)ms." `
-            -Evidence ([ordered]@{
-                drive_letter     = $provRes.Json.drive_letter
-                volume_label     = $provRes.Json.volume_label
-                data_dir_name    = $dataDirName
-                manifest_sha256  = $provRes.Json.manifest_sha256
-                audit_entry_hash = $provRes.Json.audit_entry_hash
-                elapsed_ms       = $provRes.Json.elapsed_ms
-            })
-    } elseif (
-        $provRes.ExitCode -eq 4 -and
-        $pilotMode -eq 'VHDX' -and
-        [string]$driveMeta.bus_type -eq 'Virtual' -and
-        $provRes.Json -and
-        [string]$provRes.Json.code -eq 'Err03UnsafeDriveBlocked'
-    ) {
-        $Script:PartialVirtual = $true
-        $statusCode = if ($RequireFullProvision) { 'FAIL' } else { 'PASS_SAFETY_GUARD' }
-        Record-Step -StepId 'G5-04' -Name 'Provision (VHDX Safety Guard)' -Status $statusCode `
-            -Detail "Confirmed Pre-Flight Safety Guard hard-blocked BusType=Virtual (ERR-03, exit 4). Re-run with -PhysicalDriveLetter <X> (or VM USB-controller passthrough) for live NTFS provision." `
-            -Evidence $provRes.Json
+    if ($pilotMode -eq 'VHDX') {
+        # Phase 4a: Confirm default Pre-Flight Safety Guard hard-blocks Virtual bus without --allow-lab-vhdx-bus
+        $provGuardRes = Invoke-CliJson -ExePath $cliExe -Arguments $provBaseArgs
+        $guardBlockedDefault = (
+            $provGuardRes.ExitCode -eq 4 -and
+            $provGuardRes.Json -and
+            [string]$provGuardRes.Json.code -eq 'Err03UnsafeDriveBlocked'
+        )
+        if (-not $guardBlockedDefault) {
+            Record-Step -StepId 'G5-04' -Name 'Provision NTFS + ACL + Manifest' -Status 'FAIL' `
+                -Detail "Phase 4a failed: expected default Safety Guard to block Virtual bus with exit 4 (Err03UnsafeDriveBlocked); got exit=$($provGuardRes.ExitCode), code=$(if ($provGuardRes.Json) { $provGuardRes.Json.code } else { '<null>' })." `
+                -Evidence $provGuardRes.Json
+        } else {
+            # Phase 4b: Provision live VHDX NTFS + Protected DACL + Ed25519 manifest using --allow-lab-vhdx-bus
+            $provLabArgs = $provBaseArgs + @('--allow-lab-vhdx-bus')
+            $provRes = Invoke-CliJson -ExePath $cliExe -Arguments $provLabArgs
+            if ($provRes.ExitCode -eq 0 -and $null -ne $provRes.Json) {
+                $provisioned = $true
+                $dataDirName = [string]$provRes.Json.data_dir_name
+                Record-Step -StepId 'G5-04' -Name 'Provision NTFS + ACL + Manifest' -Status 'PASS' `
+                    -Detail "Phase 4a confirmed Safety Guard blocked BusType=Virtual by default (exit 4, Err03UnsafeDriveBlocked); Phase 4b provisioned [${targetLetter}:] via --allow-lab-vhdx-bus label=$VolumeLabel dir=$dataDirName profile=$Profile elapsed=$($provRes.Json.elapsed_ms)ms." `
+                    -Evidence ([ordered]@{
+                        vhdx_safety_guard_blocked_default = $true
+                        safety_guard_exit_code            = $provGuardRes.ExitCode
+                        safety_guard_code                 = [string]$provGuardRes.Json.code
+                        drive_letter                      = $provRes.Json.drive_letter
+                        volume_label                      = $provRes.Json.volume_label
+                        data_dir_name                     = $dataDirName
+                        manifest_sha256                   = $provRes.Json.manifest_sha256
+                        audit_entry_hash                  = $provRes.Json.audit_entry_hash
+                        elapsed_ms                        = $provRes.Json.elapsed_ms
+                    })
+            } else {
+                Record-Step -StepId 'G5-04' -Name 'Provision NTFS + ACL + Manifest' -Status 'FAIL' `
+                    -Detail "Phase 4b provision with --allow-lab-vhdx-bus failed (exit=$($provRes.ExitCode)): $($provRes.Stdout) $($provRes.Stderr)" `
+                    -Evidence $provRes.Json
+            }
+        }
     } else {
-        Record-Step -StepId 'G5-04' -Name 'Provision NTFS + ACL + Manifest' -Status 'FAIL' `
-            -Detail "Unexpected provision failure (exit=$($provRes.ExitCode)): $($provRes.Stdout) $($provRes.Stderr)" `
-            -Evidence $provRes.Json
+        $provRes = Invoke-CliJson -ExePath $cliExe -Arguments $provBaseArgs
+        if ($provRes.ExitCode -eq 0 -and $null -ne $provRes.Json) {
+            $provisioned = $true
+            $dataDirName = [string]$provRes.Json.data_dir_name
+            Record-Step -StepId 'G5-04' -Name 'Provision NTFS + ACL + Manifest' -Status 'PASS' `
+                -Detail "Provisioned [${targetLetter}:] label=$VolumeLabel dir=$dataDirName profile=$Profile elapsed=$($provRes.Json.elapsed_ms)ms." `
+                -Evidence ([ordered]@{
+                    drive_letter     = $provRes.Json.drive_letter
+                    volume_label     = $provRes.Json.volume_label
+                    data_dir_name    = $dataDirName
+                    manifest_sha256  = $provRes.Json.manifest_sha256
+                    audit_entry_hash = $provRes.Json.audit_entry_hash
+                    elapsed_ms       = $provRes.Json.elapsed_ms
+                })
+        } else {
+            Record-Step -StepId 'G5-04' -Name 'Provision NTFS + ACL + Manifest' -Status 'FAIL' `
+                -Detail "Unexpected provision failure (exit=$($provRes.ExitCode)): $($provRes.Stdout) $($provRes.Stderr)" `
+                -Evidence $provRes.Json
+        }
     }
 
     # --------------------------------------------------------------------------
     # STEP 5: Verify Mode (Assert Exit 0 Pass when provisioned)
     # --------------------------------------------------------------------------
-    $verifyRes = Invoke-CliJson -ExePath $cliExe -Arguments @(
-        'verify',
-        '--drive', $targetLetter,
-        '--verifying-key-file', $pubKeyPath,
-        '--json'
-    )
-
     if ($provisioned) {
+        $verifyRes = Invoke-CliJson -ExePath $cliExe -Arguments @(
+            'verify',
+            '--drive', $targetLetter,
+            '--verifying-key-file', $pubKeyPath,
+            '--json'
+        )
         if ($verifyRes.ExitCode -eq 0 -and $verifyRes.Json -and [string]$verifyRes.Json.status -eq 'Pass' -and $verifyRes.Json.manifest_verified -eq $true) {
             Record-Step -StepId 'G5-05' -Name 'Verify Mode (Clean Pass)' -Status 'PASS' `
                 -Detail "usbat-cli.exe verify returned exit 0 (Pass), Ed25519 manifest verified, checks=$($verifyRes.Json.checks.Count)." `
@@ -627,16 +651,6 @@ try {
         } else {
             Record-Step -StepId 'G5-05' -Name 'Verify Mode (Clean Pass)' -Status 'FAIL' `
                 -Detail "Expected exit 0 (Pass) with manifest_verified=true; got exit=$($verifyRes.ExitCode)." `
-                -Evidence $verifyRes.Json
-        }
-    } elseif ($Script:PartialVirtual) {
-        if ($verifyRes.ExitCode -eq 2 -and $verifyRes.Json -and [string]$verifyRes.Json.status -eq 'Fail') {
-            Record-Step -StepId 'G5-05' -Name 'Verify Mode (Raw VHDX Smoke)' -Status 'SKIPPED_VIRTUAL_BUS' `
-                -Detail "Smoke-tested verify on unprovisioned FAT32 VHDX -> exit 2 (Fail) as expected; full Pass verify requires Physical USB / USB-bus target." `
-                -Evidence ([ordered]@{ exit_code = $verifyRes.ExitCode; status = $verifyRes.Json.status })
-        } else {
-            Record-Step -StepId 'G5-05' -Name 'Verify Mode (Raw VHDX Smoke)' -Status 'FAIL' `
-                -Detail "Unexpected verify result on unprovisioned VHDX (exit=$($verifyRes.ExitCode))." `
                 -Evidence $verifyRes.Json
         }
     } else {
@@ -745,36 +759,27 @@ try {
                 -Detail ($aclIssues -join '; ') `
                 -Evidence $aclEvidence
         }
-    } elseif ($Script:PartialVirtual) {
-        Record-Step -StepId 'G5-06' -Name 'NTFS ACL & 0 Orphan SIDs' -Status 'SKIPPED_VIRTUAL_BUS' `
-            -Detail 'Requires provisioned USB target (-PhysicalDriveLetter <X> or virtual USB bus controller).'
     } else {
         Record-Step -StepId 'G5-06' -Name 'NTFS ACL & 0 Orphan SIDs' -Status 'SKIPPED' `
             -Detail 'Skipped because Step 4 provisioning did not succeed.'
     }
 
     # --------------------------------------------------------------------------
-    # STEP 7: Offline Tamper Simulation (Assert Exit 3 Tampered)
+    # STEP 7: Offline Tamper Simulation (Assert Exit 3 Tampered + Clean Restore)
     # --------------------------------------------------------------------------
     if ($provisioned) {
-        $rootPath   = "${targetLetter}:\"
         $tamperFile = "${targetLetter}:\_pilot_unauthorized_tamper.txt"
-        $origRootAcl  = Get-Acl -LiteralPath $rootPath
-        $origRootSddl = [string]$origRootAcl.Sddl
+        $tamperDetected = $false
+        $tamperVerify = $null
 
         try {
-            # Remove any Root Everyone Deny ACE if present (via Administrators Full Access),
-            # drop unauthorized root file, and immediately restore canonical Root SDDL to
-            # simulate an offline Linux/macOS/WinPE tamper event.
-            $null = & icacls.exe $rootPath /remove:d '*S-1-1-0' 2>&1
+            # Canonical root_sddl grants Administrators (S-1-5-32-544) FA with NO S-1-1-0 Deny ACE;
+            # write unauthorized root file directly as elevated runner without altering Root ACL.
             [System.IO.File]::WriteAllText(
                 $tamperFile,
                 "Gate G5 simulated offline tamper probe — unauthorized root file.`n",
                 (New-Object System.Text.UTF8Encoding($false))
             )
-            $restoreAcl = New-Object System.Security.AccessControl.DirectorySecurity
-            $restoreAcl.SetSecurityDescriptorSddlForm($origRootSddl)
-            Set-Acl -LiteralPath $rootPath -AclObject $restoreAcl
 
             $tamperVerify = Invoke-CliJson -ExePath $cliExe -Arguments @(
                 'verify',
@@ -784,35 +789,49 @@ try {
             )
 
             if ($tamperVerify.ExitCode -eq 3 -and $tamperVerify.Json -and [string]$tamperVerify.Json.status -eq 'Tampered') {
-                Record-Step -StepId 'G5-07' -Name 'Offline Tamper Detection' -Status 'PASS' `
-                    -Detail "Unauthorized root file detected cleanly: usbat-cli.exe verify returned exit 3 (Tampered)." `
-                    -Evidence ([ordered]@{
-                        probe_file = $tamperFile
-                        exit_code  = $tamperVerify.ExitCode
-                        status     = $tamperVerify.Json.status
-                    })
+                $tamperDetected = $true
             } else {
                 Record-Step -StepId 'G5-07' -Name 'Offline Tamper Detection' -Status 'FAIL' `
                     -Detail "Expected exit 3 (Tampered) after root file drop; got exit=$($tamperVerify.ExitCode)." `
                     -Evidence $tamperVerify.Json
             }
         } finally {
-            # Remove tamper probe file and restore canonical Root SDDL cleanly
-            try {
-                $null = & icacls.exe $rootPath /remove:d '*S-1-1-0' 2>&1
-                if (Test-Path -LiteralPath $tamperFile) {
-                    Remove-Item -LiteralPath $tamperFile -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $tamperFile) {
+                try {
+                    Remove-Item -LiteralPath $tamperFile -Force -ErrorAction Stop
+                } catch {
+                    Write-Warning "Failed to remove tamper probe file '$tamperFile': $($_.Exception.Message)"
                 }
-                $cleanAcl = New-Object System.Security.AccessControl.DirectorySecurity
-                $cleanAcl.SetSecurityDescriptorSddlForm($origRootSddl)
-                Set-Acl -LiteralPath $rootPath -AclObject $cleanAcl
-            } catch {
-                Write-Warning "Failed to restore post-tamper Root ACL on ${rootPath}: $($_.Exception.Message)"
             }
         }
-    } elseif ($Script:PartialVirtual) {
-        Record-Step -StepId 'G5-07' -Name 'Offline Tamper Detection' -Status 'SKIPPED_VIRTUAL_BUS' `
-            -Detail 'Requires provisioned USB target (-PhysicalDriveLetter <X> or virtual USB bus controller).'
+
+        if ($tamperDetected) {
+            $postCleanupVerify = Invoke-CliJson -ExePath $cliExe -Arguments @(
+                'verify',
+                '--drive', $targetLetter,
+                '--verifying-key-file', $pubKeyPath,
+                '--json'
+            )
+            if ($postCleanupVerify.ExitCode -eq 0 -and $postCleanupVerify.Json -and [string]$postCleanupVerify.Json.status -eq 'Pass') {
+                Record-Step -StepId 'G5-07' -Name 'Offline Tamper Detection' -Status 'PASS' `
+                    -Detail "Unauthorized root file detected cleanly (exit 3 Tampered), and post-cleanup verify restored exit 0 (Pass)." `
+                    -Evidence ([ordered]@{
+                        probe_file          = $tamperFile
+                        tamper_exit_code    = $tamperVerify.ExitCode
+                        tamper_status       = $tamperVerify.Json.status
+                        post_cleanup_exit   = $postCleanupVerify.ExitCode
+                        post_cleanup_status = $postCleanupVerify.Json.status
+                    })
+            } else {
+                Record-Step -StepId 'G5-07' -Name 'Offline Tamper Detection' -Status 'FAIL' `
+                    -Detail "Tamper detected (exit 3), but post-cleanup verify expected exit 0 (Pass); got exit=$($postCleanupVerify.ExitCode)." `
+                    -Evidence ([ordered]@{
+                        probe_file   = $tamperFile
+                        tamper       = $tamperVerify.Json
+                        post_cleanup = $postCleanupVerify.Json
+                    })
+            }
+        }
     } else {
         Record-Step -StepId 'G5-07' -Name 'Offline Tamper Detection' -Status 'SKIPPED' `
             -Detail 'Skipped because Step 4 provisioning did not succeed.'
@@ -821,19 +840,20 @@ try {
     # --------------------------------------------------------------------------
     # STEP 8a: Audit Log Hash-Chain Verify
     # --------------------------------------------------------------------------
+    $minAuditEntries = if ($pilotMode -eq 'VHDX') { 2 } else { 1 }
     if (Test-Path -LiteralPath $auditLogPath) {
         $auditRes = Invoke-CliJson -ExePath $cliExe -Arguments @(
             'audit-verify',
             '--log', $auditLogPath,
             '--json'
         )
-        if ($auditRes.ExitCode -eq 0 -and $auditRes.Json -and $auditRes.Json.valid -eq $true -and [int]$auditRes.Json.entry_count -ge 1) {
+        if ($auditRes.ExitCode -eq 0 -and $auditRes.Json -and $auditRes.Json.valid -eq $true -and [int]$auditRes.Json.entry_count -ge $minAuditEntries) {
             Record-Step -StepId 'G5-08a' -Name 'Audit Log Hash-Chain Verify' -Status 'PASS' `
-                -Detail "usbat-cli.exe audit-verify returned exit 0 (valid=true, entries=$($auditRes.Json.entry_count))." `
+                -Detail "usbat-cli.exe audit-verify returned exit 0 (valid=true, entries=$($auditRes.Json.entry_count), min_expected=$minAuditEntries)." `
                 -Evidence $auditRes.Json
         } else {
             Record-Step -StepId 'G5-08a' -Name 'Audit Log Hash-Chain Verify' -Status 'FAIL' `
-                -Detail "audit-verify failed (exit=$($auditRes.ExitCode)): $($auditRes.Stdout) $($auditRes.Stderr)" `
+                -Detail "audit-verify failed or insufficient entries (exit=$($auditRes.ExitCode), entries=$(if ($auditRes.Json) { $auditRes.Json.entry_count } else { 0 }), expected>=$minAuditEntries): $($auditRes.Stdout) $($auditRes.Stderr)" `
                 -Evidence $auditRes.Json
         }
     } else {
@@ -842,7 +862,7 @@ try {
     }
 
     # --------------------------------------------------------------------------
-    # STEP 8b: Deep Shield v3.3 & Quarantine Restore E2E Test (REAL Windows!)
+    # STEP 8b: Deep Shield v3.3.4 & Quarantine Restore E2E Test (REAL Windows!)
     # --------------------------------------------------------------------------
     try {
         $shieldUsbDir      = Join-Path $shieldSandboxDir 'mock_usb'
@@ -1205,10 +1225,18 @@ try {
         Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    $overallStatus = if ($Script:HasFailure) {
+    $expectedStepIds = @(
+        'G5-01', 'G5-02', 'G5-03', 'G5-04', 'G5-05', 'G5-06', 'G5-07',
+        'G5-08a', 'G5-08b', 'G5-08c', 'G5-08d'
+    )
+    $passedStepIds = @($Script:Steps | Where-Object { $_.status -eq 'PASS' } | ForEach-Object { $_.step_id })
+    $all11StepsPassed = (
+        $Script:Steps.Count -eq $expectedStepIds.Count -and
+        (@($Script:Steps | Where-Object { $_.status -ne 'PASS' }).Count -eq 0) -and
+        (@($expectedStepIds | Where-Object { $passedStepIds -notcontains $_ }).Count -eq 0)
+    )
+    $overallStatus = if ($Script:HasFailure -or -not $all11StepsPassed) {
         'FAIL'
-    } elseif ($Script:PartialVirtual) {
-        'PASS_PARTIAL_VIRTUAL_BUS'
     } else {
         'PASS'
     }
@@ -1230,11 +1258,7 @@ try {
         }
         target_drive   = $driveMeta
         cleanup_status = $cleanupStatus
-        guidance       = if ($Script:PartialVirtual) {
-            'VHDX validated binary execution, keygen, Pre-Flight Safety Guard non-USB block (ERR-03), audit-verify, live Deep Shield v3.3 E2E (seal/scan .lnk+MZ+.url+.zip+.library-ms/clean/safe-copy/quarantine/restore), read-only autostart status + list-usb + ui --smoke-test loopback security & 1-click API gate, and baseline -WhatIf. Re-run with -PhysicalDriveLetter <X> on a dedicated test USB flash drive (or VM USB-controller passthrough) to complete full Gate G5 NTFS provisioning + ACL + tamper checks.'
-        } else {
-            'Full Gate G5 validation executed (including Deep Shield v3.3, Quarantine Restore, read-only Autostart status, and Local Web UI 1-click smoke-test E2E).'
-        }
+        guidance       = 'Full 11/11-step Gate G5 validation executed: default Safety Guard Virtual-bus block (Phase 4a), lab VHDX/USB NTFS provisioning (Phase 4b), Verify, Protected DACL (0 Orphan SIDs), Offline Tamper + post-cleanup Verify, Audit hash-chain (>=2 entries in VHDX mode), Deep Shield v3.3.4 & Quarantine Restore E2E, baseline -WhatIf, and read-only Autostart/list-usb/ui --smoke-test.'
         steps          = $Script:Steps.ToArray()
     }
 
@@ -1252,7 +1276,7 @@ try {
     Write-Host "=============================================================================="
 }
 
-if ($Script:HasFailure) {
+if ($Script:HasFailure -or $overallStatus -ne 'PASS') {
     exit 1
 }
 exit 0

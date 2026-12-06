@@ -21,7 +21,7 @@ pub const GENESIS_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
 #[cfg(unix)]
-pub(crate) fn unix_o_nofollow_flag() -> i32 {
+pub fn unix_o_nofollow_flag() -> i32 {
     #[cfg(all(
         target_os = "linux",
         any(
@@ -256,13 +256,14 @@ fn open_audit_rw_locked(path: &Path) -> Result<File, String> {
 
     #[cfg(unix)]
     {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-            format!(
-                "Không thể đặt quyền 0600 cho tệp nhật ký kiểm toán '{}': {}",
-                path.display(),
-                e
-            )
-        })?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                format!(
+                    "Không thể đặt quyền 0600 cho tệp nhật ký kiểm toán '{}': {}",
+                    path.display(),
+                    e
+                )
+            })?;
     }
 
     Ok(file)

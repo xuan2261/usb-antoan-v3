@@ -20,14 +20,15 @@ use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_MORE_DATA,
-    ERROR_SUCCESS, ERROR_WRITE_PROTECT, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, HMODULE,
-    INVALID_HANDLE_VALUE, LUID, MAX_PATH, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_OWNER,
+    ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_WRITE_PROTECT, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    HLOCAL, HMODULE, INVALID_HANDLE_VALUE, LUID, MAX_PATH, WAIT_ABANDONED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-    SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
@@ -40,9 +41,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     BusTypeFileBackedVirtual, BusTypeNvme, BusTypeRAID, BusTypeSas, BusTypeSata, BusTypeScsi,
     BusTypeUsb, BusTypeVirtual, BusTypeiScsi, CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW,
     GetFileAttributesW, GetLogicalDrives, GetVolumeInformationW,
-    GetVolumeNameForVolumeMountPointW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
+    GetVolumeNameForVolumeMountPointW, SetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    INVALID_FILE_ATTRIBUTES, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_ERROR_TYPE,
@@ -102,6 +105,8 @@ const FMIFS_CALLBACK_CANTLOCK: u32 = 15;
 const FMIFS_CALLBACK_CANTQUICKFORMAT: u32 = 16;
 
 const FVE_E_LOCKED_VOLUME: u32 = 0x8031_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
+const WRITE_OWNER: u32 = 0x0008_0000;
 
 /// RAII wrapper ensuring Win32 `HANDLE` is always closed cleanly.
 struct OwnedHandle(HANDLE);
@@ -111,6 +116,19 @@ impl Drop for OwnedHandle {
         if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
             unsafe {
                 CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// RAII wrapper ensuring Win32 `PSECURITY_DESCRIPTOR` allocated by SDDL APIs is always freed cleanly.
+struct OwnedSecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl Drop for OwnedSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0 as HLOCAL);
             }
         }
     }
@@ -1069,39 +1087,47 @@ impl SystemBackend for Win32Backend {
 
         // Erase lifetime safely ONLY for the synchronous duration of `format_ex`, cleared by RAII guard.
         let cb_ptr: *mut dyn FnMut(u8) = unsafe { std::mem::transmute(on_percent) };
-        FORMAT_CB_STATE.with(|cell| {
-            *cell.borrow_mut() = Some(FormatCallbackState {
-                on_percent: cb_ptr,
-                done_ok: false,
-                error_code: 0,
-                error_msg: None,
-            });
-        });
         let _reset_guard = FormatStateResetGuard;
 
-        unsafe {
-            format_ex(
-                root_w.as_ptr(),
-                media_flag,
-                fs_w.as_ptr(),
-                label_w.as_ptr(),
-                quick_flag,
-                0, // default NTFS cluster size (4096 bytes)
-                fmifs_callback,
-            );
-        }
+        for attempt in 0..3 {
+            FORMAT_CB_STATE.with(|cell| {
+                *cell.borrow_mut() = Some(FormatCallbackState {
+                    on_percent: cb_ptr,
+                    done_ok: false,
+                    error_code: 0,
+                    error_msg: None,
+                });
+            });
 
-        let outcome = FORMAT_CB_STATE.with(|cell| {
-            let guard = cell.borrow();
-            match *guard {
-                Some(ref st) => (st.done_ok, st.error_code, st.error_msg.clone()),
-                None => (false, 31, Some("Trạng thái callback FormatEx bị mất.".to_string())),
+            unsafe {
+                format_ex(
+                    root_w.as_ptr(),
+                    media_flag,
+                    fs_w.as_ptr(),
+                    label_w.as_ptr(),
+                    quick_flag,
+                    0, // default NTFS cluster size (4096 bytes)
+                    fmifs_callback,
+                );
             }
-        });
 
-        if outcome.0 {
-            Ok(())
-        } else {
+            let outcome = FORMAT_CB_STATE.with(|cell| {
+                let guard = cell.borrow();
+                match *guard {
+                    Some(ref st) => (st.done_ok, st.error_code, st.error_msg.clone()),
+                    None => (false, 31, Some("Trạng thái callback FormatEx bị mất.".to_string())),
+                }
+            });
+
+            if outcome.0 {
+                return Ok(());
+            }
+
+            if (outcome.1 == 32 || outcome.1 == 5) && attempt < 2 {
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+
             let code = if outcome.1 != 0 { outcome.1 } else { 31 };
             let msg = outcome.2.unwrap_or_else(|| {
                 format!(
@@ -1109,45 +1135,66 @@ impl SystemBackend for Win32Backend {
                     code
                 )
             });
-            Err((code, msg))
+            return Err((code, msg));
         }
+
+        Err((31, "fmifs.dll!FormatEx không trả về kết quả.".to_string()))
     }
 
     fn get_volume_fs_info(&self, drive_letter: char) -> Result<VolumeFsInfo, String> {
         let letter = drive_letter.to_ascii_uppercase();
         let root_w = to_wide_null(&format!("{}:\\", letter));
-        let mut label_buf = [0u16; 64];
-        let mut fs_buf = [0u16; 64];
-        let mut fs_flags = 0u32;
 
-        let ok = unsafe {
-            GetVolumeInformationW(
-                root_w.as_ptr(),
-                label_buf.as_mut_ptr(),
-                label_buf.len() as u32,
-                null_mut(),
-                null_mut(),
-                &mut fs_flags,
-                fs_buf.as_mut_ptr(),
-                fs_buf.len() as u32,
-            )
-        };
-        if ok == 0 {
+        for attempt in 0..3 {
+            let mut label_buf = [0u16; 64];
+            let mut fs_buf = [0u16; 64];
+            let mut fs_flags = 0u32;
+
+            let ok = unsafe {
+                GetVolumeInformationW(
+                    root_w.as_ptr(),
+                    label_buf.as_mut_ptr(),
+                    label_buf.len() as u32,
+                    null_mut(),
+                    null_mut(),
+                    &mut fs_flags,
+                    fs_buf.as_mut_ptr(),
+                    fs_buf.len() as u32,
+                )
+            };
+            if ok != 0 {
+                return Ok(VolumeFsInfo {
+                    filesystem: wide_slice_to_string(&fs_buf),
+                    persistent_acls: (fs_flags & FILE_PERSISTENT_ACLS) != 0,
+                    volume_label: wide_slice_to_string(&label_buf),
+                });
+            }
             let err = unsafe { GetLastError() };
-            return Err(format!(
-                "GetVolumeInformationW({}:\\) thất bại (Win32 error {}).",
-                letter, err
-            ));
+            if attempt < 2 {
+                thread::sleep(Duration::from_millis(150));
+            } else {
+                return Err(format!(
+                    "GetVolumeInformationW({}:\\) thất bại (Win32 error {}).",
+                    letter, err
+                ));
+            }
         }
 
-        Ok(VolumeFsInfo {
-            filesystem: wide_slice_to_string(&fs_buf),
-            persistent_acls: (fs_flags & FILE_PERSISTENT_ACLS) != 0,
-            volume_label: wide_slice_to_string(&label_buf),
-        })
+        Err(format!(
+            "GetVolumeInformationW({}:\\) thất bại.",
+            letter
+        ))
     }
 
     fn create_directory(&self, drive_letter: char, rel_path: &str) -> Result<(), String> {
+        let win_p = to_wide_null(&normal_win_path(drive_letter, rel_path));
+        let attrs = unsafe { GetFileAttributesW(win_p.as_ptr()) };
+        if attrs != INVALID_FILE_ATTRIBUTES
+            && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+            && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        {
+            return Ok(());
+        }
         let path = extended_path(drive_letter, rel_path);
         fs::create_dir_all(&path)
             .map_err(|e| format!("Không thể tạo thư mục '{}': {}", path.display(), e))
@@ -1194,7 +1241,7 @@ impl SystemBackend for Win32Backend {
     }
 
     fn apply_acl_spec(&self, drive_letter: char, spec: &AclTargetSpec) -> Result<(), String> {
-        // Best-effort enable ownership/restore privileges for idempotent re-hardening (SC-17)
+        // Best-effort enable ownership/restore/backup privileges for idempotent re-hardening (SC-17)
         let _ = enable_privilege("SeTakeOwnershipPrivilege");
         let _ = enable_privilege("SeRestorePrivilege");
         let _ = enable_privilege("SeBackupPrivilege");
@@ -1219,6 +1266,7 @@ impl SystemBackend for Win32Backend {
                 target_path, err
             ));
         }
+        let sd_guard = OwnedSecurityDescriptor(sd_ptr);
 
         let mut owner_sid: *mut c_void = null_mut();
         let mut owner_defaulted = 0i32;
@@ -1233,19 +1281,144 @@ impl SystemBackend for Win32Backend {
             GetSecurityDescriptorDacl(sd_ptr, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
         };
 
-        if got_owner == 0 || got_dacl == 0 || dacl_present == 0 {
+        if got_owner == 0
+            || owner_sid.is_null()
+            || got_dacl == 0
+            || dacl_present == 0
+            || dacl_ptr.is_null()
+        {
             let err = unsafe { GetLastError() };
-            unsafe {
-                LocalFree(sd_ptr as HLOCAL);
-            }
             return Err(format!(
                 "Không trích xuất được Owner/DACL từ SDDL cho '{}' (Win32 error {}).",
                 target_path, err
             ));
         }
 
-        // Apply NTFS file attributes (Hidden / System / ReadOnly) BEFORE SetNamedSecurityInfoW
+        let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let open_flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        let mut raw_handle = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                WRITE_DAC | WRITE_OWNER,
+                share_mode,
+                null(),
+                OPEN_EXISTING,
+                open_flags,
+                null_mut(),
+            )
+        };
+
+        if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_null() {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_ACCESS_DENIED {
+                return Err(format!(
+                    "CreateFileW(WRITE_DAC | WRITE_OWNER) thất bại trên '{}' (Win32 error {}).",
+                    target_path, err
+                ));
+            }
+
+            let own_raw = unsafe {
+                CreateFileW(
+                    path_w.as_ptr(),
+                    WRITE_OWNER,
+                    share_mode,
+                    null(),
+                    OPEN_EXISTING,
+                    open_flags,
+                    null_mut(),
+                )
+            };
+            if own_raw == INVALID_HANDLE_VALUE || own_raw.is_null() {
+                let own_err = unsafe { GetLastError() };
+                return Err(format!(
+                    "CreateFileW(WRITE_OWNER) thất bại trên '{}' (Win32 error {}).",
+                    target_path, own_err
+                ));
+            }
+            let own_handle = OwnedHandle(own_raw);
+
+            let admin_sddl_w = to_wide_null("O:S-1-5-32-544");
+            let mut admin_sd: PSECURITY_DESCRIPTOR = null_mut();
+            let conv_admin = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    admin_sddl_w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut admin_sd,
+                    null_mut(),
+                )
+            };
+            if conv_admin == 0 || admin_sd.is_null() {
+                let conv_err = unsafe { GetLastError() };
+                return Err(format!(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW(O:S-1-5-32-544) thất bại cho '{}' (Win32 error {}).",
+                    target_path, conv_err
+                ));
+            }
+            let admin_sd_guard = OwnedSecurityDescriptor(admin_sd);
+
+            let mut admin_owner_sid: *mut c_void = null_mut();
+            let mut admin_owner_defaulted = 0i32;
+            let got_admin_owner = unsafe {
+                GetSecurityDescriptorOwner(
+                    admin_sd,
+                    &mut admin_owner_sid,
+                    &mut admin_owner_defaulted,
+                )
+            };
+            if got_admin_owner == 0 || admin_owner_sid.is_null() {
+                let sid_err = unsafe { GetLastError() };
+                return Err(format!(
+                    "GetSecurityDescriptorOwner(O:S-1-5-32-544) thất bại cho '{}' (Win32 error {}).",
+                    target_path, sid_err
+                ));
+            }
+
+            let take_res = unsafe {
+                SetSecurityInfo(
+                    own_handle.0,
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    admin_owner_sid,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            drop(admin_sd_guard);
+            drop(own_handle);
+
+            if take_res != ERROR_SUCCESS {
+                return Err(format!(
+                    "SetSecurityInfo(OWNER_SECURITY_INFORMATION) thất bại trên '{}' (Win32 error {}).",
+                    target_path, take_res
+                ));
+            }
+
+            raw_handle = unsafe {
+                CreateFileW(
+                    path_w.as_ptr(),
+                    WRITE_DAC | WRITE_OWNER,
+                    share_mode,
+                    null(),
+                    OPEN_EXISTING,
+                    open_flags,
+                    null_mut(),
+                )
+            };
+            if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_null() {
+                let reopen_err = unsafe { GetLastError() };
+                return Err(format!(
+                    "CreateFileW(WRITE_DAC | WRITE_OWNER) sau khi nhận quyền sở hữu thất bại trên '{}' (Win32 error {}).",
+                    target_path, reopen_err
+                ));
+            }
+        }
+
+        let handle = OwnedHandle(raw_handle);
+
+        // Apply NTFS file attributes (Hidden / System / ReadOnly) BEFORE final SetSecurityInfo
         // because hardened $RECYCLE.BIN / System Volume Information deny FILE_WRITE_ATTRIBUTES afterward.
+        // Grant Administrators temporary Full Access first so pre-hardened SVI/Recycle objects allow SetFileAttributesW.
         if !spec.relative_path.is_empty() {
             let mut attrs = 0u32;
             if spec.hidden {
@@ -1266,6 +1439,65 @@ impl SystemBackend for Win32Backend {
                         != 0
             };
             if need_set {
+                let tmp_sddl_w = to_wide_null(
+                    "O:S-1-5-32-544D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)",
+                );
+                let mut tmp_sd: PSECURITY_DESCRIPTOR = null_mut();
+                let conv_tmp = unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        tmp_sddl_w.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut tmp_sd,
+                        null_mut(),
+                    )
+                };
+                if conv_tmp == 0 || tmp_sd.is_null() {
+                    let err = unsafe { GetLastError() };
+                    return Err(format!(
+                        "ConvertStringSecurityDescriptorToSecurityDescriptorW(temp DACL) thất bại cho '{}' (Win32 error {}).",
+                        target_path, err
+                    ));
+                }
+                let tmp_sd_guard = OwnedSecurityDescriptor(tmp_sd);
+
+                let mut tmp_dacl_present = 0i32;
+                let mut tmp_dacl: *mut ACL = null_mut();
+                let mut tmp_dacl_defaulted = 0i32;
+                let got_tmp_dacl = unsafe {
+                    GetSecurityDescriptorDacl(
+                        tmp_sd,
+                        &mut tmp_dacl_present,
+                        &mut tmp_dacl,
+                        &mut tmp_dacl_defaulted,
+                    )
+                };
+                if got_tmp_dacl == 0 || tmp_dacl_present == 0 || tmp_dacl.is_null() {
+                    let err = unsafe { GetLastError() };
+                    return Err(format!(
+                        "GetSecurityDescriptorDacl(temp DACL) thất bại cho '{}' (Win32 error {}).",
+                        target_path, err
+                    ));
+                }
+
+                let tmp_res = unsafe {
+                    SetSecurityInfo(
+                        handle.0,
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        tmp_dacl,
+                        null_mut(),
+                    )
+                };
+                drop(tmp_sd_guard);
+                if tmp_res != ERROR_SUCCESS {
+                    return Err(format!(
+                        "SetSecurityInfo(temp DACL) thất bại trên '{}' (Win32 error {}).",
+                        target_path, tmp_res
+                    ));
+                }
+
                 let target_attrs = if attrs == 0 {
                     FILE_ATTRIBUTE_NORMAL
                 } else {
@@ -1274,9 +1506,6 @@ impl SystemBackend for Win32Backend {
                 let attr_ok = unsafe { SetFileAttributesW(path_w.as_ptr(), target_attrs) };
                 if attr_ok == 0 {
                     let err = unsafe { GetLastError() };
-                    unsafe {
-                        LocalFree(sd_ptr as HLOCAL);
-                    }
                     return Err(format!(
                         "SetFileAttributesW thất bại trên '{}' (Win32 error {}).",
                         target_path, err
@@ -1285,10 +1514,9 @@ impl SystemBackend for Win32Backend {
             }
         }
 
-        let mut path_mut = path_w.clone();
         let sec_res = unsafe {
-            SetNamedSecurityInfoW(
-                path_mut.as_mut_ptr(),
+            SetSecurityInfo(
+                handle.0,
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION
                     | DACL_SECURITY_INFORMATION
@@ -1300,13 +1528,17 @@ impl SystemBackend for Win32Backend {
             )
         };
 
-        unsafe {
-            LocalFree(sd_ptr as HLOCAL);
-        }
+        drop(sd_guard);
 
         if sec_res != ERROR_SUCCESS {
+            if sec_res == ERROR_INVALID_OWNER {
+                return Err(format!(
+                    "SetSecurityInfo thất bại trên '{}' (Win32 error {}: ERROR_INVALID_OWNER — thiếu đặc quyền SeRestorePrivilege để đặt chủ sở hữu '{}').",
+                    target_path, sec_res, spec.owner_sid
+                ));
+            }
             return Err(format!(
-                "SetNamedSecurityInfoW thất bại trên '{}' (Win32 error {}).",
+                "SetSecurityInfo thất bại trên '{}' (Win32 error {}).",
                 target_path, sec_res
             ));
         }

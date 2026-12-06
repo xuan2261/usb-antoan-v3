@@ -128,6 +128,8 @@ pub struct ProvisionRequest {
     pub profile: ProvisionProfile,
     pub format_mode: FormatMode,
     pub allow_fixed_usb_override: bool,
+    #[serde(default)]
+    pub allow_lab_vhdx_bus: bool,
     pub include_autorun_icon: bool,
     pub bitlocker: Option<BitLockerConfig>,
     pub signing_key_hex: Option<String>, // 32-byte Ed25519 secret seed hex (64 hex chars)

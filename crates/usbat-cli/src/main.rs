@@ -167,6 +167,10 @@ struct ProvisionArgs {
     #[arg(long)]
     allow_fixed_usb: bool,
 
+    /// [LAB-ONLY] Cho phép ổ đĩa ảo kiểm thử VHDX (BusType=Virtual, <= 2 GiB)
+    #[arg(long, hide = true, default_value_t = false)]
+    allow_lab_vhdx_bus: bool,
+
     /// Ghi kèm tệp biểu tượng autorun tùy chọn (mặc định tắt để giảm bề mặt tấn công)
     #[arg(long)]
     include_autorun_icon: bool,
@@ -946,6 +950,7 @@ fn run_provision(args: ProvisionArgs) -> u8 {
         profile: args.profile.into(),
         format_mode: args.format.into(),
         allow_fixed_usb_override: args.allow_fixed_usb,
+        allow_lab_vhdx_bus: args.allow_lab_vhdx_bus,
         include_autorun_icon: args.include_autorun_icon,
         bitlocker,
         signing_key_hex,
@@ -1162,6 +1167,21 @@ fn print_verify_human_body(report: &VerifyReport) {
 }
 
 fn run_keygen(args: KeygenArgs) -> u8 {
+    if let Err(err) = reject_key_symlink_or_parent(&args.out_private) {
+        emit_simple_error(
+            args.json,
+            &format!("Không thể ghi tệp khóa bí mật: {err}"),
+        );
+        return EXIT_ERROR;
+    }
+    if let Err(err) = reject_key_symlink_or_parent(&args.out_public) {
+        emit_simple_error(
+            args.json,
+            &format!("Không thể ghi tệp khóa công khai: {err}"),
+        );
+        return EXIT_ERROR;
+    }
+
     if !args.force {
         if args.out_private.exists() {
             emit_simple_error(
@@ -1229,6 +1249,87 @@ fn run_keygen(args: KeygenArgs) -> u8 {
     EXIT_OK
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_symlink(ancestor: &Path) -> bool {
+    matches!(ancestor.to_str(), Some("/var") | Some("/tmp") | Some("/etc"))
+        && matches!(
+            fs::read_link(ancestor)
+                .ok()
+                .as_deref()
+                .and_then(|t| t.to_str()),
+            Some("private/var")
+                | Some("/private/var")
+                | Some("private/tmp")
+                | Some("/private/tmp")
+                | Some("private/etc")
+                | Some("/private/etc")
+        )
+}
+
+fn reject_key_symlink_or_parent(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Từ chối ghi khóa vào liên kết tượng trưng (symlink) '{}'.",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "Đường dẫn khóa '{}' đang là thư mục, không thể ghi tệp.",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Không thể kiểm tra đường dẫn khóa '{}': {e}",
+                path.display()
+            ));
+        }
+    }
+
+    let mut cur = path.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    #[cfg(target_os = "macos")]
+                    if is_macos_system_root_symlink(ancestor) {
+                        cur = ancestor.parent();
+                        continue;
+                    }
+                    return Err(format!(
+                        "Từ chối ghi khóa qua thư mục cha liên kết tượng trưng (symlink) '{}'.",
+                        ancestor.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "Thành phần đường dẫn cha '{}' không phải thư mục hợp lệ.",
+                        ancestor.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Không thể kiểm tra thư mục cha của khóa '{}': {e}",
+                    ancestor.display()
+                ));
+            }
+        }
+        cur = ancestor.parent();
+    }
+
+    Ok(())
+}
+
 fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1240,7 +1341,9 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
 }
 
 fn write_restricted_key_file(path: &Path, key_hex: &str) -> Result<(), String> {
+    reject_key_symlink_or_parent(path)?;
     ensure_parent_dir(path)?;
+    reject_key_symlink_or_parent(path)?;
 
     #[cfg(unix)]
     {
@@ -1250,14 +1353,15 @@ fn write_restricted_key_file(path: &Path, key_hex: &str) -> Result<(), String> {
             .create(true)
             .truncate(true)
             .mode(0o600)
+            .custom_flags(usbat_core::audit::unix_o_nofollow_flag())
             .open(path)
             .map_err(|e| format!("Mở tệp '{}' thất bại: {e}", path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Thiết lập quyền 0600 cho '{}' thất bại: {e}", path.display()))?;
         file.write_all(format!("{key_hex}\n").as_bytes())
             .map_err(|e| format!("Ghi tệp '{}' thất bại: {e}", path.display()))?;
         file.sync_all()
             .map_err(|e| format!("Đồng bộ tệp '{}' thất bại: {e}", path.display()))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("Thiết lập quyền 0600 cho '{}' thất bại: {e}", path.display()))?;
     }
 
     #[cfg(not(unix))]
@@ -1278,9 +1382,42 @@ fn write_restricted_key_file(path: &Path, key_hex: &str) -> Result<(), String> {
 }
 
 fn write_public_key_file(path: &Path, key_hex: &str) -> Result<(), String> {
+    reject_key_symlink_or_parent(path)?;
     ensure_parent_dir(path)?;
-    fs::write(path, format!("{key_hex}\n"))
-        .map_err(|e| format!("Ghi tệp '{}' thất bại: {e}", path.display()))
+    reject_key_symlink_or_parent(path)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .custom_flags(usbat_core::audit::unix_o_nofollow_flag())
+            .open(path)
+            .map_err(|e| format!("Mở tệp '{}' thất bại: {e}", path.display()))?;
+        file.write_all(format!("{key_hex}\n").as_bytes())
+            .map_err(|e| format!("Ghi tệp '{}' thất bại: {e}", path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("Đồng bộ tệp '{}' thất bại: {e}", path.display()))?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|e| format!("Mở tệp '{}' thất bại: {e}", path.display()))?;
+        file.write_all(format!("{key_hex}\n").as_bytes())
+            .map_err(|e| format!("Ghi tệp '{}' thất bại: {e}", path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("Đồng bộ tệp '{}' thất bại: {e}", path.display()))?;
+    }
+
+    Ok(())
 }
 
 fn run_audit_verify(args: AuditVerifyArgs) -> u8 {
@@ -1959,6 +2096,7 @@ mod tests {
                 assert_eq!(p.confirm_recovery_last4.as_deref(), Some("9876"));
                 assert!(p.dry_run);
                 assert!(p.json);
+                assert!(!p.allow_lab_vhdx_bus);
             }
             _ => panic!("expected provision"),
         }
@@ -2334,6 +2472,81 @@ mod tests {
         assert_eq!(second, EXIT_POLICY_OR_PREFLIGHT);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn keygen_refuses_symlink_target_even_with_force() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().expect("tempdir");
+
+        // 1. Symlink destination for out_private pointing to an existing sentinel file
+        let victim_priv = dir.path().join("victim_priv.txt");
+        fs::write(&victim_priv, b"SENTINEL_PRIVATE_UNTOUCHED").expect("write victim_priv");
+        let sym_priv = dir.path().join("sym_priv.key");
+        symlink(&victim_priv, &sym_priv).expect("create symlink out_private");
+        let normal_pub = dir.path().join("normal.pub");
+
+        let rc_priv = run_keygen(KeygenArgs {
+            out_private: sym_priv,
+            out_public: normal_pub.clone(),
+            force: true,
+            json: true,
+        });
+        assert_ne!(rc_priv, EXIT_OK);
+        assert_eq!(
+            fs::read(&victim_priv).expect("read victim_priv"),
+            b"SENTINEL_PRIVATE_UNTOUCHED"
+        );
+        assert!(!normal_pub.exists());
+
+        // 2. Symlink destination for out_public pointing to an existing sentinel file
+        let victim_pub = dir.path().join("victim_pub.txt");
+        fs::write(&victim_pub, b"SENTINEL_PUBLIC_UNTOUCHED").expect("write victim_pub");
+        let sym_pub = dir.path().join("sym_pub.pub");
+        symlink(&victim_pub, &sym_pub).expect("create symlink out_public");
+        let normal_priv = dir.path().join("normal.key");
+
+        let rc_pub = run_keygen(KeygenArgs {
+            out_private: normal_priv.clone(),
+            out_public: sym_pub,
+            force: true,
+            json: true,
+        });
+        assert_ne!(rc_pub, EXIT_OK);
+        assert_eq!(
+            fs::read(&victim_pub).expect("read victim_pub"),
+            b"SENTINEL_PUBLIC_UNTOUCHED"
+        );
+        assert!(!normal_priv.exists());
+
+        // 3. Symlink parent/ancestor directory (even with non-existent child subdir)
+        let real_dir = dir.path().join("real_target_dir");
+        fs::create_dir(&real_dir).expect("create real_dir");
+        let sym_dir = dir.path().join("sym_dir");
+        symlink(&real_dir, &sym_dir).expect("create symlink dir");
+        let rc_parent = run_keygen(KeygenArgs {
+            out_private: sym_dir.join("nested/force.key"),
+            out_public: sym_dir.join("nested/force.pub"),
+            force: true,
+            json: true,
+        });
+        assert_ne!(rc_parent, EXIT_OK);
+        assert!(!real_dir.join("nested").exists());
+
+        // 4. Dangling symlink destination
+        let dangling_target = dir.path().join("dangling_victim.txt");
+        let dangling_sym = dir.path().join("dangling.key");
+        symlink(&dangling_target, &dangling_sym).expect("create dangling symlink");
+        let rc_dangling = run_keygen(KeygenArgs {
+            out_private: dangling_sym,
+            out_public: dir.path().join("after_dangling.pub"),
+            force: true,
+            json: true,
+        });
+        assert_ne!(rc_dangling, EXIT_OK);
+        assert!(!dangling_target.exists());
+    }
+
     #[test]
     fn audit_verify_detects_valid_and_tampered_chains() {
         let dir = tempdir().expect("tempdir");
@@ -2399,6 +2612,7 @@ mod tests {
             Some(Commands::Provision(p)) => {
                 assert_eq!(p.label, "USB_ANTOAN");
                 assert_eq!(p.unit_id, "ORG-DEFAULT");
+                assert!(!p.allow_lab_vhdx_bus);
             }
             _ => panic!("expected provision"),
         }
@@ -2406,7 +2620,7 @@ mod tests {
 
     #[test]
     fn verify_and_scan_exit_codes_match_contract() {
-        assert_eq!(TOOL_VERSION, "3.3.3");
+        assert_eq!(TOOL_VERSION, "3.3.4");
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Pass), 0);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Fail), 2);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Tampered), 3);
@@ -2430,6 +2644,8 @@ mod tests {
         let long_help = provision.render_long_help().to_string();
         assert!(!short_help.contains("bitlocker-passphrase"));
         assert!(!long_help.contains("bitlocker-passphrase"));
+        assert!(!short_help.contains("allow-lab-vhdx-bus"));
+        assert!(!long_help.contains("allow-lab-vhdx-bus"));
 
         let parsed = Cli::try_parse_from([
             "usbat-cli",
@@ -2451,6 +2667,24 @@ mod tests {
             Some(Commands::Provision(p)) => {
                 assert!(p.bitlocker);
                 assert_eq!(p.bitlocker_passphrase.as_deref(), Some("secret"));
+                assert!(!p.allow_lab_vhdx_bus);
+            }
+            _ => panic!("expected provision"),
+        }
+
+        let parsed_lab = Cli::try_parse_from([
+            "usbat-cli",
+            "provision",
+            "--drive",
+            "E",
+            "--confirm-drive",
+            "E",
+            "--allow-lab-vhdx-bus",
+        ])
+        .expect("hidden --allow-lab-vhdx-bus still parses explicitly");
+        match parsed_lab.command {
+            Some(Commands::Provision(p)) => {
+                assert!(p.allow_lab_vhdx_bus);
             }
             _ => panic!("expected provision"),
         }

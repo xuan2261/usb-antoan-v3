@@ -17,14 +17,14 @@ use usbat_core::vault::{
 };
 use usbat_core::TOOL_VERSION;
 
-pub const HEADER_TITLE_SIMPLE_VI: &str = "USB An Toàn v3.3.3 — Đơn giản, An toàn, 1 Chạm";
+pub const HEADER_TITLE_SIMPLE_VI: &str = "USB An Toàn v3.3.4 — Đơn giản, An toàn, 1 Chạm";
 pub const HEADER_SUBTITLE_SIMPLE_VI: &str =
     "Cắm USB → Chọn ổ → Bấm 1 nút là xong  •  Tự quét an toàn khi cắm USB";
 pub const HEADER_SUBTITLE_ADVANCED_VI: &str =
     "Chế độ Nâng cao  •  Kho Cách Ly • NTFS ACL • BitLocker • Ed25519";
 
 pub const SECURITY_BOUNDARY_BANNER_VI: &str =
-    "USB AN TOÀN v3.3.3 (ĐƠN GIẢN 1-CHẠM & NÂNG CAO): Auto-Guard tự quét khi cắm USB + Bảo vệ chống giả mạo + Kho Cách Ly/Khôi phục + Lấy tài liệu sạch + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
+    "USB AN TOÀN v3.3.4 (ĐƠN GIẢN 1-CHẠM & NÂNG CAO): Auto-Guard tự quét khi cắm USB + Bảo vệ chống giả mạo + Kho Cách Ly/Khôi phục + Lấy tài liệu sạch + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
 
 #[allow(dead_code)]
 pub fn format_header_title_simple() -> String {
@@ -36,7 +36,7 @@ pub fn format_window_title() -> String {
 }
 
 // ============================================================================
-// v3.3.3 Shared Simple (660x470) & Expanded Advanced (860x740) DIP Layout
+// v3.3.4 Shared Simple (660x470) & Expanded Advanced (860x740) DIP Layout
 // ============================================================================
 
 pub const SIMPLE_CLIENT_W: i32 = 660;
@@ -53,6 +53,19 @@ pub const COMBO_FORMAT_DROP_H: i32 = 140;
 #[inline]
 pub fn scale_dip(px: i32, dpi: u32) -> i32 {
     (px * dpi as i32 + 48) / 96
+}
+
+/// Computes vertical scrollbar bounds `(max_scroll_y, clamped_scroll_y, needs_vscroll)`
+/// for a scaled layout height (`content_h_px`) inside a client viewport (`viewport_h_px`).
+pub fn compute_vertical_scroll_metrics(
+    content_h_px: i32,
+    viewport_h_px: i32,
+    current_scroll_y: i32,
+) -> (i32, i32, bool) {
+    let max_scroll_y = content_h_px.saturating_sub(viewport_h_px).max(0);
+    let clamped_scroll_y = current_scroll_y.clamp(0, max_scroll_y);
+    let needs_vscroll = max_scroll_y > 0;
+    (max_scroll_y, clamped_scroll_y, needs_vscroll)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -637,12 +650,19 @@ pub fn scan_verdict_vi(verdict: ScanVerdict) -> &'static str {
     }
 }
 
-fn append_threat_lines(lines: &mut Vec<String>, findings: &[ThreatFinding]) {
+pub const MAX_AUTOGUARD_DIALOG_FINDINGS: usize = 10;
+
+fn append_threat_lines_limited(
+    lines: &mut Vec<String>,
+    findings: &[ThreatFinding],
+    limit: Option<usize>,
+) {
     if findings.is_empty() {
         return;
     }
     lines.push(format!("Danh sách mối đe dọa ({} mục):", findings.len()));
-    for (idx, f) in findings.iter().enumerate() {
+    let shown = limit.map_or(findings.len(), |max| findings.len().min(max));
+    for (idx, f) in findings.iter().take(shown).enumerate() {
         let magic = f
             .detected_magic
             .as_deref()
@@ -658,6 +678,16 @@ fn append_threat_lines(lines: &mut Vec<String>, findings: &[ThreatFinding]) {
         ));
         lines.push(format!("     Chi tiết: {}", f.detail_vi));
     }
+    if findings.len() > shown {
+        lines.push(format!(
+            "  ... và còn {} mối đe dọa khác (xem chi tiết đầy đủ tại khung Nhật ký).",
+            findings.len() - shown
+        ));
+    }
+}
+
+fn append_threat_lines(lines: &mut Vec<String>, findings: &[ThreatFinding]) {
+    append_threat_lines_limited(lines, findings, None);
 }
 
 /// Formats a Personal Seal report for log panel and completion popup.
@@ -813,6 +843,7 @@ pub fn resolve_personal_verifying_key(
 
 /// Detects newly arrived non-system USB drives (`bus_type == BusType::Usb`) by comparing
 /// current enumerated drives against previously known uppercase drive letters.
+#[allow(dead_code)]
 pub fn detect_newly_arrived_drives(
     previous_letters: &[char],
     current_drives: &[(DriveInfo, DriveSafetyVerdict)],
@@ -832,6 +863,58 @@ pub fn detect_newly_arrived_drives(
             .any(|p| p.to_ascii_uppercase() == letter);
         if !was_known && !seen_new.contains(&letter) {
             seen_new.push(letter);
+            arrived.push(drive.clone());
+        }
+    }
+    arrived
+}
+
+pub type UsbDriveIdentity = (char, String, String, u64);
+
+/// Extracts a normalized `(drive_letter, volume_guid, serial_number, size_bytes)` identity tuple
+/// so same-letter USB swaps (e.g. SanDisk 32GB -> Kingston 64GB on `E:`) are distinguished cleanly.
+pub fn usb_drive_identity(drive: &DriveInfo) -> UsbDriveIdentity {
+    (
+        drive.drive_letter.to_ascii_uppercase(),
+        drive.volume_guid.trim().to_ascii_uppercase(),
+        drive.serial_number.trim().to_ascii_uppercase(),
+        drive.size_bytes,
+    )
+}
+
+fn usb_drive_identity_matches(a: &UsbDriveIdentity, b: &UsbDriveIdentity) -> bool {
+    a.0.eq_ignore_ascii_case(&b.0)
+        && a.1.trim().eq_ignore_ascii_case(b.1.trim())
+        && a.2.trim().eq_ignore_ascii_case(b.2.trim())
+        && a.3 == b.3
+}
+
+/// Detects newly arrived or swapped non-system USB drives (`bus_type == BusType::Usb`)
+/// using full hardware identity `(drive_letter, volume_guid, serial_number, size_bytes)`,
+/// deduplicated by identity.
+pub fn detect_newly_arrived_usb_identities(
+    previous: &[UsbDriveIdentity],
+    current_drives: &[(DriveInfo, DriveSafetyVerdict)],
+) -> Vec<DriveInfo> {
+    let mut arrived = Vec::new();
+    let mut seen_new: Vec<UsbDriveIdentity> = Vec::new();
+    for (drive, _verdict) in current_drives {
+        if drive.bus_type != BusType::Usb
+            || drive.is_system_or_boot
+            || drive.has_pagefile_or_hiber
+        {
+            continue;
+        }
+        let id = usb_drive_identity(drive);
+        let was_known = previous
+            .iter()
+            .any(|prev| usb_drive_identity_matches(prev, &id));
+        if !was_known
+            && !seen_new
+                .iter()
+                .any(|seen| usb_drive_identity_matches(seen, &id))
+        {
+            seen_new.push(id);
             arrived.push(drive.clone());
         }
     }
@@ -1223,8 +1306,9 @@ pub fn format_auto_guard_arrival_log(drive: &DriveInfo) -> String {
 }
 
 /// Formats the Auto-Guard plug-in scan notification `(title, body)`.
+/// Caps non-clean threat listings at `MAX_AUTOGUARD_DIALOG_FINDINGS` (`10`) so `MessageBoxW`
+/// stays compact on screen while full threat details are logged to `edit_log`.
 pub fn format_auto_guard_notification(report: &ScanReport) -> (String, String) {
-    let details = format_scan_report_text(report);
     if report.verdict == ScanVerdict::Clean {
         let title = format!("USB An Toàn v{TOOL_VERSION} — Auto-Guard: USB Sạch (CLEAN)");
         let body = format!(
@@ -1237,6 +1321,37 @@ pub fn format_auto_guard_notification(report: &ScanReport) -> (String, String) {
             "USB An Toàn v{TOOL_VERSION} — CẢNH BÁO AUTO-GUARD ({})",
             scan_verdict_vi(report.verdict)
         );
+        let mut detail_lines = Vec::new();
+        detail_lines.push(format!(
+            "=== KẾT QUẢ QUÉT MÃ ĐỘC & NIÊM PHONG ({}) — {} ===",
+            report.mount_path,
+            scan_verdict_vi(report.verdict)
+        ));
+        detail_lines.push(format!(
+            "Thời điểm UTC    : {} | Tổng tệp đã quét: {} tệp",
+            report.scanned_at_utc, report.total_files_scanned
+        ));
+        detail_lines.push(format!(
+            "Hồ sơ niêm phong : {} | Chữ ký Ed25519: {}",
+            if report.manifest_present {
+                "Có (usbat-vault.json)"
+            } else {
+                "Không có"
+            },
+            match report.manifest_signature_valid {
+                Some(true) => "HỢP LỆ (Verified)",
+                Some(false) => "KHÔNG HỢP LỆ / GIẢ MẠO",
+                None => "Chưa đối chiếu khóa công khai",
+            }
+        ));
+        append_threat_lines_limited(
+            &mut detail_lines,
+            &report.findings,
+            Some(MAX_AUTOGUARD_DIALOG_FINDINGS),
+        );
+        detail_lines.push(format!("Tóm tắt          : {}", report.summary_vi));
+        let details = detail_lines.join("\r\n");
+
         let body = format!(
             "AUTO-GUARD PHÁT HIỆN MỐI ĐE DỌA / DẤU HIỆU XÂM PHẠM NGAY KHI CẮM USB!\r\nKhông mở trực tiếp tệp lạ trên USB trước khi xử lý.\r\n\r\n{details}\r\n\r\nBạn có muốn nhấn YES để thực hiện \"Quét & Làm sạch USB\" ngay bây giờ không?"
         );
@@ -1245,7 +1360,7 @@ pub fn format_auto_guard_notification(report: &ScanReport) -> (String, String) {
 }
 
 // ============================================================================
-// v3.3.3 Simple 1-Click Mode Plain-Vietnamese Formatters & Provision Defaults
+// v3.3.4 Simple 1-Click Mode Plain-Vietnamese Formatters & Provision Defaults
 // ============================================================================
 
 pub const EMPTY_DRIVE_VERDICT_VI: &str =
@@ -1824,14 +1939,14 @@ mod tests {
     }
 
     #[test]
-    fn window_title_and_banner_reference_v333() {
-        assert_eq!(TOOL_VERSION, "3.3.3");
-        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.3.3"));
+    fn window_title_and_banner_reference_v334() {
+        assert_eq!(TOOL_VERSION, "3.3.4");
+        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.3.4"));
         assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Auto-Guard"));
         assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Kho Cách Ly"));
         assert_eq!(
             HEADER_TITLE_SIMPLE_VI,
-            "USB An Toàn v3.3.3 — Đơn giản, An toàn, 1 Chạm"
+            "USB An Toàn v3.3.4 — Đơn giản, An toàn, 1 Chạm"
         );
         assert_eq!(format_header_title_simple(), HEADER_TITLE_SIMPLE_VI);
         assert_eq!(
@@ -2650,6 +2765,159 @@ mod tests {
         assert!(confirm.contains("4.0 KiB"));
         assert!(confirm.contains("không ghi đè"));
     }
+
+    #[test]
+    fn auto_guard_notification_caps_findings_at_10_while_scan_report_keeps_all() {
+        assert_eq!(MAX_AUTOGUARD_DIALOG_FINDINGS, 10);
+
+        let findings: Vec<ThreatFinding> = (1..=30)
+            .map(|i| ThreatFinding {
+                relative_path: format!("Threat_{i:02}.lnk"),
+                kind: ThreatKind::MaliciousShortcutLnk,
+                severity: ThreatSeverity::Critical,
+                detail_vi: format!("Shortcut độc hại số {i}."),
+                detected_magic: Some("Windows LNK".to_string()),
+                quarantine_recommended: true,
+                disarmable_ooxml: false,
+            })
+            .collect();
+
+        let report_30 = ScanReport {
+            mount_path: "E:\\".to_string(),
+            verdict: ScanVerdict::Infected,
+            scanned_at_utc: "2026-12-06T06:00:00Z".to_string(),
+            tool_version: TOOL_VERSION.to_string(),
+            total_files_scanned: 45,
+            manifest_present: false,
+            manifest_signature_valid: None,
+            findings,
+            summary_vi: "Phát hiện 30 mối đe dọa trên USB.".to_string(),
+        };
+
+        let (title, body) = format_auto_guard_notification(&report_30);
+        assert!(title.contains("CẢNH BÁO AUTO-GUARD"));
+        assert!(title.contains("INFECTED"));
+        assert!(body.contains("Threat_01.lnk"));
+        assert!(body.contains("Threat_10.lnk"));
+        assert!(!body.contains("Threat_11.lnk"));
+        assert!(!body.contains("Threat_30.lnk"));
+        assert!(body.contains(
+            "... và còn 20 mối đe dọa khác (xem chi tiết đầy đủ tại khung Nhật ký)."
+        ));
+
+        // Full log formatter still retains all 30 items without truncation.
+        let full_log = format_scan_report_text(&report_30);
+        assert!(full_log.contains("Danh sách mối đe dọa (30 mục):"));
+        assert!(full_log.contains("Threat_01.lnk"));
+        assert!(full_log.contains("Threat_11.lnk"));
+        assert!(full_log.contains("Threat_30.lnk"));
+        assert!(!full_log.contains("xem chi tiết đầy đủ tại khung Nhật ký"));
+
+        // Exact boundary (10 findings) shows all 10 without overflow suffix.
+        let mut report_10 = report_30;
+        report_10.findings.truncate(10);
+        let (_, body_10) = format_auto_guard_notification(&report_10);
+        assert!(body_10.contains("Threat_10.lnk"));
+        assert!(!body_10.contains("và còn"));
+    }
+
+    #[test]
+    fn detect_newly_arrived_usb_identities_catches_same_letter_usb_swap() {
+        let mut sandisk_32gb = sample_drive();
+        sandisk_32gb.drive_letter = 'E';
+        sandisk_32gb.model = "SANDISK Ultra 32GB".to_string();
+        sandisk_32gb.current_label = "SANDISK".to_string();
+        sandisk_32gb.size_bytes = 32_000_000_000;
+        sandisk_32gb.volume_guid = r"\\?\Volume{11111111-2222-3333-4444-555555555555}\".to_string();
+        sandisk_32gb.serial_number = "4C53000112091211".to_string();
+
+        let mut kingston_64gb = sample_drive();
+        kingston_64gb.drive_letter = 'E';
+        kingston_64gb.vendor = "Kingston".to_string();
+        kingston_64gb.model = "KINGSTON DataTraveler 64GB".to_string();
+        kingston_64gb.current_label = "KINGSTON".to_string();
+        kingston_64gb.size_bytes = 64_000_000_000;
+        kingston_64gb.volume_guid = r"\\?\Volume{99999999-8888-7777-6666-555555555555}\".to_string();
+        kingston_64gb.serial_number = "KINGSTON64GB0001".to_string();
+
+        let prev = vec![usb_drive_identity(&sandisk_32gb)];
+
+        // Identical SanDisk drive (even with case/whitespace differences) is NOT treated as new.
+        let mut sandisk_variant = sandisk_32gb;
+        sandisk_variant.drive_letter = 'e';
+        sandisk_variant.volume_guid =
+            r" \\?\volume{11111111-2222-3333-4444-555555555555}\ ".to_string();
+        sandisk_variant.serial_number = " 4c53000112091211 ".to_string();
+        assert!(detect_newly_arrived_usb_identities(
+            &prev,
+            &[(sandisk_variant, DriveSafetyVerdict::Allowed { warnings: vec![] })],
+        )
+        .is_empty());
+
+        // Non-USB / system / pagefile drives must always be filtered out, while swapped KINGSTON 64GB on E: is returned once.
+        let mut sys_c = sample_drive();
+        sys_c.drive_letter = 'C';
+        sys_c.is_system_or_boot = true;
+
+        let mut hiber_d = sample_drive();
+        hiber_d.drive_letter = 'D';
+        hiber_d.has_pagefile_or_hiber = true;
+
+        let mut virtual_h = sample_drive();
+        virtual_h.drive_letter = 'H';
+        virtual_h.bus_type = BusType::Virtual;
+
+        let current_after_swap = vec![
+            (sys_c, DriveSafetyVerdict::Blocked { reasons: vec!["System".into()] }),
+            (hiber_d, DriveSafetyVerdict::Blocked { reasons: vec!["Pagefile".into()] }),
+            (virtual_h, DriveSafetyVerdict::Blocked { reasons: vec!["Virtual".into()] }),
+            (
+                kingston_64gb.clone(),
+                DriveSafetyVerdict::Allowed { warnings: vec![] },
+            ),
+            (
+                kingston_64gb.clone(),
+                DriveSafetyVerdict::Allowed { warnings: vec![] },
+            ),
+        ];
+
+        let arrived = detect_newly_arrived_usb_identities(&prev, &current_after_swap);
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(arrived[0].drive_letter, 'E');
+        assert_eq!(arrived[0].model, "KINGSTON DataTraveler 64GB");
+        assert_eq!(arrived[0].size_bytes, 64_000_000_000);
+
+        // Once Kingston is recorded, subsequent polls return empty.
+        let next_prev = vec![usb_drive_identity(&kingston_64gb)];
+        assert!(detect_newly_arrived_usb_identities(&next_prev, &current_after_swap).is_empty());
+    }
+
+    #[test]
+    fn vertical_scroll_metrics_cover_hidpi_and_small_displays() {
+        // 1920x1080 @ 150% (144 DPI): Advanced client height = 1110px > ~960px viewport -> needs VSCROLL.
+        let adv_h_144 = scale_dip(ADVANCED_CLIENT_H, 144);
+        assert_eq!(adv_h_144, 1110);
+        assert_eq!(compute_vertical_scroll_metrics(adv_h_144, 960, 0), (150, 0, true));
+        assert_eq!(compute_vertical_scroll_metrics(adv_h_144, 960, 64), (150, 64, true));
+        assert_eq!(compute_vertical_scroll_metrics(adv_h_144, 960, 500), (150, 150, true));
+        assert_eq!(compute_vertical_scroll_metrics(adv_h_144, 960, -25), (150, 0, true));
+
+        // 1366x768 @ 100% (96 DPI): Advanced client height = 740px > ~680px viewport -> needs VSCROLL.
+        let adv_h_96 = scale_dip(ADVANCED_CLIENT_H, 96);
+        assert_eq!(adv_h_96, 740);
+        assert_eq!(compute_vertical_scroll_metrics(adv_h_96, 680, 0), (60, 0, true));
+        assert_eq!(compute_vertical_scroll_metrics(adv_h_96, 680, 999), (60, 60, true));
+
+        // 1920x1080 @ 100% (96 DPI): Advanced client height = 740px fits cleanly -> no VSCROLL & scroll_y resets to 0.
+        assert_eq!(compute_vertical_scroll_metrics(adv_h_96, 980, 120), (0, 0, false));
+        assert_eq!(compute_vertical_scroll_metrics(adv_h_96, 740, 48), (0, 0, false));
+
+        // Simple Mode @ 144 DPI (705px) fits cleanly inside 960px viewport -> no VSCROLL.
+        let simple_h_144 = scale_dip(SIMPLE_CLIENT_H, 144);
+        assert_eq!(simple_h_144, 705);
+        assert_eq!(compute_vertical_scroll_metrics(simple_h_144, 960, 90), (0, 0, false));
+    }
 }
+
 
 

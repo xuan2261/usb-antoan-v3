@@ -4,6 +4,38 @@ All notable changes to **USB An Toàn** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.3.4] - 2026-12-06
+
+**Full Live VHDX NTFS Pilot, Win32 `SetSecurityInfo` ACLs, HiDPI Vertical Scroll, Keygen/Signing Hardening & CI Parity** — unlocks real end-to-end 11/11-step NTFS provisioning, ACL verification, offline tamper recovery, and dual-entry audit verification on ephemeral Windows VHDX CI runners (`overall_status == PASS`), hardens cryptographic key/audit/signing temp file handling, adds Win32 HiDPI vertical scrolling and UX safeguards, and strengthens macOS/MSI CI verification (`v3.3.4` / `3.3.4.0`).
+
+### Security & Core (`usbat-core`, `usbat-cli`, `scripts/`)
+
+- **Hidden 2 GiB CI Lab VHDX Gate (`crates/usbat-core/src/safety.rs`, `model.rs`, `pipeline.rs`, `crates/usbat-cli/src/main.rs`):**
+  - Added `MAX_LAB_VHDX_SIZE_BYTES` (`2 GiB`) and hidden `--allow-lab-vhdx-bus` (`ProvisionArgs::allow_lab_vhdx_bus`, `#[arg(long, hide = true)]`) wired into `ProvisionRequest` / `SafetyPolicy`.
+  - Default `provision` continues 100% hard-blocking `BusType::Virtual` (`Err03UnsafeDriveBlocked`, exit `4`); passing `--allow-lab-vhdx-bus` unlocks only non-system/non-boot/non-pagefile `BusType::Virtual` targets not on `C:` with `0 < size_bytes <= 2 GiB` (emitting an explicit lab warning), while `> 2 GiB` Virtual disks and all SATA/NVMe/SCSI/RAID/Unknown buses remain unconditionally hard-blocked (`v334_lab_vhdx_guard_blocks_by_default_and_caps_2gib`).
+- **Win32 Handle-Based `SetSecurityInfo` + `FILE_FLAG_BACKUP_SEMANTICS` ACL Flow & `FormatEx` Retries (`crates/usbat-core/src/backend/win32.rs`):**
+  - Updated `apply_acl_spec` to open files/directories via `CreateFileW` with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` and `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`; when `FormatEx`-created `System Volume Information` (owned by `NT AUTHORITY\SYSTEM`) returns `ERROR_ACCESS_DENIED`, acquires temporary `O:S-1-5-32-544` ownership via `WRITE_OWNER` + `SetSecurityInfo`, sets a transient `BA`/`SY` DACL prior to `SetFileAttributesW`, and atomically applies canonical owner + Protected DACL (`D:P`) via `SetSecurityInfo` (with explicit `ERROR_INVALID_OWNER` 1307 `SeRestorePrivilege` diagnostics).
+  - Updated `create_directory` to pre-check `GetFileAttributesW` (cleanly succeeding on pre-existing non-reparse directories such as `System Volume Information`), and added bounded transient retries on `format_ntfs` (3 attempts, 250ms backoff on errors `32`/`5`) and `get_volume_fs_info` (3 attempts, 150ms backoff).
+- **`O_NOFOLLOW` Keygen Symlink Hardening, Descriptor-Bound Audit Permissions & Private Signing Temp Dir (`crates/usbat-core/src/audit.rs`, `crates/usbat-cli/src/main.rs`, `scripts/sign_release.ps1`):**
+  - Exported `pub fn unix_o_nofollow_flag()` in `audit.rs` and updated `open_audit_rw_locked` to apply `0o600` directly on the open `File` descriptor.
+  - Added `reject_key_symlink_or_parent` in `crates/usbat-cli/src/main.rs` checking `fs::symlink_metadata` on both key destination paths and ancestor directories (failing closed even when `--force` is passed), opened both private/public key files with `O_NOFOLLOW`, applied `0o600` on the open `File` handle (`keygen_refuses_symlink_target_even_with_force`), and verified `provision --help` hides `--allow-lab-vhdx-bus`.
+  - Replaced shared `$env:TEMP\usbat_ed25519_*_$PID.*` paths in [`scripts/sign_release.ps1`](scripts/sign_release.ps1) with an isolated per-run GUID directory (`usbat_sign_<guid>`) locked to a Protected CurrentUser-only NTFS DACL (`SetAccessRuleProtection($true, $false)` + CurrentUser `FullControl`) prior to writing DER key material, clearing `$seedBytes`/`$pkcs8Der` arrays, overwriting `priv.der` with zeros, and deleting the directory in `finally`.
+
+### Fixed & Changed (`usbat-gui`, `usbat-cli`, CI, Pilot & Docs)
+
+- **Win32 HiDPI / Small-Screen Vertical Scrolling, Bounded Auto-Guard Dialog & Same-Letter USB Swap Identity (`crates/usbat-gui/src/formatters.rs`, `win32_ui.rs`):**
+  - Added `compute_vertical_scroll_metrics`, `sync_scroll_state`, monitor work-area outer window clamping (`run`, `resize_main_window_for_mode`, `WM_DPICHANGED`), dynamic `WS_VSCROLL` toggling, `-scroll_y` child & `paint_banners` coordinate offsetting, and `WM_SIZE` / `WM_VSCROLL` / `WM_MOUSEWHEEL` handling (`edit_log` wheel preserved; resets `scroll_y = 0` when collapsing to Simple Mode).
+  - Capped `format_auto_guard_notification` `MessageBoxW` findings at `MAX_AUTOGUARD_DIALOG_FINDINGS = 10` while always logging full `format_scan_report_text` to `edit_log`.
+  - Added `UsbDriveIdentity`, `usb_drive_identity`, and `detect_newly_arrived_usb_identities` (`(drive_letter, volume_guid, serial_number, size_bytes)`) so swapping different USB drives on the same drive letter (`E:`) triggers Auto-Guard reliably.
+  - Added focus-aware `dialog_defid_for_focus` (`DM_GETDEFID` respects Cancel button focus on `Enter`) in both Confirm and Quarantine modals, expanded `OPENFILENAMEW` `file_buf` from `520` to `4096` `u16`s for `longPathAware`, and set `allow_lab_vhdx_bus: false` in GUI `ProvisionRequest`.
+- **Web UI Busy Guard & Post-Restore Badge Sync (`crates/usbat-cli/src/webui_html.rs`):**
+  - Added `if (state.busy || state.shutdownDone) return;` + `setBusy(true)` / `try ... finally { setBusy(false); }` around `applyManualBtn` click handling to eliminate concurrent manual path scan races.
+  - Added `await silentScanUsb(target, false, false);` after `await loadQuarantine();` inside `executeRestoreQuarantinedItem` so `state.statusByPath[target]` and UI status badges refresh immediately after restoring a quarantined item.
+- **Full 11/11-Step Live VHDX Pilot & Strengthened CI Gates (`scripts/Run-WindowsVHDX-Pilot.ps1`, `.github/workflows/ci-release.yml`):**
+  - Updated [`scripts/Run-WindowsVHDX-Pilot.ps1`](scripts/Run-WindowsVHDX-Pilot.ps1) Step `G5-04` to run Phase 4a (without `--allow-lab-vhdx-bus` -> asserts exit `4` / `Err03UnsafeDriveBlocked`) and Phase 4b (with `--allow-lab-vhdx-bus` -> real NTFS provision exit `0`), enabling real execution of `G5-05` (Verify Pass), `G5-06` (Protected DACL + 0 Orphan SIDs on Root/`DATA_*`/`$RECYCLE.BIN`/`SVI`), `G5-07` (direct elevated `$tamperFile` write without `icacls`/`Set-Acl` Root overrides -> `Tampered` exit `3` -> `finally` removal -> post-cleanup `Pass` exit `0`), and `G5-08a` (`entry_count >= 2` in VHDX mode), requiring `11/11` `PASS` steps for `overall_status == 'PASS'`.
+  - Updated [`.github/workflows/ci-release.yml`](.github/workflows/ci-release.yml): `macos-build-test` now runs `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; `windows-msvc-build-pilot` pins `pefile==2024.8.26`, verifies `dist\USBAnToan_v3.msi` Property table (`ProductName == 'USB An Toan v3.3'`, `ProductVersion == '3.3.4.0'`, `Manufacturer == 'USBAnToan'`, `UpgradeCode` present) via `WindowsInstaller.Installer` COM with `FinalReleaseComObject` + GC cleanup so the MSI is never locked, and asserts `dist\pilot-report.json` `overall_status -eq 'PASS'`.
+  - Synced `3.3.4` / `3.3.4.0` across workspace crates, CI, `deploy/` (`USBAnToan_v3.wxs`, `AppLocker_BlockRemovableExec.xml`, `Apply-USBAnToan-Baseline.ps1`, `SIEM_EventForwarding_Query.xml`, `WDAC_BlockRemovableExec_Supplemental.xml`), `scripts/` (`docs_release_gate.py`, `verify_pe_hardening.py`, `verify_webui_playwright.py`, `sign_release.ps1`, `Run-WindowsVHDX-Pilot.ps1`), `docs/`, `README.md`, and `plans/v3-upgrade/QA_CHECKLIST.md` (`SC-75`–`SC-78`, 78 total scenarios).
+
 ## [3.3.3] - 2026-12-05
 
 **Reliability, Quarantine Bundle Recovery, Collision-Safe Copy, Win32 Soundness/Modal/Startup Fixes, WebUI/Watch Scope Hardening & Modern Deep Shield Vectors** — resolves all audit findings (`BUG-01` through `BUG-09`) across `usbat-core`, `usbat-cli`, `usbat-gui`, CI/CD, deployment policies, pilot validation, and documentation (`v3.3.3` / `3.3.3.0`).
@@ -221,6 +253,7 @@ Initial **3.0.0** release of **USB An Toàn** — a native 64-bit Rust Tier-2 co
 - **Automated OPSEC / Brand / Version-Drift Release Gate** (`scripts/docs_release_gate.py`): Enforces zero PII/phone patterns, zero hardcoded credentials, zero legacy org/brand leaks, and strict `3.0.0` version consistency across documentation and code.
 - **CI/CD & Reproducible Release Pipeline** (`.github/workflows/ci-release.yml`): Runs verified Linux gates, native Windows `x64` MSVC builds, WiX v4 MSI packaging, live VHDX Pilot execution, and tagged GitHub Releases with least-privilege workflow permissions.
 
+[3.3.4]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.4
 [3.3.3]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.3
 [3.3.2]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.2
 [3.3.1]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.1

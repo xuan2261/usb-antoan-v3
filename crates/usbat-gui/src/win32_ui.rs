@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, BCM_SETSHIELD, BST_CHECKED, BST_UNCHECKED, EM_REPLACESEL,
+    InitCommonControlsEx, SetScrollInfo, BCM_SETSHIELD, BST_CHECKED, BST_UNCHECKED, EM_REPLACESEL,
     EM_SETLIMITTEXT, EM_SETSEL, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
     PBM_SETPOS, PBM_SETRANGE32, PBM_SETSTATE, PBST_ERROR, PBST_NORMAL, PROGRESS_CLASSW,
 };
@@ -43,32 +43,36 @@ use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR,
     NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsDialogMessageW, IsWindow, KillTimer, LoadCursorW, LoadImageW, MessageBoxW,
-    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    UnregisterClassW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
-    BS_GROUPBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-    CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, DBT_DEVICEARRIVAL,
+    GetDlgCtrlID, GetMessageW, GetScrollInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow, KillTimer,
+    LoadCursorW, LoadImageW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW,
+    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX,
+    BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
+    CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, DBT_DEVICEARRIVAL,
     DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_VOLUME, DC_HASDEFID, DEV_BROADCAST_HDR,
     DEV_BROADCAST_VOLUME, DM_GETDEFID, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    ES_UPPERCASE, GWLP_USERDATA, HICON, HMENU, IDCANCEL, IDC_ARROW, IDOK, IDYES, IMAGE_ICON,
-    LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL,
+    ES_UPPERCASE, GWLP_USERDATA, GWL_STYLE, HICON, HMENU, IDCANCEL, IDC_ARROW, IDOK, IDYES,
+    IMAGE_ICON, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL,
     LB_SETHORIZONTALEXTENT, LB_SETCURSEL, LR_DEFAULTSIZE, LR_SHARED, MB_DEFBUTTON1,
     MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DEVICECHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
-    WS_HSCROLL, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
+    SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SIZE_MINIMIZED,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WHEEL_DELTA, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED,
+    WM_ENDSESSION, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL,
+    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
+    WS_EX_DLGMODALFRAME, WS_HSCROLL, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use usbat_core::backend::default_backend;
@@ -92,22 +96,24 @@ use usbat_core::vault::{
 use usbat_core::TOOL_VERSION;
 
 use crate::formatters::{
-    compute_main_layout, default_simple_provision_defaults, detect_newly_arrived_drives,
-    detect_newly_mounted_usbs, filter_usb_display_drives, format_auto_guard_arrival_log,
-    format_auto_guard_notification, format_clean_report_text, format_confirmation_summary,
-    format_core_error_dialog, format_drive_dropdown_item, format_drive_verdict_banner,
-    format_empty_drive_status, format_oneclick_clean_simple, format_oneclick_protect_simple,
-    format_oneclick_safe_copy_simple, format_provision_result_simple,
-    format_provision_result_text, format_quarantine_error_text, format_quarantine_list_text,
-    format_quarantine_picker_row, format_quarantine_selected_confirm_prompt,
-    format_restore_report_text, format_safe_copy_report_text, format_scan_report_text,
-    format_seal_report_text, format_simple_drive_status, format_simple_error_dialog,
-    format_verify_report_text, format_watch_bg_balloon, format_window_title,
-    parse_typed_drive_letter, resolve_optional_hex_key, resolve_personal_verifying_key, scale_dip,
-    set_windows_autostart_in, stage_name_vi, windows_appdata_dir, windows_autostart_status_in,
-    DipRect, COMBO_DRIVE_DROP_H, COMBO_FORMAT_DROP_H, COMBO_PROFILE_DROP_H, HEADER_BANNER_H,
-    HEADER_SUBTITLE_ADVANCED_VI, HEADER_SUBTITLE_SIMPLE_VI, HEADER_TITLE_SIMPLE_VI, HEADER_TRIM_H,
-    SECURITY_BOUNDARY_BANNER_VI, SIMPLE_CLIENT_H, SIMPLE_CLIENT_W,
+    compute_main_layout, compute_vertical_scroll_metrics, default_simple_provision_defaults,
+    detect_newly_mounted_usbs, detect_newly_arrived_usb_identities, filter_usb_display_drives,
+    format_auto_guard_arrival_log, format_auto_guard_notification, format_clean_report_text,
+    format_confirmation_summary, format_core_error_dialog, format_drive_dropdown_item,
+    format_drive_verdict_banner, format_empty_drive_status, format_oneclick_clean_simple,
+    format_oneclick_protect_simple, format_oneclick_safe_copy_simple,
+    format_provision_result_simple, format_provision_result_text, format_quarantine_error_text,
+    format_quarantine_list_text, format_quarantine_picker_row,
+    format_quarantine_selected_confirm_prompt, format_restore_report_text,
+    format_safe_copy_report_text, format_scan_report_text, format_seal_report_text,
+    format_simple_drive_status, format_simple_error_dialog, format_verify_report_text,
+    format_watch_bg_balloon, format_window_title, parse_typed_drive_letter,
+    resolve_optional_hex_key, resolve_personal_verifying_key, scale_dip, set_windows_autostart_in,
+    stage_name_vi, usb_drive_identity, windows_appdata_dir, windows_autostart_status_in, DipRect,
+    UsbDriveIdentity, COMBO_DRIVE_DROP_H, COMBO_FORMAT_DROP_H, COMBO_PROFILE_DROP_H,
+    HEADER_BANNER_H, HEADER_SUBTITLE_ADVANCED_VI, HEADER_SUBTITLE_SIMPLE_VI,
+    HEADER_TITLE_SIMPLE_VI, HEADER_TRIM_H, SECURITY_BOUNDARY_BANNER_VI, SIMPLE_CLIENT_H,
+    SIMPLE_CLIENT_W,
 };
 
 // Single parameterless wake-up signal paired with Arc<Mutex<VecDeque<UiEvent>>>.
@@ -268,10 +274,12 @@ struct AppState {
     pending_device_arrival: bool,
     pending_autoguard_queue: VecDeque<char>,
     advanced_expanded: bool,
+    scroll_y: i32,
+    max_scroll_y: i32,
     verdict_tone: VerdictTone,
     stage_tone: VerdictTone,
     drives: Vec<(DriveInfo, DriveSafetyVerdict)>,
-    known_drive_letters: Vec<char>,
+    known_drive_identities: Vec<UsbDriveIdentity>,
     event_queue: Arc<Mutex<VecDeque<UiEvent>>>,
 
     // GDI resources owned by main window (and reused cleanly across dialogs)
@@ -657,7 +665,13 @@ unsafe fn append_log(hwnd: HWND, line: &str) {
     SendMessageW(edit_log, EM_REPLACESEL, 0, w.as_ptr() as LPARAM);
 }
 
-unsafe fn move_ctrl(hwnd: HWND, rect: DipRect, dpi: u32, height_override: Option<i32>) {
+unsafe fn move_ctrl(
+    hwnd: HWND,
+    rect: DipRect,
+    dpi: u32,
+    scroll_y: i32,
+    height_override: Option<i32>,
+) {
     if hwnd.is_null() {
         return;
     }
@@ -665,7 +679,7 @@ unsafe fn move_ctrl(hwnd: HWND, rect: DipRect, dpi: u32, height_override: Option
     MoveWindow(
         hwnd,
         scale(rect.x, dpi),
-        scale(rect.y, dpi),
+        scale(rect.y, dpi) - scroll_y,
         scale(rect.w, dpi),
         scale(h_dip, dpi),
         TRUE,
@@ -902,7 +916,6 @@ pub fn run(elevated_format_drive: Option<char>) {
         .unwrap_or(false);
         if dpi_changed {
             rebuild_fonts(hwnd);
-            apply_layout(hwnd);
         }
 
         let mut dpi_rect = RECT {
@@ -912,9 +925,9 @@ pub fn run(elevated_format_drive: Option<char>) {
             bottom: scale(SIMPLE_CLIENT_H, actual_dpi),
         };
         AdjustWindowRectExForDpi(&mut dpi_rect, MAIN_WND_STYLE, FALSE, 0, actual_dpi);
-        let dw = dpi_rect.right - dpi_rect.left;
-        let dh = dpi_rect.bottom - dpi_rect.top;
         let work = get_monitor_work_area(hwnd);
+        let dw = (dpi_rect.right - dpi_rect.left).min((work.right - work.left).max(360));
+        let dh = (dpi_rect.bottom - dpi_rect.top).min((work.bottom - work.top).max(320));
         let center_x = work.left + ((work.right - work.left) - dw) / 2;
         let center_y = work.top + ((work.bottom - work.top) - dh) / 2;
         let (dx, dy) = clamp_to_work_area(center_x, center_y, dw, dh, work);
@@ -927,6 +940,8 @@ pub fn run(elevated_format_drive: Option<char>) {
             dh,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        sync_scroll_state(hwnd);
+        apply_layout(hwnd);
 
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
@@ -1985,10 +2000,12 @@ unsafe fn init_main_window(hwnd: HWND, init: InitWindowParams) {
         pending_device_arrival: false,
         pending_autoguard_queue: VecDeque::new(),
         advanced_expanded: false,
+        scroll_y: 0,
+        max_scroll_y: 0,
         verdict_tone: VerdictTone::Neutral,
         stage_tone: VerdictTone::Neutral,
         drives: Vec::new(),
-        known_drive_letters: Vec::new(),
+        known_drive_identities: Vec::new(),
         event_queue: Arc::new(Mutex::new(VecDeque::new())),
         font_title,
         font_subtitle,
@@ -2059,7 +2076,7 @@ unsafe fn init_main_window(hwnd: HWND, init: InitWindowParams) {
             "Sẵn sàng: USB An Toàn v{TOOL_VERSION} — Chọn USB và bấm 1 nút để bắt đầu."
         ),
     );
-    // Initial snapshot populates known_drive_letters without triggering unsolicited Auto-Guard.
+    // Initial snapshot populates known_drive_identities without triggering unsolicited Auto-Guard.
     let _ = refresh_drives(hwnd, elevated_drive);
 
     if let Some(target_ch) = elevated_drive {
@@ -2212,7 +2229,7 @@ unsafe fn rebuild_fonts(hwnd: HWND) {
 }
 
 unsafe fn apply_layout(hwnd: HWND) {
-    let Some((dpi, moves)) = with_state(hwnd, |s| {
+    let Some((dpi, scroll_y, moves)) = with_state(hwnd, |s| {
         let layout = compute_main_layout(s.advanced_expanded);
         let moves = vec![
             (s.grp_usb, layout.grp_usb, None),
@@ -2262,13 +2279,110 @@ unsafe fn apply_layout(hwnd: HWND) {
             (s.btn_verify_browse, layout.btn_verify_browse, None),
             (s.chk_dry_run, layout.chk_dry_run, None),
         ];
-        (s.dpi, moves)
+        (s.dpi, s.scroll_y, moves)
     }) else {
         return;
     };
 
     for (ctrl, rect, h_override) in moves {
-        move_ctrl(ctrl, rect, dpi, h_override);
+        move_ctrl(ctrl, rect, dpi, scroll_y, h_override);
+    }
+}
+
+unsafe fn sync_scroll_state(hwnd: HWND) {
+    let mut client: RECT = zeroed();
+    if GetClientRect(hwnd, &mut client) == 0 || client.bottom <= 0 || client.right <= 0 {
+        return;
+    }
+
+    let Some((dpi, expanded, cur_scroll_y)) =
+        with_state(hwnd, |s| (s.dpi, s.advanced_expanded, s.scroll_y))
+    else {
+        return;
+    };
+
+    let content_h_px = scale(compute_main_layout(expanded).client_h, dpi);
+    let (mut max_scroll_y, mut clamped_scroll_y, mut needs_vscroll) =
+        compute_vertical_scroll_metrics(content_h_px, client.bottom, cur_scroll_y);
+    if !expanded && !needs_vscroll {
+        clamped_scroll_y = 0;
+    }
+
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    let has_vscroll = (style & WS_VSCROLL) != 0;
+    if has_vscroll != needs_vscroll {
+        let new_style = if needs_vscroll {
+            style | WS_VSCROLL
+        } else {
+            style & !WS_VSCROLL
+        };
+        SetWindowLongW(hwnd, GWL_STYLE, new_style as i32);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+        if GetClientRect(hwnd, &mut client) == 0 || client.bottom <= 0 {
+            return;
+        }
+        let updated = compute_vertical_scroll_metrics(content_h_px, client.bottom, cur_scroll_y);
+        max_scroll_y = updated.0;
+        clamped_scroll_y = updated.1;
+        needs_vscroll = updated.2;
+        if !expanded && !needs_vscroll {
+            clamped_scroll_y = 0;
+        }
+    }
+
+    let final_scroll_y = if needs_vscroll { clamped_scroll_y } else { 0 };
+    let _ = with_state_mut(hwnd, |s| {
+        s.scroll_y = final_scroll_y;
+        s.max_scroll_y = max_scroll_y;
+    });
+
+    let mut si: SCROLLINFO = zeroed();
+    si.cbSize = size_of::<SCROLLINFO>() as u32;
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    si.nMin = 0;
+    si.nMax = if needs_vscroll {
+        (content_h_px - 1).max(0)
+    } else {
+        0
+    };
+    si.nPage = if needs_vscroll {
+        client.bottom.max(1) as u32
+    } else {
+        0
+    };
+    si.nPos = final_scroll_y;
+    SetScrollInfo(hwnd, SB_VERT, &si, TRUE);
+}
+
+unsafe fn apply_scroll_position(hwnd: HWND, desired_y: i32) {
+    let changed = with_state_mut(hwnd, |s| {
+        let clamped = desired_y.clamp(0, s.max_scroll_y);
+        if clamped == s.scroll_y {
+            None
+        } else {
+            s.scroll_y = clamped;
+            Some(clamped)
+        }
+    })
+    .flatten();
+
+    if let Some(pos) = changed {
+        let mut si: SCROLLINFO = zeroed();
+        si.cbSize = size_of::<SCROLLINFO>() as u32;
+        si.fMask = SIF_POS;
+        si.nPos = pos;
+        SetScrollInfo(hwnd, SB_VERT, &si, TRUE);
+        apply_layout(hwnd);
+        InvalidateRect(hwnd, null(), TRUE);
+        UpdateWindow(hwnd);
     }
 }
 
@@ -2284,12 +2398,12 @@ unsafe fn resize_main_window_for_mode(hwnd: HWND) {
         bottom: scale(layout.client_h, dpi),
     };
     AdjustWindowRectExForDpi(&mut rc, MAIN_WND_STYLE, FALSE, 0, dpi);
-    let new_w = rc.right - rc.left;
-    let new_h = rc.bottom - rc.top;
+    let work = get_monitor_work_area(hwnd);
+    let new_w = (rc.right - rc.left).min((work.right - work.left).max(360));
+    let new_h = (rc.bottom - rc.top).min((work.bottom - work.top).max(320));
 
     let mut cur_rc: RECT = zeroed();
     GetWindowRect(hwnd, &mut cur_rc);
-    let work = get_monitor_work_area(hwnd);
     let (new_x, new_y) = clamp_to_work_area(cur_rc.left, cur_rc.top, new_w, new_h, work);
 
     SetWindowPos(
@@ -2301,6 +2415,7 @@ unsafe fn resize_main_window_for_mode(hwnd: HWND) {
         new_h,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
+    sync_scroll_state(hwnd);
 }
 
 unsafe fn toggle_advanced_mode(hwnd: HWND) {
@@ -2309,6 +2424,9 @@ unsafe fn toggle_advanced_mode(hwnd: HWND) {
             return None;
         }
         s.advanced_expanded = !s.advanced_expanded;
+        if !s.advanced_expanded {
+            s.scroll_y = 0;
+        }
         Some((
             s.advanced_expanded,
             s.btn_toggle_advanced,
@@ -2408,7 +2526,11 @@ unsafe fn set_controls_busy(hwnd: HWND, busy: bool) {
 
 unsafe fn refresh_drives(hwnd: HWND, preferred_drive_letter: Option<char>) -> Vec<DriveInfo> {
     let Some((combo_drive, chk_fixed_usb, prev_known)) = with_state(hwnd, |s| {
-        (s.combo_drive, s.chk_fixed_usb, s.known_drive_letters.clone())
+        (
+            s.combo_drive,
+            s.chk_fixed_usb,
+            s.known_drive_identities.clone(),
+        )
     }) else {
         return Vec::new();
     };
@@ -2442,7 +2564,7 @@ unsafe fn refresh_drives(hwnd: HWND, preferred_drive_letter: Option<char>) -> Ve
     match backend.enumerate_drives() {
         Ok(list) => {
             let evaluated = filter_safe_drives(&list, &policy);
-            newly_arrived = detect_newly_arrived_drives(&prev_known, &evaluated);
+            newly_arrived = detect_newly_arrived_usb_identities(&prev_known, &evaluated);
             let usb_drives = filter_usb_display_drives(evaluated);
 
             let mut restore_idx: Option<usize> = None;
@@ -2464,9 +2586,9 @@ unsafe fn refresh_drives(hwnd: HWND, preferred_drive_letter: Option<char>) -> Ve
             let count = usb_drives.len();
             let has_drive = count > 0;
             let _ = with_state_mut(hwnd, |s| {
-                s.known_drive_letters = usb_drives
+                s.known_drive_identities = usb_drives
                     .iter()
-                    .map(|(d, _)| d.drive_letter.to_ascii_uppercase())
+                    .map(|(d, _)| usb_drive_identity(d))
                     .collect();
                 s.drives = usb_drives;
             });
@@ -2647,7 +2769,7 @@ unsafe fn update_selected_drive_status(hwnd: HWND) {
 
 unsafe fn browse_open_file(parent: HWND, title: &str, filter: &[u16]) -> Option<String> {
     run_modal_op(parent, || {
-        let mut file_buf = vec![0u16; 520];
+        let mut file_buf = vec![0u16; 4096];
         let title_w = to_wide(title);
         let mut ofn: OPENFILENAMEW = zeroed();
         ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
@@ -2674,7 +2796,7 @@ unsafe fn browse_save_file(
     filter: &[u16],
 ) -> Option<String> {
     run_modal_op(parent, || {
-        let mut file_buf = vec![0u16; 520];
+        let mut file_buf = vec![0u16; 4096];
         let def_w = to_wide(default_name);
         let copy_len = def_w.len().min(file_buf.len());
         file_buf[..copy_len].copy_from_slice(&def_w[..copy_len]);
@@ -3291,6 +3413,7 @@ unsafe fn start_provision_flow(hwnd: HWND, simple_mode: bool) {
         profile,
         format_mode,
         allow_fixed_usb_override: allow_fixed_usb,
+        allow_lab_vhdx_bus: false,
         include_autorun_icon: false,
         bitlocker,
         signing_key_hex,
@@ -3778,6 +3901,16 @@ unsafe fn show_destructive_confirm_dialog(
     })
 }
 
+unsafe fn dialog_defid_for_focus(default_id: u16) -> LRESULT {
+    let focused = GetFocus();
+    let active_id = if !focused.is_null() && GetDlgCtrlID(focused) == ID_DLG_CANCEL as i32 {
+        ID_DLG_CANCEL
+    } else {
+        default_id
+    };
+    ((DC_HASDEFID as LRESULT) << 16) | (active_id as LRESULT)
+}
+
 unsafe extern "system" fn confirm_dlg_proc(
     hwnd: HWND,
     msg: u32,
@@ -3787,7 +3920,7 @@ unsafe extern "system" fn confirm_dlg_proc(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ConfirmDialogState;
 
     match msg {
-        DM_GETDEFID => ((DC_HASDEFID as LRESULT) << 16) | (ID_DLG_OK as LRESULT),
+        DM_GETDEFID => dialog_defid_for_focus(ID_DLG_OK),
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -4150,7 +4283,7 @@ unsafe extern "system" fn quarantine_dlg_proc(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut QuarantineDialogState;
 
     match msg {
-        DM_GETDEFID => ((DC_HASDEFID as LRESULT) << 16) | (ID_DLG_OK as LRESULT),
+        DM_GETDEFID => dialog_defid_for_focus(ID_DLG_OK),
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -4620,7 +4753,7 @@ unsafe fn dispatch_ui_event(hwnd: HWND, ev: UiEvent) {
             SendMessageW(progress_bar, PBM_SETPOS, 100, 0);
             match *boxed_res {
                 Ok(report) => {
-                    if advanced_expanded {
+                    if advanced_expanded || report.verdict != ScanVerdict::Clean {
                         append_log(hwnd, &format_scan_report_text(&report));
                     }
                     let (title, body) = format_auto_guard_notification(&report);
@@ -5022,6 +5155,75 @@ unsafe extern "system" fn main_wnd_proc(
             }
             0
         }
+        WM_SIZE => {
+            if wparam != SIZE_MINIMIZED as usize {
+                sync_scroll_state(hwnd);
+                apply_layout(hwnd);
+                InvalidateRect(hwnd, null(), TRUE);
+            }
+            0
+        }
+        WM_VSCROLL => {
+            if lparam != 0 {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let Some((dpi, cur_scroll_y, max_scroll_y)) =
+                with_state(hwnd, |s| (s.dpi, s.scroll_y, s.max_scroll_y))
+            else {
+                return 0;
+            };
+            if max_scroll_y <= 0 {
+                return 0;
+            }
+            let mut client: RECT = zeroed();
+            if GetClientRect(hwnd, &mut client) == 0 {
+                return 0;
+            }
+            let line_step = scale(32, dpi).max(16);
+            let page_step = (client.bottom - scale(32, dpi)).max(scale(48, dpi));
+            let next_y = match loword(wparam) as i32 {
+                SB_LINEUP => cur_scroll_y - line_step,
+                SB_LINEDOWN => cur_scroll_y + line_step,
+                SB_PAGEUP => cur_scroll_y - page_step,
+                SB_PAGEDOWN => cur_scroll_y + page_step,
+                SB_TOP => 0,
+                SB_BOTTOM => max_scroll_y,
+                SB_THUMBTRACK | SB_THUMBPOSITION => {
+                    let mut si: SCROLLINFO = zeroed();
+                    si.cbSize = size_of::<SCROLLINFO>() as u32;
+                    si.fMask = SIF_TRACKPOS;
+                    if GetScrollInfo(hwnd, SB_VERT, &mut si) != 0 {
+                        si.nTrackPos
+                    } else {
+                        hiword(wparam) as i32
+                    }
+                }
+                _ => return 0,
+            };
+            apply_scroll_position(hwnd, next_y);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let Some((dpi, edit_log, cur_scroll_y, max_scroll_y)) =
+                with_state(hwnd, |s| (s.dpi, s.edit_log, s.scroll_y, s.max_scroll_y))
+            else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            if max_scroll_y <= 0 || GetFocus() == edit_log {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let wheel_delta = (hiword(wparam) as i16) as i32;
+            if wheel_delta == 0 {
+                return 0;
+            }
+            let step = scale(48, dpi);
+            let mut dy = -(wheel_delta * step) / (WHEEL_DELTA as i32);
+            if dy == 0 {
+                dy = -wheel_delta.signum();
+            }
+            apply_scroll_position(hwnd, cur_scroll_y + dy);
+            0
+        }
         WM_DPICHANGED => {
             let new_dpi = loword(wparam) as u32;
             let need_rebuild = with_state_mut(hwnd, |s| {
@@ -5041,15 +5243,19 @@ unsafe extern "system" fn main_wnd_proc(
             let suggested = lparam as *const RECT;
             if !suggested.is_null() {
                 let rc = &*suggested;
+                let work = get_monitor_work_area(hwnd);
+                let sw = (rc.right - rc.left).min((work.right - work.left).max(360));
+                let sh = (rc.bottom - rc.top).min((work.bottom - work.top).max(320));
                 SetWindowPos(
                     hwnd,
                     null_mut(),
                     rc.left,
                     rc.top,
-                    rc.right - rc.left,
-                    rc.bottom - rc.top,
+                    sw,
+                    sh,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                sync_scroll_state(hwnd);
             } else {
                 resize_main_window_for_mode(hwnd);
             }
@@ -5111,6 +5317,7 @@ unsafe extern "system" fn main_wnd_proc(
 
 struct BannerPaintSnapshot {
     dpi: u32,
+    scroll_y: i32,
     advanced_expanded: bool,
     brush_navy: HBRUSH,
     brush_gold: HBRUSH,
@@ -5123,6 +5330,7 @@ struct BannerPaintSnapshot {
 unsafe fn paint_banners(hwnd: HWND, hdc: HDC) {
     let Some(snap) = with_state(hwnd, |s| BannerPaintSnapshot {
         dpi: s.dpi,
+        scroll_y: s.scroll_y,
         advanced_expanded: s.advanced_expanded,
         brush_navy: s.brush_navy,
         brush_gold: s.brush_gold,
@@ -5137,21 +5345,22 @@ unsafe fn paint_banners(hwnd: HWND, hdc: HDC) {
     let mut client: RECT = zeroed();
     GetClientRect(hwnd, &mut client);
     let dpi = snap.dpi;
+    let sy = snap.scroll_y;
 
     // 1. Deep Navy Header Banner (y: 0..48) + Gold Trim (y: 48..51)
     let header_rc = RECT {
         left: 0,
-        top: 0,
+        top: -sy,
         right: client.right,
-        bottom: scale(HEADER_BANNER_H, dpi),
+        bottom: scale(HEADER_BANNER_H, dpi) - sy,
     };
     FillRect(hdc, &header_rc, snap.brush_navy);
 
     let trim_rc = RECT {
         left: 0,
-        top: scale(HEADER_BANNER_H, dpi),
+        top: scale(HEADER_BANNER_H, dpi) - sy,
         right: client.right,
-        bottom: scale(HEADER_BANNER_H + HEADER_TRIM_H, dpi),
+        bottom: scale(HEADER_BANNER_H + HEADER_TRIM_H, dpi) - sy,
     };
     FillRect(hdc, &trim_rc, snap.brush_gold);
 
@@ -5160,9 +5369,9 @@ unsafe fn paint_banners(hwnd: HWND, hdc: HDC) {
     let prev_font = SelectObject(hdc, snap.font_title);
     let mut title_rc = RECT {
         left: scale(16, dpi),
-        top: scale(5, dpi),
+        top: scale(5, dpi) - sy,
         right: client.right - scale(16, dpi),
-        bottom: scale(26, dpi),
+        bottom: scale(26, dpi) - sy,
     };
     let header_title = to_wide(HEADER_TITLE_SIMPLE_VI);
     DrawTextW(
@@ -5177,9 +5386,9 @@ unsafe fn paint_banners(hwnd: HWND, hdc: HDC) {
     SelectObject(hdc, snap.font_subtitle);
     let mut sub_rc = RECT {
         left: scale(16, dpi),
-        top: scale(27, dpi),
+        top: scale(27, dpi) - sy,
         right: client.right - scale(16, dpi),
-        bottom: scale(45, dpi),
+        bottom: scale(45, dpi) - sy,
     };
     let header_sub = to_wide(if snap.advanced_expanded {
         HEADER_SUBTITLE_ADVANCED_VI
@@ -5200,17 +5409,17 @@ unsafe fn paint_banners(hwnd: HWND, hdc: HDC) {
         let b = layout.security_banner;
         let banner_rc = RECT {
             left: scale(b.x, dpi),
-            top: scale(b.y, dpi),
+            top: scale(b.y, dpi) - sy,
             right: client.right - scale(16, dpi),
-            bottom: scale(b.y + b.h, dpi),
+            bottom: scale(b.y + b.h, dpi) - sy,
         };
         FillRect(hdc, &banner_rc, snap.brush_banner_bg);
 
         let stripe_rc = RECT {
             left: scale(b.x, dpi),
-            top: scale(b.y, dpi),
+            top: scale(b.y, dpi) - sy,
             right: scale(b.x + 5, dpi),
-            bottom: scale(b.y + b.h, dpi),
+            bottom: scale(b.y + b.h, dpi) - sy,
         };
         FillRect(hdc, &stripe_rc, snap.brush_banner_border);
 
@@ -5218,9 +5427,9 @@ unsafe fn paint_banners(hwnd: HWND, hdc: HDC) {
         SelectObject(hdc, snap.font_subtitle);
         let mut btext_rc = RECT {
             left: scale(b.x + 12, dpi),
-            top: scale(b.y + 3, dpi),
+            top: scale(b.y + 3, dpi) - sy,
             right: client.right - scale(24, dpi),
-            bottom: scale(b.y + b.h - 2, dpi),
+            bottom: scale(b.y + b.h - 2, dpi) - sy,
         };
         let banner_w = to_wide(SECURITY_BOUNDARY_BANNER_VI);
         DrawTextW(

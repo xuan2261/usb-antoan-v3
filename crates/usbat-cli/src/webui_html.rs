@@ -1,4 +1,4 @@
-//! 100% Offline Embedded Ultra-Simple 1-Click Local Web UI for **USB An Toàn v3.3.3**.
+//! 100% Offline Embedded Ultra-Simple 1-Click Local Web UI for **USB An Toàn v3.3.4**.
 //!
 //! Design goals:
 //! - Single centered column (`max-width: 680px`), calm light/dark neutral slate palette, WCAG AA contrast (>= 4.5:1 everywhere).
@@ -2329,6 +2329,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       }
 
       async function executeRestoreQuarantinedItem(target, qName) {
+        if (state.busy || state.shutdownDone) return;
         bumpPathEpoch(target);
         setBusy(true);
         try {
@@ -2346,6 +2347,8 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
             data
           );
           await loadQuarantine();
+          setBusy(true);
+          await silentScanUsb(target, false, false);
         } catch (err) {
           showToast('Khôi phục thất bại: ' + err.message, 'tone-crimson', 0);
         } finally {
@@ -2468,6 +2471,7 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       el.btnCopy.addEventListener('click', runOneClickCopy);
 
       el.applyManualBtn.addEventListener('click', async function () {
+        if (state.busy || state.shutdownDone) return;
         const val = (el.manualPathInput.value || '').trim();
         if (!val) {
           showToast('Vui lòng nhập đường dẫn thư mục hoặc ổ USB.', 'tone-amber', 4000);
@@ -2479,11 +2483,19 @@ pub const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         state.manualPath = val;
         setActivePath(val);
         renderUsbList();
-        const ok = await silentScanUsb(val, false, true);
-        if (!ok) {
-          state.manualPath = prevManual;
-          setActivePath(prevActive || (state.usbs.length > 0 ? state.usbs[0].mount_path : ''));
-          renderUsbList();
+        setBusy(true);
+        let ok = false;
+        try {
+          ok = await silentScanUsb(val, false, true);
+        } finally {
+          if (!ok) {
+            state.manualPath = prevManual;
+            setActivePath(prevActive || (state.usbs.length > 0 ? state.usbs[0].mount_path : ''));
+          }
+          setBusy(false);
+          if (!ok) {
+            renderUsbList();
+          }
         }
       });
 
