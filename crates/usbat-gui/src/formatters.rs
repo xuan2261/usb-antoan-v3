@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use usbat_core::model::{
@@ -16,21 +17,26 @@ use usbat_core::vault::{
 };
 use usbat_core::TOOL_VERSION;
 
-pub const HEADER_TITLE_SIMPLE_VI: &str = "USB An Toàn v3.3 — Đơn giản, An toàn, 1 Chạm";
+pub const HEADER_TITLE_SIMPLE_VI: &str = "USB An Toàn v3.3.2 — Đơn giản, An toàn, 1 Chạm";
 pub const HEADER_SUBTITLE_SIMPLE_VI: &str =
-    "Cắm USB -> Chọn ổ -> Bấm 1 nút là xong  •  Tự quét an toàn khi cắm USB";
+    "Cắm USB → Chọn ổ → Bấm 1 nút là xong  •  Tự quét an toàn khi cắm USB";
 pub const HEADER_SUBTITLE_ADVANCED_VI: &str =
     "Chế độ Nâng cao  •  Kho Cách Ly • NTFS ACL • BitLocker • Ed25519";
 
 pub const SECURITY_BOUNDARY_BANNER_VI: &str =
-    "USB AN TOÀN v3.3.1 (ĐƠN GIẢN 1-CHẠM & NÂNG CAO): Auto-Guard tự quét khi cắm USB + Bảo vệ chống giả mạo + Kho Cách Ly/Khôi phục + Lấy tài liệu sạch + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
+    "USB AN TOÀN v3.3.2 (ĐƠN GIẢN 1-CHẠM & NÂNG CAO): Auto-Guard tự quét khi cắm USB + Bảo vệ chống giả mạo + Kho Cách Ly/Khôi phục + Lấy tài liệu sạch + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
+
+#[allow(dead_code)]
+pub fn format_header_title_simple() -> String {
+    format!("USB An Toàn v{TOOL_VERSION} — Đơn giản, An toàn, 1 Chạm")
+}
 
 pub fn format_window_title() -> String {
     format!("USB An Toàn v{TOOL_VERSION} — Bảo vệ USB Đơn giản & An toàn")
 }
 
 // ============================================================================
-// v3.3.1 Shared Simple (660x470) & Expanded Advanced (860x740) DIP Layout
+// v3.3.2 Shared Simple (660x470) & Expanded Advanced (860x740) DIP Layout
 // ============================================================================
 
 pub const SIMPLE_CLIENT_W: i32 = 660;
@@ -101,6 +107,7 @@ pub struct MainLayout {
     pub combo_drive: DipRect,
     pub btn_refresh: DipRect,
     pub chk_auto_guard: DipRect,
+    pub chk_autostart: DipRect,
     pub lbl_auto_guard_hint: DipRect,
     pub lbl_verdict: DipRect,
 
@@ -185,8 +192,9 @@ pub const fn compute_main_layout(advanced_expanded: bool) -> MainLayout {
         grp_usb: DipRect::new(16, 56, grp_w, 110),
         combo_drive: DipRect::new(28, 75, client_w - 160, 24),
         btn_refresh: DipRect::new(client_w - 124, 74, 96, 26),
-        chk_auto_guard: DipRect::new(28, 103, 206, 20),
-        lbl_auto_guard_hint: DipRect::new(242, 104, client_w - 270, 20),
+        chk_auto_guard: DipRect::new(28, 103, 210, 20),
+        chk_autostart: DipRect::new(248, 103, 290, 20),
+        lbl_auto_guard_hint: DipRect::new(544, 104, client_w - 572, 20),
         lbl_verdict: DipRect::new(28, 127, inner_w, 34),
 
         // Khu 2: Thao tác 1 chạm (y: 172..276)
@@ -887,7 +895,231 @@ pub fn format_watch_bg_balloon(
     (title, body, is_critical)
 }
 
+// ============================================================================
+// Windows Startup Auto-Guard Helpers (Zero-Admin, Cross-OS Testable)
+// ============================================================================
+
+const WINDOWS_STARTUP_SUBDIRS: [&str; 5] = [
+    "Microsoft",
+    "Windows",
+    "Start Menu",
+    "Programs",
+    "Startup",
+];
+pub const WINDOWS_STARTUP_CMD_FILENAME: &str = "USBAnToan_AutoGuard.cmd";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_appdata_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+        })
+}
+
+pub fn windows_startup_cmd_path(appdata: &Path) -> PathBuf {
+    let mut path = appdata.to_path_buf();
+    for seg in WINDOWS_STARTUP_SUBDIRS {
+        path.push(seg);
+    }
+    path.push(WINDOWS_STARTUP_CMD_FILENAME);
+    path
+}
+
+fn ensure_no_symlink_in_startup_ancestors(appdata: &Path) -> Result<(), String> {
+    let mut cur = appdata.to_path_buf();
+    for seg in WINDOWS_STARTUP_SUBDIRS {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Từ chối thao tác qua thư mục liên kết tượng trưng (symlink): '{}'.",
+                        cur.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "Đường dẫn thư mục Startup không hợp lệ (không phải thư mục): '{}'.",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "Không thể kiểm tra thư mục Startup '{}': {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn render_windows_autostart_cmd(gui_exe: &Path) -> Result<String, String> {
+    let raw = gui_exe.to_string_lossy();
+    if raw.chars().any(char::is_control) {
+        return Err("Đường dẫn tệp thực thi chứa ký tự điều khiển không hợp lệ.".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Đường dẫn tệp USBAnToan_v3.exe không được để trống.".to_string());
+    }
+    if trimmed.contains('"') {
+        return Err("Đường dẫn tệp thực thi không được chứa dấu ngoặc kép (\").".to_string());
+    }
+    let escaped = trimmed.replace('%', "%%");
+    Ok(format!(
+        "@echo off\r\nchcp 65001 >nul\r\nstart \"\" \"{escaped}\" --watch-bg\r\n"
+    ))
+}
+
+pub fn windows_autostart_status_in(appdata: &Path) -> bool {
+    if ensure_no_symlink_in_startup_ancestors(appdata).is_err() {
+        return false;
+    }
+    let path = windows_startup_cmd_path(appdata);
+    fs::symlink_metadata(&path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+pub fn set_windows_autostart_in(
+    appdata: &Path,
+    gui_exe: &Path,
+    enabled: bool,
+) -> Result<bool, String> {
+    ensure_no_symlink_in_startup_ancestors(appdata)?;
+    let path = windows_startup_cmd_path(appdata);
+
+    let existing_meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Từ chối thao tác trên liên kết tượng trưng (symlink) tại '{}'.",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "Đường dẫn mục tiêu '{}' đang là thư mục, không phải tệp cấu hình.",
+                    path.display()
+                ));
+            }
+            Some(meta)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "Không thể kiểm tra cấu hình tự chạy tại '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+
+    if enabled {
+        let content = render_windows_autostart_cmd(gui_exe)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Không thể tạo thư mục Startup '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        ensure_no_symlink_in_startup_ancestors(appdata)?;
+        if existing_meta.is_some() {
+            fs::write(&path, content.as_bytes()).map_err(|e| {
+                format!(
+                    "Không thể cập nhật cấu hình tự chạy tại '{}': {e}",
+                    path.display()
+                )
+            })?;
+        } else {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| {
+                    format!(
+                        "Không thể tạo tệp tự chạy tại '{}': {e}",
+                        path.display()
+                    )
+                })?;
+            file.write_all(content.as_bytes()).map_err(|e| {
+                format!(
+                    "Không thể ghi cấu hình tự chạy tại '{}': {e}",
+                    path.display()
+                )
+            })?;
+        }
+        Ok(true)
+    } else {
+        if existing_meta.is_some() {
+            fs::remove_file(&path).map_err(|e| {
+                format!(
+                    "Không thể xóa cấu hình tự chạy tại '{}': {e}",
+                    path.display()
+                )
+            })?;
+        }
+        Ok(false)
+    }
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Formats a single crisp row inside the Win32 Quarantine Picker `LISTBOX`.
+pub fn format_quarantine_picker_row(item: &QuarantinedItem) -> String {
+    let restore_name = sanitize_single_line(&item.suggested_restore_name);
+    let q_name = sanitize_single_line(&item.quarantine_name);
+    let display_name = if restore_name.is_empty() {
+        q_name.as_str()
+    } else {
+        restore_name.as_str()
+    };
+    let size = format_bytes_human(item.size_bytes);
+    let modified = sanitize_single_line(&item.modified_utc);
+    let modified_disp = if modified.is_empty() {
+        "N/A"
+    } else {
+        modified.as_str()
+    };
+    format!("{display_name}  |  {size}  |  {modified_disp}  |  {q_name}")
+}
+
+/// Formats the final brief safety confirmation prompt shown ONLY after the user picks an item.
+pub fn format_quarantine_selected_confirm_prompt(
+    mount_path: &str,
+    item: &QuarantinedItem,
+) -> String {
+    let hash_preview = if item.sha256.len() > 16 {
+        format!("{}...", &item.sha256[..16])
+    } else if item.sha256.is_empty() {
+        "N/A".to_string()
+    } else {
+        item.sha256.clone()
+    };
+    format!(
+        "USB mục tiêu     : {mount_path}\r\nTệp trong kho    : {}\r\nKhôi phục thành  : {}\r\nKích thước       : {} (SHA-256: {hash_preview})\r\n\r\nLƯU Ý AN TOÀN: Chỉ khôi phục nếu bạn chắc chắn đây là tệp sạch bị cách ly nhầm.\r\nHệ thống sẽ tự đổi tên nếu trùng tệp sẵn có (không ghi đè).\r\nBạn có chắc chắn muốn khôi phục tệp này không?",
+        item.quarantine_name,
+        item.suggested_restore_name,
+        format_bytes_human(item.size_bytes),
+    )
+}
+
 /// Picks the most recently modified item inside `.usbat_quarantine` (deterministic tie-break by name).
+#[allow(dead_code)]
 pub fn select_most_recent_quarantined_item(items: &[QuarantinedItem]) -> Option<&QuarantinedItem> {
     items.iter().max_by(|a, b| {
         a.modified_utc
@@ -943,6 +1175,7 @@ pub fn format_quarantine_list_text(mount_path: &str, items: &[QuarantinedItem]) 
 }
 
 /// Formats the confirmation prompt shown before safely restoring the most recent quarantined item.
+#[allow(dead_code)]
 pub fn format_quarantine_restore_prompt(
     mount_path: &str,
     items: &[QuarantinedItem],
@@ -1012,8 +1245,31 @@ pub fn format_auto_guard_notification(report: &ScanReport) -> (String, String) {
 }
 
 // ============================================================================
-// v3.3.1 Simple 1-Click Mode Plain-Vietnamese Formatters & Provision Defaults
+// v3.3.2 Simple 1-Click Mode Plain-Vietnamese Formatters & Provision Defaults
 // ============================================================================
+
+pub const EMPTY_DRIVE_VERDICT_VI: &str =
+    "Chưa thấy USB nào — cắm USB vào máy, phần mềm sẽ tự nhận ngay.";
+
+/// Returns the calm Vietnamese empty-state message when zero USB drives are connected.
+pub fn format_empty_drive_status() -> &'static str {
+    EMPTY_DRIVE_VERDICT_VI
+}
+
+/// Keeps only non-system USB drives for UI selection so internal OS/SATA/NVMe drives
+/// never trigger false system-blocked alerts when no USB is connected.
+pub fn filter_usb_display_drives(
+    evaluated: Vec<(DriveInfo, DriveSafetyVerdict)>,
+) -> Vec<(DriveInfo, DriveSafetyVerdict)> {
+    evaluated
+        .into_iter()
+        .filter(|(drive, _)| {
+            drive.bus_type == BusType::Usb
+                && !drive.is_system_or_boot
+                && !drive.has_pagefile_or_hiber
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimpleProvisionDefaults {
@@ -1568,13 +1824,18 @@ mod tests {
     }
 
     #[test]
-    fn window_title_and_banner_reference_v331() {
-        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.3.1"));
+    fn window_title_and_banner_reference_v332() {
+        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.3.2"));
         assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Auto-Guard"));
         assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Kho Cách Ly"));
         assert_eq!(
             HEADER_TITLE_SIMPLE_VI,
-            "USB An Toàn v3.3 — Đơn giản, An toàn, 1 Chạm"
+            "USB An Toàn v3.3.2 — Đơn giản, An toàn, 1 Chạm"
+        );
+        assert_eq!(format_header_title_simple(), HEADER_TITLE_SIMPLE_VI);
+        assert_eq!(
+            HEADER_SUBTITLE_SIMPLE_VI,
+            "Cắm USB → Chọn ổ → Bấm 1 nút là xong  •  Tự quét an toàn khi cắm USB"
         );
         let title = format_window_title();
         assert_eq!(
@@ -2063,6 +2324,7 @@ mod tests {
                 ("combo_drive", layout.combo_drive),
                 ("btn_refresh", layout.btn_refresh),
                 ("chk_auto_guard", layout.chk_auto_guard),
+                ("chk_autostart", layout.chk_autostart),
                 ("lbl_auto_guard_hint", layout.lbl_auto_guard_hint),
                 ("lbl_verdict", layout.lbl_verdict),
                 ("btn_simple_clean", layout.btn_simple_clean),
@@ -2115,6 +2377,7 @@ mod tests {
                     ("chk_dry_run", layout.chk_dry_run),
                     ("security_banner", layout.security_banner),
                 ]);
+                assert_eq!(all_siblings.len() + groupboxes.len(), 47);
             }
 
             // 1. Groupboxes never overlap each other and stay inside client bounds below header.
@@ -2166,6 +2429,214 @@ mod tests {
             check_layout(&simple, false, dpi);
             check_layout(&advanced, true, dpi);
         }
+    }
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), n));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn windows_autostart_enable_status_disable_roundtrip_and_escaping() {
+        let appdata = unique_test_dir("usbat_gui_autostart_rt");
+        let gui_exe = Path::new(r"C:\Program Files\USB An Toan\100%Clean\USBAnToan_v3.exe");
+
+        let expected_path = windows_startup_cmd_path(&appdata);
+        assert!(expected_path.ends_with(
+            Path::new("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+                .join("USBAnToan_AutoGuard.cmd")
+        ));
+        assert!(!windows_autostart_status_in(&appdata));
+
+        let enabled = set_windows_autostart_in(&appdata, gui_exe, true)
+            .expect("enable windows autostart");
+        assert!(enabled);
+        assert!(windows_autostart_status_in(&appdata));
+        assert!(expected_path.is_file());
+
+        let content = fs::read_to_string(&expected_path).expect("read startup cmd");
+        assert_eq!(
+            content,
+            "@echo off\r\nchcp 65001 >nul\r\nstart \"\" \"C:\\Program Files\\USB An Toan\\100%%Clean\\USBAnToan_v3.exe\" --watch-bg\r\n"
+        );
+
+        let disabled = set_windows_autostart_in(&appdata, gui_exe, false)
+            .expect("disable windows autostart");
+        assert!(!disabled);
+        assert!(!windows_autostart_status_in(&appdata));
+        assert!(!expected_path.exists());
+
+        // Idempotent second disable succeeds calmly.
+        assert!(!set_windows_autostart_in(&appdata, gui_exe, false)
+            .expect("idempotent disable"));
+
+        let _ = fs::remove_dir_all(&appdata);
+    }
+
+    #[test]
+    fn windows_autostart_rejects_control_chars_quotes_and_empty_exe() {
+        for bad in [
+            Path::new(""),
+            Path::new("   "),
+            Path::new("C:\\bad\0\\USBAnToan_v3.exe"),
+            Path::new("C:\\bad\r\\USBAnToan_v3.exe"),
+            Path::new("C:\\bad\n\\USBAnToan_v3.exe"),
+            Path::new("C:\\bad\\USBAnToan_v3.exe\n"),
+            Path::new("C:\\bad\t\\USBAnToan_v3.exe"),
+            Path::new("C:\\bad\"quote\\USBAnToan_v3.exe"),
+        ] {
+            assert!(
+                render_windows_autostart_cmd(bad).is_err(),
+                "Expected error for path {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_autostart_refuses_symlink_target_and_symlink_parent() {
+        use std::os::unix::fs::symlink;
+
+        let appdata = unique_test_dir("usbat_gui_autostart_sym");
+        let target_cmd = windows_startup_cmd_path(&appdata);
+        let parent = target_cmd.parent().expect("startup parent");
+        fs::create_dir_all(parent).expect("create startup dir");
+
+        let decoy = appdata.join("decoy.txt");
+        fs::write(&decoy, b"untouched").expect("write decoy");
+        symlink(&decoy, &target_cmd).expect("create symlink target");
+
+        assert!(!windows_autostart_status_in(&appdata));
+        let err_enable = set_windows_autostart_in(
+            &appdata,
+            Path::new(r"C:\USBAnToan\USBAnToan_v3.exe"),
+            true,
+        )
+        .expect_err("must refuse symlink target on enable");
+        assert!(err_enable.contains("symlink"));
+        assert_eq!(fs::read_to_string(&decoy).unwrap(), "untouched");
+
+        let err_disable = set_windows_autostart_in(
+            &appdata,
+            Path::new(r"C:\USBAnToan\USBAnToan_v3.exe"),
+            false,
+        )
+        .expect_err("must refuse symlink target on disable");
+        assert!(err_disable.contains("symlink"));
+        assert_eq!(fs::read_to_string(&decoy).unwrap(), "untouched");
+
+        // Also refuse a symlinked Startup parent directory.
+        let appdata2 = unique_test_dir("usbat_gui_autostart_sym_dir");
+        let cmd2 = windows_startup_cmd_path(&appdata2);
+        let startup_dir = cmd2.parent().expect("startup parent");
+        fs::create_dir_all(startup_dir.parent().expect("programs dir")).expect("create Programs");
+        let decoy_dir = appdata2.join("decoy_dir");
+        fs::create_dir_all(&decoy_dir).expect("create decoy dir");
+        symlink(&decoy_dir, startup_dir).expect("create symlinked Startup");
+
+        assert!(!windows_autostart_status_in(&appdata2));
+        assert!(set_windows_autostart_in(
+            &appdata2,
+            Path::new(r"C:\USBAnToan\USBAnToan_v3.exe"),
+            true,
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&appdata);
+        let _ = fs::remove_dir_all(&appdata2);
+    }
+
+    #[test]
+    fn empty_drive_state_and_usb_filter_handle_zero_and_non_usb_drives_calmly() {
+        assert_eq!(
+            format_empty_drive_status(),
+            "Chưa thấy USB nào — cắm USB vào máy, phần mềm sẽ tự nhận ngay."
+        );
+
+        let mut sys_c = sample_drive();
+        sys_c.drive_letter = 'C';
+        sys_c.bus_type = BusType::Nvme;
+        sys_c.is_system_or_boot = true;
+
+        let mut sata_d = sample_drive();
+        sata_d.drive_letter = 'D';
+        sata_d.bus_type = BusType::Sata;
+
+        let usb_e = sample_drive();
+
+        let only_internal = filter_usb_display_drives(vec![
+            (
+                sys_c.clone(),
+                DriveSafetyVerdict::Blocked {
+                    reasons: vec!["System".into()],
+                },
+            ),
+            (
+                sata_d.clone(),
+                DriveSafetyVerdict::Blocked {
+                    reasons: vec!["SATA".into()],
+                },
+            ),
+        ]);
+        assert!(only_internal.is_empty());
+
+        let with_usb = filter_usb_display_drives(vec![
+            (
+                sys_c,
+                DriveSafetyVerdict::Blocked {
+                    reasons: vec!["System".into()],
+                },
+            ),
+            (sata_d, DriveSafetyVerdict::Blocked { reasons: vec!["SATA".into()] }),
+            (usb_e, DriveSafetyVerdict::Allowed { warnings: vec![] }),
+        ]);
+        assert_eq!(with_usb.len(), 1);
+        assert_eq!(with_usb[0].0.drive_letter, 'E');
+    }
+
+    #[test]
+    fn quarantine_picker_row_and_confirm_prompt_format_cleanly() {
+        let item = QuarantinedItem {
+            quarantine_name: "20261205_113000_bbb_BaoCao\nMoi.pdf.quarantined".to_string(),
+            suggested_restore_name: "BaoCao\rMoi.pdf".to_string(),
+            size_bytes: 1_572_864,
+            sha256: "cd".repeat(32),
+            modified_utc: "2026-12-05T11:30:00Z".to_string(),
+        };
+
+        let row = format_quarantine_picker_row(&item);
+        assert!(!row.contains('\n'));
+        assert!(!row.contains('\r'));
+        assert!(row.contains("BaoCao Moi.pdf"));
+        assert!(row.contains("1.5 MiB"));
+        assert!(row.contains("2026-12-05T11:30:00Z"));
+        assert!(row.contains("20261205_113000_bbb_BaoCao Moi.pdf.quarantined"));
+
+        let fallback_item = QuarantinedItem {
+            quarantine_name: "20261205_120000_ccc_Doc.docx.quarantined".to_string(),
+            suggested_restore_name: "   ".to_string(),
+            size_bytes: 4096,
+            sha256: String::new(),
+            modified_utc: String::new(),
+        };
+        let fallback_row = format_quarantine_picker_row(&fallback_item);
+        assert!(fallback_row.contains("20261205_120000_ccc_Doc.docx.quarantined"));
+        assert!(fallback_row.contains("4.0 KiB"));
+        assert!(fallback_row.contains("N/A"));
+
+        let confirm = format_quarantine_selected_confirm_prompt("E:\\", &fallback_item);
+        assert!(confirm.contains("E:\\"));
+        assert!(confirm.contains("20261205_120000_ccc_Doc.docx.quarantined"));
+        assert!(confirm.contains("4.0 KiB"));
+        assert!(confirm.contains("không ghi đè"));
     }
 }
 

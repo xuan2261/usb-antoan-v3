@@ -35,9 +35,9 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, BCM_SETSHIELD, BST_CHECKED, EM_REPLACESEL, EM_SETLIMITTEXT, EM_SETSEL,
-    ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, PBM_SETPOS, PBM_SETRANGE32,
-    PBM_SETSTATE, PBST_ERROR, PBST_NORMAL, PROGRESS_CLASSW,
+    InitCommonControlsEx, BCM_SETSHIELD, BST_CHECKED, BST_UNCHECKED, EM_REPLACESEL,
+    EM_SETLIMITTEXT, EM_SETSEL, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    PBM_SETPOS, PBM_SETRANGE32, PBM_SETSTATE, PBST_ERROR, PBST_NORMAL, PROGRESS_CLASSW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -60,6 +60,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_VOLUME, DC_HASDEFID, DEV_BROADCAST_HDR,
     DEV_BROADCAST_VOLUME, DM_GETDEFID, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
     ES_UPPERCASE, GWLP_USERDATA, HICON, HMENU, IDCANCEL, IDC_ARROW, IDOK, IDYES, IMAGE_ICON,
+    LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL,
     LR_DEFAULTSIZE, LR_SHARED, MB_DEFBUTTON1, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION,
     MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
     SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
@@ -91,20 +92,21 @@ use usbat_core::TOOL_VERSION;
 
 use crate::formatters::{
     compute_main_layout, default_simple_provision_defaults, detect_newly_arrived_drives,
-    detect_newly_mounted_usbs, format_auto_guard_arrival_log, format_auto_guard_notification,
-    format_clean_report_text, format_confirmation_summary, format_core_error_dialog,
-    format_drive_dropdown_item, format_drive_verdict_banner, format_oneclick_clean_simple,
-    format_oneclick_protect_simple, format_oneclick_safe_copy_simple,
-    format_provision_result_simple, format_provision_result_text, format_quarantine_error_text,
-    format_quarantine_list_text, format_quarantine_restore_prompt, format_restore_report_text,
-    format_safe_copy_report_text, format_scan_report_text, format_seal_report_text,
-    format_simple_drive_status, format_simple_error_dialog, format_verify_report_text,
-    format_watch_bg_balloon, format_window_title, parse_typed_drive_letter,
-    resolve_optional_hex_key, resolve_personal_verifying_key, scale_dip,
-    select_most_recent_quarantined_item, stage_name_vi, DipRect, COMBO_DRIVE_DROP_H,
-    COMBO_FORMAT_DROP_H, COMBO_PROFILE_DROP_H, HEADER_BANNER_H, HEADER_SUBTITLE_ADVANCED_VI,
-    HEADER_SUBTITLE_SIMPLE_VI, HEADER_TITLE_SIMPLE_VI, HEADER_TRIM_H, SECURITY_BOUNDARY_BANNER_VI,
-    SIMPLE_CLIENT_H, SIMPLE_CLIENT_W,
+    detect_newly_mounted_usbs, filter_usb_display_drives, format_auto_guard_arrival_log,
+    format_auto_guard_notification, format_clean_report_text, format_confirmation_summary,
+    format_core_error_dialog, format_drive_dropdown_item, format_drive_verdict_banner,
+    format_empty_drive_status, format_oneclick_clean_simple, format_oneclick_protect_simple,
+    format_oneclick_safe_copy_simple, format_provision_result_simple,
+    format_provision_result_text, format_quarantine_error_text, format_quarantine_list_text,
+    format_quarantine_picker_row, format_quarantine_selected_confirm_prompt,
+    format_restore_report_text, format_safe_copy_report_text, format_scan_report_text,
+    format_seal_report_text, format_simple_drive_status, format_simple_error_dialog,
+    format_verify_report_text, format_watch_bg_balloon, format_window_title,
+    parse_typed_drive_letter, resolve_optional_hex_key, resolve_personal_verifying_key, scale_dip,
+    set_windows_autostart_in, stage_name_vi, windows_appdata_dir, windows_autostart_status_in,
+    DipRect, COMBO_DRIVE_DROP_H, COMBO_FORMAT_DROP_H, COMBO_PROFILE_DROP_H, HEADER_BANNER_H,
+    HEADER_SUBTITLE_ADVANCED_VI, HEADER_SUBTITLE_SIMPLE_VI, HEADER_TITLE_SIMPLE_VI, HEADER_TRIM_H,
+    SECURITY_BOUNDARY_BANNER_VI, SIMPLE_CLIENT_H, SIMPLE_CLIENT_W,
 };
 
 // Single parameterless wake-up signal paired with Arc<Mutex<VecDeque<UiEvent>>>.
@@ -121,6 +123,7 @@ const ID_COMBO_DRIVE: u16 = 1001;
 const ID_BTN_REFRESH: u16 = 1002;
 const ID_CHK_AUTO_GUARD: u16 = 1003;
 const ID_LBL_VERDICT: u16 = 1004;
+const ID_CHK_AUTOSTART: u16 = 1006;
 
 const ID_BTN_SIMPLE_CLEAN: u16 = 1401;
 const ID_BTN_SIMPLE_PROTECT: u16 = 1402;
@@ -154,14 +157,16 @@ const ID_BTN_PROVISION_ADV: u16 = 1201;
 const ID_BTN_VERIFY: u16 = 1202;
 const ID_BTN_CLEAR_LOG: u16 = 1203;
 
-// Confirmation modal dialog control identifiers (`IDOK` = 1, `IDCANCEL` = 2 so Enter/Esc work natively).
+// Modal dialog control identifiers (`IDOK` = 1, `IDCANCEL` = 2 so Enter/Esc work natively).
 const ID_DLG_INPUT: u16 = 2001;
+const ID_QDLG_LIST: u16 = 2101;
 const ID_DLG_OK: u16 = IDOK as u16;
 const ID_DLG_CANCEL: u16 = IDCANCEL as u16;
 
 // Window class names, styles, and single-instance named mutexes.
 const MAIN_WND_CLASS: &str = "USBAnToan_MainWnd_v3";
 const CONFIRM_DLG_CLASS: &str = "USBAnToan_ConfirmDlg_v3";
+const QUARANTINE_DLG_CLASS: &str = "USBAnToan_QuarantineDlg_v3";
 const WATCH_BG_WND_CLASS: &str = "USBAnToan_WatchBg_v3";
 const SINGLE_INSTANCE_MUTEX: &str = "Global\\USBAnToan_v3_GUI";
 const WATCH_BG_MUTEX: &str = "Local\\USBAnToan_v3_WatchBg";
@@ -286,6 +291,7 @@ struct AppState {
     combo_drive: HWND,
     btn_refresh: HWND,
     chk_auto_guard: HWND,
+    chk_autostart: HWND,
     lbl_auto_guard_hint: HWND,
     lbl_verdict: HWND,
 
@@ -732,6 +738,7 @@ pub fn run(elevated_format_drive: Option<char>) {
 
         let class_name = to_wide(MAIN_WND_CLASS);
         let confirm_class_name = to_wide(CONFIRM_DLG_CLASS);
+        let quarantine_class_name = to_wide(QUARANTINE_DLG_CLASS);
 
         // Enforce single GUI instance via Global named mutex (SC-11) to prevent concurrent USB mutation.
         let single_instance = match acquire_single_instance_mutex(elevated_format_drive.is_some()) {
@@ -797,7 +804,7 @@ pub fn run(elevated_format_drive: Option<char>) {
             return;
         }
 
-        // Register confirmation modal window class ONCE sharing wnd_brush_bg (never deleted per dialog).
+        // Register confirmation & quarantine modal window classes ONCE sharing wnd_brush_bg (never deleted per dialog).
         let dlg_wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -812,7 +819,32 @@ pub fn run(elevated_format_drive: Option<char>) {
             lpszClassName: confirm_class_name.as_ptr(),
             hIconSm: app_icon,
         };
-        let _ = RegisterClassExW(&dlg_wc);
+        if RegisterClassExW(&dlg_wc) == 0 {
+            let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+            DeleteObject(wnd_brush_bg);
+            return;
+        }
+
+        let q_dlg_wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(quarantine_dlg_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: app_icon,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: wnd_brush_bg,
+            lpszMenuName: null(),
+            lpszClassName: quarantine_class_name.as_ptr(),
+            hIconSm: app_icon,
+        };
+        if RegisterClassExW(&q_dlg_wc) == 0 {
+            let _ = UnregisterClassW(confirm_class_name.as_ptr(), hinstance);
+            let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+            DeleteObject(wnd_brush_bg);
+            return;
+        }
 
         let elevated = is_current_process_elevated();
         let init_params = Box::into_raw(Box::new(InitWindowParams {
@@ -849,6 +881,7 @@ pub fn run(elevated_format_drive: Option<char>) {
 
         if hwnd.is_null() {
             let _ = Box::from_raw(init_params);
+            let _ = UnregisterClassW(quarantine_class_name.as_ptr(), hinstance);
             let _ = UnregisterClassW(confirm_class_name.as_ptr(), hinstance);
             let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
             DeleteObject(wnd_brush_bg);
@@ -905,6 +938,7 @@ pub fn run(elevated_format_drive: Option<char>) {
             }
         }
 
+        let _ = UnregisterClassW(quarantine_class_name.as_ptr(), hinstance);
         let _ = UnregisterClassW(confirm_class_name.as_ptr(), hinstance);
         let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
         DeleteObject(wnd_brush_bg);
@@ -1248,10 +1282,37 @@ unsafe fn init_main_window(hwnd: HWND, init: InitWindowParams) {
     );
     SendMessageW(chk_auto_guard, BM_SETCHECK, BST_CHECKED as WPARAM, 0);
 
+    let chk_autostart = make_control(
+        0,
+        "BUTTON",
+        "Tự chạy nền khi bật Windows",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        layout.chk_autostart,
+        None,
+        hwnd,
+        ID_CHK_AUTOSTART,
+        hinstance,
+        dpi,
+        font_bold,
+    );
+    let autostart_enabled = windows_appdata_dir()
+        .map(|dir| windows_autostart_status_in(&dir))
+        .unwrap_or(false);
+    SendMessageW(
+        chk_autostart,
+        BM_SETCHECK,
+        if autostart_enabled {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        } as WPARAM,
+        0,
+    );
+
     let lbl_auto_guard_hint = make_control(
         0,
         "STATIC",
-        "Chỉ đọc an toàn khi cắm USB mới (cảnh báo ngay nếu có virus).",
+        "Chỉ đọc USB",
         WS_CHILD | WS_VISIBLE,
         layout.lbl_auto_guard_hint,
         None,
@@ -1889,6 +1950,7 @@ unsafe fn init_main_window(hwnd: HWND, init: InitWindowParams) {
         combo_drive,
         btn_refresh,
         chk_auto_guard,
+        chk_autostart,
         lbl_auto_guard_hint,
         lbl_verdict,
         grp_actions,
@@ -2017,6 +2079,7 @@ unsafe fn rebuild_fonts(hwnd: HWND) {
         let bold_ctrls = [
             s.grp_usb,
             s.chk_auto_guard,
+            s.chk_autostart,
             s.lbl_verdict,
             s.grp_actions,
             s.btn_simple_clean,
@@ -2101,6 +2164,7 @@ unsafe fn apply_layout(hwnd: HWND) {
             (s.combo_drive, layout.combo_drive, Some(COMBO_DRIVE_DROP_H)),
             (s.btn_refresh, layout.btn_refresh, None),
             (s.chk_auto_guard, layout.chk_auto_guard, None),
+            (s.chk_autostart, layout.chk_autostart, None),
             (s.lbl_auto_guard_hint, layout.lbl_auto_guard_hint, None),
             (s.lbl_verdict, layout.lbl_verdict, None),
             (s.grp_actions, layout.grp_actions, None),
@@ -2223,6 +2287,7 @@ unsafe fn set_controls_busy(hwnd: HWND, busy: bool) {
                 s.combo_drive,
                 s.btn_refresh,
                 s.chk_auto_guard,
+                s.chk_autostart,
                 s.btn_toggle_advanced,
                 s.btn_simple_clean,
                 s.btn_simple_protect,
@@ -2323,12 +2388,13 @@ unsafe fn refresh_drives(hwnd: HWND, preferred_drive_letter: Option<char>) -> Ve
         Ok(list) => {
             let evaluated = filter_safe_drives(&list, &policy);
             newly_arrived = detect_newly_arrived_drives(&prev_known, &evaluated);
+            let usb_drives = filter_usb_display_drives(evaluated);
 
             let mut restore_idx: Option<usize> = None;
             let mut first_allowed_idx: Option<usize> = None;
-            let mut labels = Vec::with_capacity(evaluated.len());
+            let mut labels = Vec::with_capacity(usb_drives.len());
 
-            for (i, (drive, verdict)) in evaluated.iter().enumerate() {
+            for (i, (drive, verdict)) in usb_drives.iter().enumerate() {
                 labels.push(format_drive_dropdown_item(drive, verdict));
                 if Some(drive.drive_letter.to_ascii_uppercase()) == prev_letter {
                     restore_idx = Some(i);
@@ -2340,40 +2406,58 @@ unsafe fn refresh_drives(hwnd: HWND, preferred_drive_letter: Option<char>) -> Ve
                 }
             }
 
-            for label in &labels {
-                combo_add(combo_drive, label);
-            }
-
-            let count = evaluated.len();
+            let count = usb_drives.len();
+            let has_drive = count > 0;
             let _ = with_state_mut(hwnd, |s| {
-                s.known_drive_letters = evaluated
+                s.known_drive_letters = usb_drives
                     .iter()
                     .map(|(d, _)| d.drive_letter.to_ascii_uppercase())
                     .collect();
-                s.drives = evaluated;
+                s.drives = usb_drives;
             });
 
-            if count > 0 {
+            if has_drive {
+                for label in &labels {
+                    combo_add(combo_drive, label);
+                }
                 let pick = restore_idx.or(first_allowed_idx).unwrap_or(0);
                 SendMessageW(combo_drive, CB_SETCURSEL, pick as WPARAM, 0);
-                append_log(hwnd, &format!("Đã tìm thấy {count} ổ đĩa khả dụng."));
+                append_log(hwnd, &format!("Đã tìm thấy {count} ổ USB."));
             } else {
-                append_log(hwnd, "Chưa thấy ổ USB nào. Hãy cắm USB rồi bấm \"Làm mới\".");
+                combo_add(combo_drive, format_empty_drive_status());
+                SendMessageW(combo_drive, CB_SETCURSEL, 0, 0);
+                append_log(hwnd, format_empty_drive_status());
             }
+            update_selected_drive_status(hwnd);
         }
         Err(err) => {
             append_log(hwnd, &format!("[LỖI] Không thể đọc danh sách ổ USB: {err}"));
-            let lbl_verdict = with_state_mut(hwnd, |s| {
+            let err_ui = with_state_mut(hwnd, |s| {
                 s.verdict_tone = VerdictTone::Blocked;
-                s.lbl_verdict
+                (
+                    s.lbl_verdict,
+                    [
+                        s.combo_drive,
+                        s.btn_simple_clean,
+                        s.btn_simple_protect,
+                        s.btn_simple_safecopy,
+                        s.btn_simple_format,
+                        s.btn_provision_adv,
+                        s.btn_personal_quarantine,
+                        s.btn_verify,
+                    ],
+                )
             });
-            if let Some(lbl) = lbl_verdict {
+            if let Some((lbl, disable_all)) = err_ui {
                 set_text(lbl, &format!("Không đọc được danh sách ổ USB: {err}"));
+                for h in disable_all {
+                    EnableWindow(h, FALSE);
+                }
+                InvalidateRect(lbl, null(), TRUE);
             }
         }
     }
 
-    update_selected_drive_status(hwnd);
     InvalidateRect(hwnd, null(), FALSE);
     newly_arrived
 }
@@ -2387,10 +2471,12 @@ unsafe fn update_selected_drive_status(hwnd: HWND) {
     enum VerdictUpdate {
         NoSelection {
             lbl_verdict: HWND,
-            disable_all: [HWND; 7],
+            disable_all: [HWND; 8],
         },
         Selected {
             lbl_verdict: HWND,
+            combo_drive: HWND,
+            combo_en: i32,
             text: String,
             format_en: i32,
             personal_en: i32,
@@ -2402,11 +2488,13 @@ unsafe fn update_selected_drive_status(hwnd: HWND) {
     }
 
     let action = with_state_mut(hwnd, |s| {
-        let Some(idx) = idx_opt else {
+        let idx = if s.drives.is_empty() { None } else { idx_opt };
+        let Some(idx) = idx else {
             s.verdict_tone = VerdictTone::Neutral;
             return Some(VerdictUpdate::NoSelection {
                 lbl_verdict: s.lbl_verdict,
                 disable_all: [
+                    s.combo_drive,
                     s.btn_simple_clean,
                     s.btn_simple_protect,
                     s.btn_simple_safecopy,
@@ -2446,6 +2534,8 @@ unsafe fn update_selected_drive_status(hwnd: HWND) {
 
         Some(VerdictUpdate::Selected {
             lbl_verdict: s.lbl_verdict,
+            combo_drive: s.combo_drive,
+            combo_en: if s.busy { FALSE } else { TRUE },
             text,
             format_en: if format_allowed { TRUE } else { FALSE },
             personal_en: if allow_personal { TRUE } else { FALSE },
@@ -2467,10 +2557,7 @@ unsafe fn update_selected_drive_status(hwnd: HWND) {
             lbl_verdict,
             disable_all,
         }) => {
-            set_text(
-                lbl_verdict,
-                "Chưa có ổ USB — Hãy cắm USB vào máy rồi bấm \"Làm mới\".",
-            );
+            set_text(lbl_verdict, format_empty_drive_status());
             for h in disable_all {
                 EnableWindow(h, FALSE);
             }
@@ -2478,6 +2565,8 @@ unsafe fn update_selected_drive_status(hwnd: HWND) {
         }
         Some(VerdictUpdate::Selected {
             lbl_verdict,
+            combo_drive,
+            combo_en,
             text,
             format_en,
             personal_en,
@@ -2487,6 +2576,7 @@ unsafe fn update_selected_drive_status(hwnd: HWND) {
             btn_verify,
         }) => {
             set_text(lbl_verdict, &text);
+            EnableWindow(combo_drive, combo_en);
             for h in format_ctrls {
                 EnableWindow(h, format_en);
             }
@@ -2604,7 +2694,9 @@ fn selected_format_mode(hwnd: HWND) -> FormatMode {
 
 unsafe fn selected_personal_usb(hwnd: HWND) -> Option<DriveInfo> {
     let combo_drive = with_state(hwnd, |s| s.combo_drive)?;
-    let Some(idx) = combo_index(combo_drive) else {
+    let drive_opt = combo_index(combo_drive)
+        .and_then(|idx| with_state(hwnd, |s| s.drives.get(idx).map(|(d, _)| d.clone())).flatten());
+    let Some(drive) = drive_opt else {
         run_modal_op(hwnd, || {
             show_msg(
                 hwnd,
@@ -2615,8 +2707,6 @@ unsafe fn selected_personal_usb(hwnd: HWND) -> Option<DriveInfo> {
         });
         return None;
     };
-
-    let drive = with_state(hwnd, |s| s.drives.get(idx).map(|(d, _)| d.clone())).flatten()?;
     if drive.is_system_or_boot || drive.has_pagefile_or_hiber {
         run_modal_op(hwnd, || {
             show_msg(
@@ -2927,7 +3017,9 @@ unsafe fn start_provision_flow(hwnd: HWND, simple_mode: bool) {
         return;
     }
 
-    let Some(idx) = combo_index(combo_drive) else {
+    let drive_opt = combo_index(combo_drive)
+        .and_then(|idx| with_state(hwnd, |s| s.drives.get(idx).cloned()).flatten());
+    let Some((drive, verdict)) = drive_opt else {
         run_modal_op(hwnd, || {
             show_msg(
                 hwnd,
@@ -2936,10 +3028,6 @@ unsafe fn start_provision_flow(hwnd: HWND, simple_mode: bool) {
                 MB_OK | MB_ICONWARNING,
             );
         });
-        return;
-    };
-
-    let Some((drive, verdict)) = with_state(hwnd, |s| s.drives.get(idx).cloned()).flatten() else {
         return;
     };
     if let DriveSafetyVerdict::Blocked { reasons } = &verdict {
@@ -3213,7 +3301,9 @@ unsafe fn start_verify_flow(hwnd: HWND) {
         return;
     }
 
-    let Some(idx) = combo_index(combo_drive) else {
+    let drive_opt = combo_index(combo_drive)
+        .and_then(|idx| with_state(hwnd, |s| s.drives.get(idx).map(|(d, _)| d.clone())).flatten());
+    let Some(drive) = drive_opt else {
         run_modal_op(hwnd, || {
             show_msg(
                 hwnd,
@@ -3222,11 +3312,6 @@ unsafe fn start_verify_flow(hwnd: HWND) {
                 MB_OK | MB_ICONWARNING,
             );
         });
-        return;
-    };
-
-    let Some(drive) = with_state(hwnd, |s| s.drives.get(idx).map(|(d, _)| d.clone())).flatten()
-    else {
         return;
     };
     let key_input = get_text(edit_verify_key);
@@ -3744,6 +3829,339 @@ unsafe extern "system" fn confirm_dlg_proc(
 }
 
 // ============================================================================
+// Selectable Win32 Quarantine Picker Modal Dialog (`QUARANTINE_DLG_CLASS`)
+// ============================================================================
+
+struct QuarantineDialogState {
+    selected_index: Option<usize>,
+    item_count: usize,
+    closed: bool,
+    dpi: u32,
+    font_bold: HFONT,
+    brush_bg: HBRUSH,
+    brush_navy: HBRUSH,
+    brush_gold: HBRUSH,
+    listbox: HWND,
+    lbl_note: HWND,
+}
+
+unsafe fn show_quarantine_picker_dialog(
+    parent: HWND,
+    mount_path: &str,
+    items: &[QuarantinedItem],
+) -> Option<QuarantinedItem> {
+    if items.is_empty() {
+        return None;
+    }
+
+    let (hinstance, dpi, font_bold, font_ui, font_subtitle, brush_bg, brush_navy, brush_gold) =
+        with_state(parent, |s| {
+            (
+                s.hinstance,
+                s.dpi,
+                s.font_bold,
+                s.font_ui,
+                s.font_subtitle,
+                s.brush_bg,
+                s.brush_navy,
+                s.brush_gold,
+            )
+        })?;
+
+    run_modal_op(parent, || {
+        let class_name = to_wide(QUARANTINE_DLG_CLASS);
+        let dlg_style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        let mut dlg_rc = RECT {
+            left: 0,
+            top: 0,
+            right: scale(640, dpi),
+            bottom: scale(344, dpi),
+        };
+        AdjustWindowRectExForDpi(&mut dlg_rc, dlg_style, FALSE, WS_EX_DLGMODALFRAME, dpi);
+        let dlg_w = dlg_rc.right - dlg_rc.left;
+        let dlg_h = dlg_rc.bottom - dlg_rc.top;
+
+        let mut parent_rc: RECT = zeroed();
+        GetWindowRect(parent, &mut parent_rc);
+        let work = get_monitor_work_area(parent);
+        let raw_x = parent_rc.left + ((parent_rc.right - parent_rc.left) - dlg_w) / 2;
+        let raw_y = parent_rc.top + ((parent_rc.bottom - parent_rc.top) - dlg_h) / 2;
+        let (x, y) = clamp_to_work_area(raw_x, raw_y, dlg_w, dlg_h, work);
+
+        let title_w = to_wide(&format!(
+            "USB An Toàn v{TOOL_VERSION} — Kho Cách Ly ({mount_path})"
+        ));
+        let dlg_hwnd = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            class_name.as_ptr(),
+            title_w.as_ptr(),
+            dlg_style,
+            x,
+            y,
+            dlg_w,
+            dlg_h,
+            parent,
+            null_mut(),
+            hinstance,
+            null(),
+        );
+        if dlg_hwnd.is_null() {
+            return None;
+        }
+
+        make_control(
+            0,
+            "STATIC",
+            &format!(
+                "USB {mount_path} — Tìm thấy {} tệp trong Kho Cách Ly (nhấp đúp hoặc chọn rồi bấm Khôi phục):",
+                items.len()
+            ),
+            WS_CHILD | WS_VISIBLE,
+            DipRect::new(18, 56, 604, 20),
+            None,
+            dlg_hwnd,
+            0,
+            hinstance,
+            dpi,
+            font_bold,
+        );
+
+        let listbox = make_control(
+            WS_EX_CLIENTEDGE,
+            "LISTBOX",
+            "",
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | WS_VSCROLL
+                | WS_BORDER
+                | (LBS_NOTIFY as u32)
+                | (LBS_NOINTEGRALHEIGHT as u32),
+            DipRect::new(18, 80, 604, 176),
+            None,
+            dlg_hwnd,
+            ID_QDLG_LIST,
+            hinstance,
+            dpi,
+            font_ui,
+        );
+
+        for item in items {
+            let row = format_quarantine_picker_row(item);
+            let row_w = to_wide(&row);
+            SendMessageW(listbox, LB_ADDSTRING, 0, row_w.as_ptr() as LPARAM);
+        }
+        SendMessageW(listbox, LB_SETCURSEL, 0, 0);
+
+        let lbl_note = make_control(
+            0,
+            "STATIC",
+            "Lưu ý an toàn: Chỉ khôi phục tệp nếu bạn chắc chắn đây là tệp sạch bị cách ly nhầm.",
+            WS_CHILD | WS_VISIBLE,
+            DipRect::new(18, 264, 604, 20),
+            None,
+            dlg_hwnd,
+            0,
+            hinstance,
+            dpi,
+            font_subtitle,
+        );
+
+        make_control(
+            0,
+            "BUTTON",
+            "Khôi phục mục đã chọn",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            DipRect::new(294, 294, 214, 34),
+            None,
+            dlg_hwnd,
+            ID_DLG_OK,
+            hinstance,
+            dpi,
+            font_bold,
+        );
+
+        make_control(
+            0,
+            "BUTTON",
+            "Đóng",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            DipRect::new(518, 294, 104, 34),
+            None,
+            dlg_hwnd,
+            ID_DLG_CANCEL,
+            hinstance,
+            dpi,
+            font_ui,
+        );
+
+        let mut dlg_state = QuarantineDialogState {
+            selected_index: None,
+            item_count: items.len(),
+            closed: false,
+            dpi,
+            font_bold,
+            brush_bg,
+            brush_navy,
+            brush_gold,
+            listbox,
+            lbl_note,
+        };
+
+        SetWindowLongPtrW(
+            dlg_hwnd,
+            GWLP_USERDATA,
+            &mut dlg_state as *mut QuarantineDialogState as isize,
+        );
+
+        EnableWindow(parent, FALSE);
+        ShowWindow(dlg_hwnd, SW_SHOW);
+        UpdateWindow(dlg_hwnd);
+        SetFocus(listbox);
+
+        let mut msg: MSG = zeroed();
+        while !dlg_state.closed && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(dlg_hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        if IsWindow(dlg_hwnd) != 0 {
+            DestroyWindow(dlg_hwnd);
+        }
+        EnableWindow(parent, TRUE);
+        SetFocus(parent);
+
+        dlg_state.selected_index.and_then(|idx| items.get(idx).cloned())
+    })
+}
+
+unsafe extern "system" fn quarantine_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut QuarantineDialogState;
+
+    match msg {
+        DM_GETDEFID => ((DC_HASDEFID as LRESULT) << 16) | (ID_DLG_OK as LRESULT),
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !ptr.is_null() {
+                let (dpi, brush_navy, brush_gold, font_bold) = {
+                    let st = &*ptr;
+                    (st.dpi, st.brush_navy, st.brush_gold, st.font_bold)
+                };
+                let mut client: RECT = zeroed();
+                GetClientRect(hwnd, &mut client);
+                let header_rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: client.right,
+                    bottom: scale(44, dpi),
+                };
+                FillRect(hdc, &header_rc, brush_navy);
+
+                let trim_rc = RECT {
+                    left: 0,
+                    top: scale(44, dpi),
+                    right: client.right,
+                    bottom: scale(47, dpi),
+                };
+                FillRect(hdc, &trim_rc, brush_gold);
+
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, CLR_WHITE);
+                let prev_font = SelectObject(hdc, font_bold);
+                let mut text_rc = RECT {
+                    left: scale(18, dpi),
+                    top: scale(8, dpi),
+                    right: client.right - scale(18, dpi),
+                    bottom: scale(36, dpi),
+                };
+                let title = to_wide("KHO CÁCH LY (.usbat_quarantine) — CHỌN TỆP CẦN KHÔI PHỤC");
+                DrawTextW(
+                    hdc,
+                    title.as_ptr(),
+                    -1,
+                    &mut text_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                if !prev_font.is_null() {
+                    SelectObject(hdc, prev_font);
+                }
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_CTLCOLORSTATIC => {
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let ctrl = lparam as HWND;
+                let hdc = wparam as HDC;
+                SetBkMode(hdc, OPAQUE as i32);
+                SetBkColor(hdc, CLR_BG_MAIN);
+                SetTextColor(
+                    hdc,
+                    if ctrl == st.lbl_note {
+                        CLR_TEXT_MUTED
+                    } else {
+                        CLR_TEXT_PRIMARY
+                    },
+                );
+                return st.brush_bg as LRESULT;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND => {
+            if !ptr.is_null() {
+                let id = loword(wparam);
+                let code = hiword(wparam) as u32;
+                let (listbox, item_count) = {
+                    let st = &*ptr;
+                    (st.listbox, st.item_count)
+                };
+                if (id == ID_DLG_OK && code == BN_CLICKED)
+                    || (id == ID_QDLG_LIST && code == LBN_DBLCLK)
+                {
+                    let sel = SendMessageW(listbox, LB_GETCURSEL, 0, 0);
+                    if sel >= 0 && (sel as usize) < item_count {
+                        (*ptr).selected_index = Some(sel as usize);
+                        (*ptr).closed = true;
+                        DestroyWindow(hwnd);
+                    } else {
+                        SetFocus(listbox);
+                    }
+                    return 0;
+                } else if (id == ID_DLG_CANCEL && code == BN_CLICKED) || id == IDCANCEL as u16 {
+                    (*ptr).selected_index = None;
+                    (*ptr).closed = true;
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            if !ptr.is_null() {
+                (*ptr).selected_index = None;
+                (*ptr).closed = true;
+            }
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ============================================================================
 // Worker Event Drain Loop (`Arc<Mutex<VecDeque<UiEvent>>>` + `WM_APP_DRAIN`)
 // ============================================================================
 
@@ -4206,34 +4624,55 @@ unsafe fn dispatch_ui_event(hwnd: HWND, ev: UiEvent) {
                     let list_text = format_quarantine_list_text(&mount_str, &items);
                     append_log(hwnd, &list_text);
                     SendMessageW(progress_bar, PBM_SETSTATE, PBST_NORMAL as WPARAM, 0);
-                    if let Some(target) = select_most_recent_quarantined_item(&items).cloned() {
+                    if !items.is_empty() {
                         set_stage_status(
                             hwnd,
                             &format!(
-                                "KHO CÁCH LY — Có {} tệp trên {} (gần nhất: {}).",
-                                items.len(),
-                                mount_str,
-                                target.suggested_restore_name
+                                "KHO CÁCH LY — Có {} tệp trên {mount_str}. Chọn tệp muốn khôi phục.",
+                                items.len()
                             ),
                             VerdictTone::Warning,
                         );
-                        let prompt =
-                            format_quarantine_restore_prompt(&mount_str, &items, &target);
-                        let confirm_restore = run_modal_op(hwnd, || {
-                            ask_yes_no(
+                        if let Some(target) =
+                            show_quarantine_picker_dialog(hwnd, &mount_str, &items)
+                        {
+                            let prompt =
+                                format_quarantine_selected_confirm_prompt(&mount_str, &target);
+                            let confirm_restore = run_modal_op(hwnd, || {
+                                ask_yes_no(
+                                    hwnd,
+                                    &format!(
+                                        "USB An Toàn v{TOOL_VERSION} — Xác nhận khôi phục tệp"
+                                    ),
+                                    &prompt,
+                                    MB_ICONWARNING | MB_DEFBUTTON2,
+                                )
+                            });
+                            if confirm_restore {
+                                start_personal_restore_flow(
+                                    hwnd,
+                                    mount_path,
+                                    target.quarantine_name,
+                                );
+                            } else {
+                                append_log(
+                                    hwnd,
+                                    &format!(
+                                        "Đã hủy khôi phục tệp '{}' từ Kho Cách Ly.",
+                                        target.quarantine_name
+                                    ),
+                                );
+                                set_stage_status(
+                                    hwnd,
+                                    "Đã hủy khôi phục — Tệp vẫn được giữ an toàn trong Kho Cách Ly.",
+                                    VerdictTone::Neutral,
+                                );
+                            }
+                        } else {
+                            set_stage_status(
                                 hwnd,
-                                &format!(
-                                    "USB An Toàn v{TOOL_VERSION} — Kho Cách Ly / Khôi phục tệp"
-                                ),
-                                &prompt,
-                                MB_ICONWARNING | MB_DEFBUTTON2,
-                            )
-                        });
-                        if confirm_restore {
-                            start_personal_restore_flow(
-                                hwnd,
-                                mount_path,
-                                target.quarantine_name,
+                                "Đã đóng Kho Cách Ly — Không khôi phục tệp nào.",
+                                VerdictTone::Neutral,
                             );
                         }
                     } else {
@@ -4702,6 +5141,77 @@ unsafe fn handle_command(hwnd: HWND, id: u16, notif: u32) {
             } else {
                 let _ = with_state_mut(hwnd, |s| s.pending_autoguard_queue.clear());
                 append_log(hwnd, "Đã TẮT chế độ tự quét khi cắm USB mới.");
+            }
+        }
+        ID_CHK_AUTOSTART if notif == BN_CLICKED => {
+            let Some((busy, chk_autostart)) =
+                with_state(hwnd, |s| (s.busy, s.chk_autostart))
+            else {
+                return;
+            };
+            if busy {
+                return;
+            }
+            let want = is_checked(chk_autostart);
+            let revert = if want { BST_UNCHECKED } else { BST_CHECKED } as WPARAM;
+
+            let Some(appdata) = windows_appdata_dir() else {
+                SendMessageW(chk_autostart, BM_SETCHECK, revert, 0);
+                let msg = "Không tìm thấy thư mục cấu hình cá nhân (%APPDATA%) để lưu tùy chọn tự chạy.";
+                append_log(hwnd, &format!("[LỖI TỰ CHẠY] {msg}"));
+                run_modal_op(hwnd, || {
+                    show_msg(
+                        hwnd,
+                        &format!("USB An Toàn v{TOOL_VERSION} — Tự chạy nền"),
+                        msg,
+                        MB_OK | MB_ICONWARNING,
+                    );
+                });
+                return;
+            };
+
+            let exe_path = match env::current_exe() {
+                Ok(p) => p,
+                Err(err) => {
+                    SendMessageW(chk_autostart, BM_SETCHECK, revert, 0);
+                    let msg = format!("Không thể xác định đường dẫn tệp chạy hiện tại: {err}");
+                    append_log(hwnd, &format!("[LỖI TỰ CHẠY] {msg}"));
+                    run_modal_op(hwnd, || {
+                        show_msg(
+                            hwnd,
+                            &format!("USB An Toàn v{TOOL_VERSION} — Tự chạy nền"),
+                            &msg,
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    });
+                    return;
+                }
+            };
+
+            match set_windows_autostart_in(&appdata, &exe_path, want) {
+                Ok(true) => {
+                    SendMessageW(chk_autostart, BM_SETCHECK, BST_CHECKED as WPARAM, 0);
+                    append_log(
+                        hwnd,
+                        "Đã BẬT tự chạy nền Auto-Guard khi bật Windows (lưu vào thư mục Startup cá nhân, không cần quyền Admin).",
+                    );
+                }
+                Ok(false) => {
+                    SendMessageW(chk_autostart, BM_SETCHECK, BST_UNCHECKED as WPARAM, 0);
+                    append_log(hwnd, "Đã TẮT tự chạy nền Auto-Guard khi bật Windows.");
+                }
+                Err(err) => {
+                    SendMessageW(chk_autostart, BM_SETCHECK, revert, 0);
+                    append_log(hwnd, &format!("[LỖI TỰ CHẠY] {err}"));
+                    run_modal_op(hwnd, || {
+                        show_msg(
+                            hwnd,
+                            &format!("USB An Toàn v{TOOL_VERSION} — Không thể cập nhật tự chạy"),
+                            &err,
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    });
+                }
             }
         }
         ID_BTN_SIMPLE_CLEAN if notif == BN_CLICKED => {
