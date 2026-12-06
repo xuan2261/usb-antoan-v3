@@ -2,7 +2,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Turnkey Gate G5 Windows Pilot Validation Script for USB An Toan v3.3.1 (VHDX, Physical USB, Deep Shield, Autostart & Local Web UI E2E).
+    Turnkey Gate G5 Windows Pilot Validation Script for USB An Toan v3.3.2 (VHDX, Physical USB, Deep Shield, Autostart & Local Web UI E2E).
 
 .DESCRIPTION
     Automates end-to-end Gate G5 release validation on a clean Windows 10 (1809+/LTSC) or Windows 11 x64
@@ -33,7 +33,7 @@
                 preserving canonical Root SDDL) and assert `usbat-cli.exe verify` returns exit code 3
                 (Tampered), then restore clean state.
       Step 8a : Verify audit log hash-chain via `usbat-cli.exe audit-verify --log ... --json` (exit 0).
-      Step 8b : Execute live v3.3.1 Deep Shield & Quarantine Restore E2E Test on an isolated temp sandbox dir:
+      Step 8b : Execute live v3.3.2 Deep Shield & Quarantine Restore E2E Test on an isolated temp sandbox dir:
                 `usbat-cli.exe seal` -> drop synthetic malicious `.lnk` calling `cmd.exe` + fake PE (`MZ`)
                 `.pdf` + `.url` UNC leak + `.zip` containing disguised `MZ` executable -> assert
                 `usbat-cli.exe scan` returns Infected/Tampered (exit 2/3) catching all threats -> assert
@@ -153,7 +153,7 @@ $ErrorActionPreference = 'Stop'
 # Constants & State Tracking
 # ==============================================================================
 $Script:ProductName    = 'USB An Toan v3.3'
-$Script:ProductVersion = '3.3.1'
+$Script:ProductVersion = '3.3.2'
 $Script:RepoRoot       = Split-Path $PSScriptRoot -Parent
 $Script:StartUtc       = (Get-Date).ToUniversalTime()
 $Script:Steps          = New-Object System.Collections.Generic.List[object]
@@ -694,7 +694,7 @@ try {
             }
 
             if ($accessDeniedLocked) {
-                # Fallback if older locked ACL denies directory listing; v3.3.1 uses Protected DACL (D:P)
+                # Fallback if older locked ACL denies directory listing; v3.3.2 uses Protected DACL (D:P)
                 # omitting Everyone write access so Get-Acl succeeds and CHK-05/CHK-06 verify cleanly.
                 $aclEvidence += [ordered]@{
                     path            = $pathTarget

@@ -4,6 +4,30 @@ All notable changes to **USB An Toàn** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.3.2] - 2026-12-06
+
+**Full UI/UX Polish, WCAG AA Visual Accessibility & Real-Browser QA Release** — overhauls the Local Web UI for strict WCAG AA contrast, zero-emoji uniform 2px SVGs, mobile/reduced-motion ergonomics, multi-USB toast safety, and inline 2-step confirmations; adds native Windows Startup autostart, calm empty-USB button locking, and a selectable Win32 Quarantine Picker modal in `USBAnToan_v3.exe`; and enforces a live Headless Chrome Playwright QA gate in CI (`v3.3.2` / `3.3.2.0`).
+
+### Changed & Fixed
+
+- **Local Web UI Visual Accessibility, SVG Iconography & Live UX (`crates/usbat-cli/src/webui_html.rs`, `webui.rs`, `cli.rc`, `cli.manifest`):**
+  - **WCAG AA Contrast (`>= 4.5:1`) in Light & Dark Modes:** Adjusted Dark-mode `--accent` from `#3b82f6` to `#2563eb` (hover `#1d4ed8`, `>= 5.17:1` with white text) and verified high-contrast `.action-btn-protect .action-sub`, `.action-btn:disabled`, `.input::placeholder`, `.pill`, `.usb-meta`, and `.switch-hint` tokens across both themes.
+  - **Zero UI Emojis — Uniform 2px-Stroke Inline SVGs:** Removed all UI emojis from HTML and JS (`0` Unicode emojis in rendered DOM) and replaced them with crisp static inline `<svg>` icons plus a safe `createSvgIcon(name, size)` helper built solely via `document.createElementNS('http://www.w3.org/2000/svg', ...)` (zero `innerHTML`, zero external URLs).
+  - **Touch Targets, Reduced Motion & Clean Hierarchy:** Enforced `>= 36px` desktop (`>= 44px` on `<= 600px` mobile) button/summary/control heights, added `@media (prefers-reduced-motion: reduce)` disabling animations/transitions, added `<h2 class="section-label">2. Chọn thao tác</h2>`, wrapped `.usb-meta` items in `white-space: nowrap` `.meta-chip` spans preventing orphan `"GB"` wraps, added a calm 32px SVG empty state + 3-step micro-guide (`Cắm USB → Quét & Dọn → Chép sạch`) with dynamic idle Result Card copy, upgraded `#themeBtn` with sun/moon SVG + `aria-pressed`, and cleaned `#customDestInput` static placeholder.
+  - **Multi-USB Alert Preservation, Scan Error Recovery & Inline 2-Step Confirmations:** Added `state.activeThreatAlert` guard so late `Clean` auto-scans on a second USB never overwrite an active `tone-crimson` threat alert, transitioned `silentScanUsb` `catch` failures into an amber warning toast (`autoHideMs: 5000`) instead of hanging on `"đang tự kiểm tra an toàn..."`, and replaced native `window.confirm(...)` dialogs in `restoreQuarantinedItem` and `shutdownBtn` with non-blocking inline 2-step Confirm + `Hủy` buttons (6s auto-revert).
+  - Bumped `crates/usbat-cli/assets/cli.rc` and `cli.manifest` to `3.3.2.0` (`ProductName = "USB An Toan v3.3"`, `asInvoker`) and added unit assertions for `prefers-reduced-motion`, zero UI emojis, and zero `window.confirm(`.
+- **Win32 Native Autostart Toggle, Empty-USB Action Guard & Selectable Quarantine Picker (`crates/usbat-gui/src/formatters.rs`, `win32_ui.rs`, `app.rc`, `app.manifest`):**
+  - Bumped `app.rc` and `app.manifest` to `3.3.2.0` (`ProductName = "USB An Toan v3.3"`, preserving `asInvoker`) and updated UI titles/banners to `v3.3.2`.
+  - Added user-scope Windows Startup toggle (`ID_CHK_AUTOSTART`: **`Tự chạy nền khi bật Windows`**) backed by `windows_startup_cmd_path`, `render_windows_autostart_cmd` (`@echo off`, `chcp 65001 >nul`, `--watch-bg`, `%`→`%%`, control-char rejection), `windows_autostart_status_in`, and symlink-refusing `set_windows_autostart_in` with zero-overlap DIP coordinates across `96–192` DPI and zero Admin prompts.
+  - Added calm empty-state action guard (`has_drive == false` disables `btn_simple_clean`, `btn_simple_protect`, `btn_simple_safecopy`, and `btn_simple_format` and displays calm empty-state text until a USB arrives).
+  - Replaced single-newest Quarantine `MessageBoxW` with a DPI-aware selectable Win32 Quarantine Picker modal (`QUARANTINE_DLG_CLASS` with `LISTBOX`, `format_quarantine_picker_row`, `LBN_DBLCLK`/Enter/Esc, `modal_depth` safety, shared `wnd_brush_bg`, and final safety confirmation before `restore_from_quarantine`).
+
+### Added & CI/QA
+
+- **Live Headless Chrome Playwright Web UI, WCAG & E2E Gate (`scripts/verify_webui_playwright.py`, `.github/workflows/ci-release.yml`):**
+  - Added [`scripts/verify_webui_playwright.py`](scripts/verify_webui_playwright.py) running 12 automated real-browser checks against a live `usbat-cli ui --no-open --no-idle-exit` server (`boot_redirect_scrub`, `zero_emojis_svg_icons`, `reduced_motion_css`, `responsive_no_overflow` across `1440×900`/`768×1024`/`375×812`, `touch_targets`, `wcag_contrast_light`, `wcag_contrast_dark`, `theme_toggle_interactive`, `advanced_drawer_interactive`, `multi_usb_alert_preservation`, `scan_failure_no_hang`, `inline_confirm_no_native_dialog`) with optional screenshots and `--json` reporting.
+  - Integrated `Run Live Playwright Real-Browser UI, WCAG & E2E Gate (Chrome)` into `.github/workflows/ci-release.yml` (`linux-gates`, keeping all 17 GitHub Actions SHA-pinned) and synced release artifacts/WiX/GPO-WDAC/pilot/signing/docs (`3.3.2` / `3.3.2.0`), expanding [`plans/v3-upgrade/QA_CHECKLIST.md`](plans/v3-upgrade/QA_CHECKLIST.md) to 70 scenarios (`SC-01`–`SC-70`).
+
 ## [3.3.1] - 2026-12-05
 
 **Hardening, Security & Real-World Reliability Release** — closes all Critical and High findings across `usbat-core`, `usbat-cli` Local Web UI/Autostart/Auto-Guard, `usbat-gui` Win32 UI, CI/CD double-click packaging, endpoint policies, WiX MSI, and release gates (`v3.3.1` / `3.3.1.0`).
@@ -168,6 +192,7 @@ Initial **3.0.0** release of **USB An Toàn** — a native 64-bit Rust Tier-2 co
 - **Automated OPSEC / Brand / Version-Drift Release Gate** (`scripts/docs_release_gate.py`): Enforces zero PII/phone patterns, zero hardcoded credentials, zero legacy org/brand leaks, and strict `3.0.0` version consistency across documentation and code.
 - **CI/CD & Reproducible Release Pipeline** (`.github/workflows/ci-release.yml`): Runs verified Linux gates, native Windows `x64` MSVC builds, WiX v4 MSI packaging, live VHDX Pilot execution, and tagged GitHub Releases with least-privilege workflow permissions.
 
+[3.3.2]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.2
 [3.3.1]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.1
 [3.3.0]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.0
 [3.2.0]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.2.0

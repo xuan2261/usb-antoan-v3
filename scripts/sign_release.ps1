@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Air-Gapped Windows Release Signing, Verification, Checksum, Ed25519 Signature & CycloneDX 1.5 SBOM Pipeline
-    for USB An Toan v3.3.1.
+    for USB An Toan v3.3.2.
 
 .DESCRIPTION
     Executes the complete offline release integrity pipeline on a clean air-gapped Windows signing station:
@@ -11,7 +11,7 @@
          strict -OfflineMode with zero internet calls).
       2. Verifies every signed artifact via `signtool.exe verify /pa /v` (fail-closed on any error).
       3. Emits a minimal CycloneDX 1.5 SBOM JSON (`sbom.cdx.json`) parsed offline from Cargo.lock +
-         release artifact SHA-256 hashes (including USBAnToan_v3.3.1_Windows_x64_PilotBundle.zip if present).
+         release artifact SHA-256 hashes (including USBAnToan_v3.3.2_Windows_x64_PilotBundle.zip if present).
       4. Generates deterministic `SHA256SUMS.txt` via PowerShell Get-FileHash (SHA-256) covering all
          release artifacts, PilotBundle ZIP (when present), and `sbom.cdx.json`.
       5. Generates an Ed25519 cryptographic release signature (`SHA256SUMS.txt.sig` + `RELEASE_VERIFYING_KEY.hex`)
@@ -19,7 +19,7 @@
 
 .PARAMETER DistDir
     Directory containing USBAnToan_v3.exe, usbat-cli.exe, (unless -SkipMsi) USBAnToan_v3.msi,
-    and optionally USBAnToan_v3.3.1_Windows_x64_PilotBundle.zip.
+    and optionally USBAnToan_v3.3.2_Windows_x64_PilotBundle.zip.
 
 .PARAMETER CertThumbprint
     40-hex-character SHA-1 thumbprint of the Internal PKI / HSM / USB Token Code Signing certificate
@@ -164,7 +164,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $Script:ProductName           = 'USB An Toan v3.3'
-$Script:ProductVersion        = '3.3.1'
+$Script:ProductVersion        = '3.3.2'
 $Script:Publisher             = 'USBAnToan'
 $Script:ExplicitSignerSubject = $PSBoundParameters.ContainsKey('SignerSubject')
 
