@@ -580,14 +580,33 @@ def is_loopback_url(url: str) -> bool:
     return False
 
 
+def wait_until_eval(page: Page, js_expr: str, timeout_ms: int = 5000, desc: str = "condition") -> None:
+    """Poll `page.evaluate(js_expr)` safely under strict `script-src 'nonce-...'` CSP without `eval()`."""
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    last_err: Optional[Exception] = None
+    while time.monotonic() < deadline:
+        try:
+            if page.evaluate(js_expr):
+                return
+            last_err = None
+        except PlaywrightError as exc:
+            last_err = exc
+        page.wait_for_timeout(40)
+    if last_err is not None:
+        raise RuntimeError(f"Timed out waiting for {desc} (last error: {last_err})")
+    raise RuntimeError(f"Timed out waiting for {desc} after {timeout_ms}ms")
+
+
 def wait_for_initial_boot(page: Page) -> None:
     page.wait_for_load_state("domcontentloaded")
-    page.wait_for_function(
+    wait_until_eval(
+        page,
         """() => {
           const hint = document.getElementById('autostartHint');
-          return hint && !hint.textContent.includes('Đang kiểm tra trạng thái');
+          return Boolean(hint && !hint.textContent.includes('Đang kiểm tra trạng thái'));
         }""",
-        timeout=10000,
+        timeout_ms=10000,
+        desc="initial autostart hint hydration",
     )
     page.wait_for_load_state("networkidle", timeout=10000)
 
@@ -598,9 +617,11 @@ def dismiss_toast_if_visible(page: Page) -> None:
         close_btn = page.locator("#toastCloseBtn")
         if close_btn.is_visible():
             close_btn.click()
-            page.wait_for_function(
+            wait_until_eval(
+                page,
                 "() => !document.getElementById('toastBanner').classList.contains('visible')",
-                timeout=3000,
+                timeout_ms=3000,
+                desc="toast banner dismissal",
             )
 
 
@@ -838,9 +859,11 @@ def run_browser_checks(
                 # 7. wcag_contrast_dark
                 # ------------------------------------------------------------
                 page.emulate_media(color_scheme="dark")
-                page.wait_for_function(
+                wait_until_eval(
+                    page,
                     "() => document.documentElement.getAttribute('data-theme') === 'dark'",
-                    timeout=3000,
+                    timeout_ms=3000,
+                    desc="dark color scheme transition",
                 )
                 page.wait_for_timeout(50)
                 wcag_dark = page.evaluate(JS_WCAG_CONTRAST, {"minRatio": 4.5, "darkFallback": True})
@@ -855,9 +878,11 @@ def run_browser_checks(
                     saved_screenshots.append(str(dark_shot))
 
                 page.emulate_media(color_scheme="light")
-                page.wait_for_function(
+                wait_until_eval(
+                    page,
                     "() => document.documentElement.getAttribute('data-theme') === 'light'",
-                    timeout=3000,
+                    timeout_ms=3000,
+                    desc="light color scheme transition",
                 )
                 checks.append(
                     CheckResult(
@@ -1045,15 +1070,17 @@ def run_browser_checks(
                 page.route("**/api/scan", handle_scan_c10)
                 try:
                     page.locator("#refreshUsbBtn").click()
-                    page.wait_for_function(
+                    wait_until_eval(
+                        page,
                         """() => {
                           const items = document.querySelectorAll('.usb-item');
                           if (items.length < 2) return false;
                           const sach = Array.from(items).find((it) => it.textContent.includes('USB_SACH'));
                           const sau = Array.from(items).find((it) => it.textContent.includes('USB_SAU'));
-                          return sach && sach.querySelector('.pill-emerald') && sau && sau.querySelector('.pill-crimson');
+                          return Boolean(sach && sach.querySelector('.pill-emerald') && sau && sau.querySelector('.pill-crimson'));
                         }""",
-                        timeout=6000,
+                        timeout_ms=6000,
+                        desc="multi-USB badges update",
                     )
                     page.wait_for_timeout(150)
 
@@ -1079,17 +1106,21 @@ def run_browser_checks(
 
                     # Verify Dark mode WCAG contrast on enabled action buttons & infected badges/cards.
                     page.locator("#themeBtn").click()
-                    page.wait_for_function(
+                    wait_until_eval(
+                        page,
                         "() => document.documentElement.getAttribute('data-theme') === 'dark'",
-                        timeout=3000,
+                        timeout_ms=3000,
+                        desc="theme toggle to dark",
                     )
                     contrast_infected_dark = page.evaluate(
                         JS_WCAG_CONTRAST, {"minRatio": 4.5, "darkFallback": True}
                     )
                     page.locator("#themeBtn").click()
-                    page.wait_for_function(
+                    wait_until_eval(
+                        page,
                         "() => document.documentElement.getAttribute('data-theme') === 'light'",
-                        timeout=3000,
+                        timeout_ms=3000,
+                        desc="theme toggle back to light",
                     )
 
                     page.set_viewport_size({"width": 375, "height": 812})
