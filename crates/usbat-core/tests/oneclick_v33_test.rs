@@ -135,8 +135,8 @@ fn assert_no_crypto_or_enum_jargon(text: &str) {
 }
 
 #[test]
-fn tool_version_is_bumped_to_331() {
-    assert_eq!(TOOL_VERSION, "3.3.1");
+fn tool_version_is_bumped_to_332() {
+    assert_eq!(TOOL_VERSION, "3.3.2");
 }
 
 #[test]
