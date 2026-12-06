@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  USB An Toan v3.3.4 — Air-Gapped Endpoint AppLocker Baseline Policy
+  USB An Toan v3.3.5 — Air-Gapped Endpoint AppLocker Baseline Policy
   Closes STR-T2: Blocks execution of binaries, DLLs, scripts, and installers
   from Removable Media (%REMOVABLE%) and DATA_* USB folders while allowing
   Windows OS binaries and Internal-PKI-signed USBAnToan tools in %PROGRAMFILES%.
@@ -11,6 +11,9 @@
     - Replace PublisherName "CN=USBAnToan Code Signing" (or pass -SignerSubject to
       Apply-USBAnToan-Baseline.ps1) with your organization's exact Internal PKI Code Signing
       certificate Subject DN before enforcing in production.
+    - Enterprise Auto-Guard: Script rules block unsigned user %APPDATA%\...\Startup\USBAnToan_AutoGuard.cmd
+      for Standard Users under Enforce mode; install USBAnToan_v3.msi with ENABLEAUTOSTART=1 to run
+      signed "%ProgramFiles%\USBAnToan\USBAnToan_v3.exe" background tray watcher via HKLM\...\Run instead.
     - Note: Enabling Dll RuleCollection adds per-DLL verification overhead on older workstations;
       test on representative Windows 10 LTSC / Windows 11 hardware before enabling Dll enforcement.
 -->

@@ -2,7 +2,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Offline Air-Gapped Endpoint Security Baseline Deployment Script for USB An Toan v3.3.4.
+    Offline Air-Gapped Endpoint Security Baseline Deployment Script for USB An Toan v3.3.5.
 
 .DESCRIPTION
     Closes STR-T2 (execution of malware, scripts, and Office macros from USB DATA_* folders) by
@@ -15,6 +15,12 @@
            - 92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b : Block Win32 API calls from Office macros
       4. Windows Event Log source registration: USBAnToan (Application log).
       5. Automatic pre-change state backup and full -Mode Rollback restoration.
+
+    Enterprise Auto-Guard Note:
+      When AppLocker Script Enforcement or WDAC UMCI is active (-Mode Enforce), unsigned user-scope
+      %APPDATA%\...\Startup\USBAnToan_AutoGuard.cmd scripts are intentionally blocked. Deploy the
+      signed MSI with ENABLEAUTOSTART=1 (`msiexec /i USBAnToan_v3.msi ENABLEAUTOSTART=1 /qn`) so
+      Auto-Guard launches from admin-protected %ProgramFiles%\USBAnToan\USBAnToan_v3.exe --watch-bg.
 
 .PARAMETER Mode
     Audit    : Deploy policies in AuditOnly/AuditMode to collect SIEM telemetry without blocking (default).
@@ -30,7 +36,8 @@
 
 .PARAMETER CertPath
     Optional path to an offline .cer file (Internal PKI Code Signing CA or leaf certificate).
-    When provided in WDAC mode, injects the signer via Add-SignerRule before compiling the .cip policy.
+    When provided in WDAC mode, strips the template placeholder signer ID_SIGNER_USBANTOAN_INTERNAL_PKI
+    and injects the real signer via Add-SignerRule before compiling the .cip policy.
 
 .PARAMETER SignerSubject
     Subject DN / Publisher placeholder for Internal PKI code-signing allow rules in AppLocker and WDAC.
@@ -98,9 +105,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # ==============================================================================
-# Constants (Single Source of Truth — v3.3.4)
+# Constants (Single Source of Truth — v3.3.5)
 # ==============================================================================
-$Script:BaselineVersion = '3.3.4'
+$Script:BaselineVersion = '3.3.5'
 $Script:EventSourceName = 'USBAnToan'
 $Script:EventLogName    = 'Application'
 $Script:WdacPolicyGuid  = '{AAF2919F-E65F-4D20-92CA-D154ECACC65C}'
@@ -408,7 +415,20 @@ function Set-UsbatWdac {
             if (-not (Test-Path $CertPath)) {
                 throw "Specified -CertPath does not exist: $CertPath"
             }
+            # Strip the template all-zero placeholder signer and its AllowedSigner reference before adding real PKI signer
+            [xml]$wdacDoc = Get-Content -Path $workXml -Raw -Encoding UTF8
+            $nsMgr = New-Object System.Xml.XmlNamespaceManager($wdacDoc.NameTable)
+            $nsMgr.AddNamespace('si', 'urn:schemas-microsoft-com:sipolicy')
+            $placeholderNodes = @($wdacDoc.SelectNodes("//*[@ID='ID_SIGNER_USBANTOAN_INTERNAL_PKI' or @SignerId='ID_SIGNER_USBANTOAN_INTERNAL_PKI']", $nsMgr))
+            foreach ($node in $placeholderNodes) {
+                if ($node.ParentNode) {
+                    [void]$node.ParentNode.RemoveChild($node)
+                }
+            }
+            $wdacDoc.Save($workXml)
+
             Add-SignerRule -FilePath $workXml -CertificatePath $CertPath -User | Out-Null
+            Add-StepResult -Component 'WDAC Signer' -Status 'OK' -Detail "Stripped placeholder ID_SIGNER_USBANTOAN_INTERNAL_PKI and injected signer from $CertPath"
         } else {
             $rawWdacXml = Get-Content -Path $workXml -Raw -Encoding UTF8
             if ($rawWdacXml -match '0000000000000000000000000000000000000000000000000000000000000000') {

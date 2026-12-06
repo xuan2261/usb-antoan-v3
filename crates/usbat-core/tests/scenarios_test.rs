@@ -829,6 +829,7 @@ fn sc31_modern_system_dirs_no_legacy_recycler_and_all_three_profiles() {
         assert!(!probe.data_everyone_can_execute);
         assert!(probe.recycle_bin_everyone_blocked);
         assert!(probe.svi_everyone_blocked);
+        assert!(!probe.volume_readonly);
     }
 
     // 2. StandardWritable
@@ -844,6 +845,7 @@ fn sc31_modern_system_dirs_no_legacy_recycler_and_all_three_profiles() {
         assert!(probe.data_everyone_can_write);
         assert!(!probe.data_everyone_can_delete_self);
         assert!(probe.data_everyone_can_execute);
+        assert!(!probe.volume_readonly);
     }
 
     // 3. ReadOnlyDistribution
@@ -860,6 +862,7 @@ fn sc31_modern_system_dirs_no_legacy_recycler_and_all_three_profiles() {
         assert!(!probe.root_everyone_can_write);
         assert!(!probe.data_everyone_can_write);
         assert!(!probe.data_everyone_can_execute);
+        assert!(probe.volume_readonly);
         assert_eq!(
             VerifyEngine::verify(&backend, 'E', Some(&kp.verifying_key_hex)).status,
             VerifyStatus::Pass
@@ -939,7 +942,7 @@ fn err12_invalid_signing_key_and_err14_post_flight_auto_verify_gate() {
 
 #[test]
 fn contract_error_codes_and_root_constants_conformance() {
-    assert_eq!(usbat_core::TOOL_VERSION, "3.3.4");
+    assert_eq!(usbat_core::TOOL_VERSION, "3.3.5");
     assert_eq!(usbat_core::PUBLISHER, "USBAnToan");
     assert_eq!(usbat_core::MANIFEST_FILENAME, "usbat-manifest.json");
     assert_eq!(usbat_core::MANIFEST_SIG_FILENAME, "usbat-manifest.sig");

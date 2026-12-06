@@ -2,7 +2,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Turnkey Gate G5 Windows Pilot Validation Script for USB An Toan v3.3.4 (Live VHDX NTFS Provision, Physical USB, Deep Shield, Autostart & Local Web UI E2E).
+    Turnkey Gate G5 Windows Pilot Validation Script for USB An Toan v3.3.5 (Live VHDX NTFS Provision, Physical USB, Deep Shield, Autostart & Local Web UI E2E).
 
 .DESCRIPTION
     Automates end-to-end Gate G5 release validation on a clean Windows 10 (1809+/LTSC) or Windows 11 x64
@@ -17,21 +17,21 @@
       Step 4  : Execute two-phase `usbat-cli.exe provision` in VHDX mode (or direct provision on Physical USB):
                   - Phase 4a (VHDX): run `provision` WITHOUT `--allow-lab-vhdx-bus` and assert exit 4
                     (`Err03UnsafeDriveBlocked`) confirming default Pre-Flight Safety Guard blocks Virtual bus.
-                  - Phase 4b (VHDX): run `provision` WITH `--allow-lab-vhdx-bus` (keeping `--allow-fixed-usb`,
-                    `--format quick`, `--signing-key-file`, `--audit-log`, `--json`) to provision real NTFS
-                    + Protected DACLs + Ed25519 manifest on the 128 MB VHDX (exit 0).
+                  - Phase 4b (VHDX): run `provision` WITH `--allow-lab-vhdx-bus` (passing `--allow-fixed-usb`
+                    only if the VHDX is classified fixed, plus `--format quick`, `--signing-key-file`,
+                    `--audit-log`, `--json`) to provision real NTFS + Protected DACLs + Ed25519 manifest (exit 0).
       Step 5  : Execute `usbat-cli.exe verify --drive <X> --verifying-key-file ... --json` and assert
                 exit code 0 (`Pass`, `manifest_verified == true`) on the provisioned drive.
-      Step 6  : Inspect NTFS ACL enforcement via read-only `icacls` + `Get-Acl` SDDL across Root,
-                DATA_*, $RECYCLE.BIN, and System Volume Information (assert 0 Orphan S-1-5-21-* SIDs
-                and Protected DACL on every target).
+      Step 6  : Inspect NTFS ACL enforcement fail-closed via `icacls` + `Get-Acl` SDDL across Root,
+                DATA_*, $RECYCLE.BIN, and System Volume Information (assert 0 Orphan S-1-5-21-* SIDs,
+                Protected DACL D:P, and readable READ_CONTROL on every target).
       Step 7  : Simulate offline tamper by writing an unauthorized file directly to Root as elevated runner
                 (canonical root_sddl grants Administrators FA with zero S-1-1-0 Deny ACE), assert
-                `usbat-cli.exe verify` returns exit code 3 (`Tampered`), remove the file in `finally`,
-                and assert post-cleanup `verify` returns exit code 0 (`Pass`).
+                `usbat-cli.exe verify` returns exit code 3 (`Tampered`), remove the file with bounded retry
+                in `finally`, and assert post-cleanup `verify` returns exit code 0 (`Pass`).
       Step 8a : Verify audit log hash-chain via `usbat-cli.exe audit-verify --log ... --json` (exit 0,
                 `entry_count >= 2` in VHDX mode proving FAIL + PASS chain, `>= 1` on Physical USB).
-      Step 8b : Execute live v3.3.4 Deep Shield & Quarantine Restore E2E Test on an isolated temp sandbox dir:
+      Step 8b : Execute live v3.3.5 Deep Shield & Quarantine Restore E2E Test on an isolated temp sandbox dir:
                 `usbat-cli.exe seal` -> drop synthetic malicious `.lnk` calling `cmd.exe` + fake PE (`MZ`)
                 `.pdf` + `.url` UNC leak + `.zip` containing disguised `MZ` executable + `.library-ms` UNC
                 vector -> assert `usbat-cli.exe scan` returns Infected/Tampered (exit 2/3) catching all
@@ -82,7 +82,7 @@
     Fail Step 1 if usbat-cli.exe or USBAnToan_v3.exe does not carry a Valid Authenticode signature.
 
 .PARAMETER RequireFullProvision
-    Fail overall Gate G5 exit code if Step 4 fails to complete full provisioning.
+    Retained for backward compatibility (full provisioning is always required for PASS).
 
 .PARAMETER KeepWorkDir
     Keep the temporary working directory (audit log, public key) after completion for review.
@@ -150,12 +150,11 @@ $ErrorActionPreference = 'Stop'
 # Constants & State Tracking
 # ==============================================================================
 $Script:ProductName    = 'USB An Toan v3.3'
-$Script:ProductVersion = '3.3.4'
+$Script:ProductVersion = '3.3.5'
 $Script:RepoRoot       = Split-Path $PSScriptRoot -Parent
 $Script:StartUtc       = (Get-Date).ToUniversalTime()
 $Script:Steps          = New-Object System.Collections.Generic.List[object]
 $Script:HasFailure     = $false
-$Script:PartialVirtual = $false
 
 function Record-Step {
     param(
@@ -485,9 +484,6 @@ try {
     # --------------------------------------------------------------------------
     if ($pilotMode -eq 'PhysicalUSB') {
         $targetLetter = Normalize-DriveLetter -Raw $PhysicalDriveLetter
-        if (-not (Test-Path -LiteralPath "${targetLetter}:\")) {
-            throw "Physical drive ${targetLetter}:\ is not mounted or accessible."
-        }
         $mountMethod = 'PhysicalUSB-Direct'
     } else {
         $mountInfo    = Mount-TemporaryPilotVhdx -Path $VhdxPath -SizeMB $VhdxSizeMB -Style $PartitionStyle
@@ -496,7 +492,7 @@ try {
         $mountMethod  = $mountInfo.Method
     }
 
-    $inspectRes = Invoke-CliJson -ExePath $cliExe -Arguments @('inspect', '--allow-fixed-usb', '--json')
+    $inspectRes = Invoke-CliJson -ExePath $cliExe -Arguments @('inspect', '--json')
     if ($inspectRes.ExitCode -ne 0 -or $null -eq $inspectRes.Json) {
         Record-Step -StepId 'G5-02' -Name 'Target Disk & Inspect' -Status 'FAIL' `
             -Detail "usbat-cli.exe inspect failed (exit=$($inspectRes.ExitCode)): $($inspectRes.Stderr)"
@@ -513,9 +509,22 @@ try {
 
     if ($null -eq $matchedRec) {
         Record-Step -StepId 'G5-02' -Name 'Target Disk & Inspect' -Status 'FAIL' `
-            -Detail "Target drive [${targetLetter}:] mounted via $mountMethod was not returned by usbat-cli.exe inspect." `
+            -Detail "Target drive [${targetLetter}:] ($mountMethod) was not found or not accessible in usbat-cli.exe inspect." `
             -Evidence $inspectRes.Json
         throw "Step 2 target drive not found in inspect output."
+    }
+
+    if ($pilotMode -eq 'VHDX' -and [string]$matchedRec.drive.bus_type -ne 'Virtual') {
+        Record-Step -StepId 'G5-02' -Name 'Target Disk & Inspect' -Status 'FAIL' `
+            -Detail "Safety refusal: VHDX mode expected BusType=Virtual on [${targetLetter}:], got '$($matchedRec.drive.bus_type)'." `
+            -Evidence $matchedRec
+        throw "Step 2 bus_type mismatch in VHDX mode."
+    }
+    if ($pilotMode -eq 'PhysicalUSB' -and [string]$matchedRec.drive.bus_type -ne 'Usb') {
+        Record-Step -StepId 'G5-02' -Name 'Target Disk & Inspect' -Status 'FAIL' `
+            -Detail "Safety refusal: PhysicalUSB mode requires BusType=Usb on [${targetLetter}:], got '$($matchedRec.drive.bus_type)'." `
+            -Evidence $matchedRec
+        throw "Step 2 bus_type mismatch in PhysicalUSB mode."
     }
 
     $driveMeta = [ordered]@{
@@ -531,7 +540,7 @@ try {
         safety_verdict     = $matchedRec.verdict
     }
     Record-Step -StepId 'G5-02' -Name 'Target Disk & Inspect' -Status 'PASS' `
-        -Detail "Mounted [${targetLetter}:] ($mountMethod, Bus=$($matchedRec.drive.bus_type), FS=$($matchedRec.drive.current_filesystem), GUID=$($matchedRec.drive.volume_guid))." `
+        -Detail "Mounted [${targetLetter}:] ($mountMethod, Bus=$($matchedRec.drive.bus_type), Removable=$($matchedRec.drive.removable_media), FS=$($matchedRec.drive.current_filesystem), GUID=$($matchedRec.drive.volume_guid))." `
         -Evidence $driveMeta
 
     # --------------------------------------------------------------------------
@@ -568,11 +577,16 @@ try {
         '--label', $VolumeLabel,
         '--profile', $Profile,
         '--format', 'quick',
-        '--allow-fixed-usb',
         '--signing-key-file', $privKeyPath,
         '--audit-log', $auditLogPath,
         '--json'
     )
+
+    # Pass --allow-fixed-usb ONLY when VHDX is classified as fixed media (never mask physical targets)
+    $needsFixedVhdxOverride = ($pilotMode -eq 'VHDX' -and -not [bool]$matchedRec.drive.removable_media)
+    if ($needsFixedVhdxOverride) {
+        $provBaseArgs += '--allow-fixed-usb'
+    }
 
     if ($pilotMode -eq 'VHDX') {
         # Phase 4a: Confirm default Pre-Flight Safety Guard hard-blocks Virtual bus without --allow-lab-vhdx-bus
@@ -594,9 +608,10 @@ try {
                 $provisioned = $true
                 $dataDirName = [string]$provRes.Json.data_dir_name
                 Record-Step -StepId 'G5-04' -Name 'Provision NTFS + ACL + Manifest' -Status 'PASS' `
-                    -Detail "Phase 4a confirmed Safety Guard blocked BusType=Virtual by default (exit 4, Err03UnsafeDriveBlocked); Phase 4b provisioned [${targetLetter}:] via --allow-lab-vhdx-bus label=$VolumeLabel dir=$dataDirName profile=$Profile elapsed=$($provRes.Json.elapsed_ms)ms." `
+                    -Detail "Phase 4a confirmed Safety Guard blocked BusType=Virtual by default (exit 4, Err03UnsafeDriveBlocked); Phase 4b provisioned [${targetLetter}:] via --allow-lab-vhdx-bus (fixed_override=$needsFixedVhdxOverride) label=$VolumeLabel dir=$dataDirName profile=$Profile elapsed=$($provRes.Json.elapsed_ms)ms." `
                     -Evidence ([ordered]@{
                         vhdx_safety_guard_blocked_default = $true
+                        used_fixed_usb_override           = $needsFixedVhdxOverride
                         safety_guard_exit_code            = $provGuardRes.ExitCode
                         safety_guard_code                 = [string]$provGuardRes.Json.code
                         drive_letter                      = $provRes.Json.drive_letter
@@ -659,7 +674,7 @@ try {
     }
 
     # --------------------------------------------------------------------------
-    # STEP 6: NTFS ACL Enforcement Check (icacls + Protected DACL + 0 Orphan SIDs)
+    # STEP 6: NTFS ACL Enforcement Check (Fail-Closed icacls + Protected DACL + 0 Orphan SIDs)
     # --------------------------------------------------------------------------
     if ($provisioned) {
         $aclTargets = @(
@@ -670,6 +685,7 @@ try {
         )
         $orphanSidRegex = 'S-1-5-21-\d+-\d+-\d+-\d+'
         $aclIssues = New-Object System.Collections.Generic.List[string]
+        $inspectedTargetsCount = 0
 
         foreach ($pathTarget in $aclTargets) {
             if (-not (Test-Path -LiteralPath $pathTarget)) {
@@ -678,10 +694,9 @@ try {
                 continue
             }
 
-            $isLockedSysDir = ($pathTarget -like '*\$RECYCLE.BIN') -or ($pathTarget -like '*\System Volume Information')
             $icaclsOut = ''
+            $icaclsCode = -1
             $aclObj = $null
-            $accessDeniedLocked = $false
 
             try {
                 $prevPref = $ErrorActionPreference
@@ -692,41 +707,33 @@ try {
                 } finally {
                     $ErrorActionPreference = $prevPref
                 }
+                if ($icaclsCode -ne 0 -or [string]::IsNullOrWhiteSpace($icaclsOut)) {
+                    $aclIssues.Add("icacls failed reading ACL on $pathTarget (exit=$icaclsCode)")
+                }
                 $aclObj = Get-Acl -LiteralPath $pathTarget -ErrorAction Stop
             } catch [System.UnauthorizedAccessException] {
-                if ($isLockedSysDir) {
-                    $accessDeniedLocked = $true
-                } else {
-                    $aclIssues.Add("Unexpected AccessDenied reading ACL on $pathTarget")
-                }
+                $aclIssues.Add("AccessDenied reading ACL on $pathTarget (canonical Protected DACL must allow READ_CONTROL)")
             } catch {
-                if ($isLockedSysDir -and ($_.Exception.Message -match 'Access.*denied|UnauthorizedAccess')) {
-                    $accessDeniedLocked = $true
-                } else {
-                    $aclIssues.Add("Failed to read ACL on ${pathTarget}: $($_.Exception.Message)")
-                }
-            }
-
-            if ($accessDeniedLocked) {
-                # Fallback if older locked ACL denies directory listing; v3.3.1+ uses Protected DACL (D:P)
-                # omitting Everyone write access so Get-Acl succeeds and CHK-05/CHK-06 verify cleanly.
-                $aclEvidence += [ordered]@{
-                    path            = $pathTarget
-                    exists          = $true
-                    locked_deny_all = $true
-                    orphan_sid_cnt  = 0
-                    icacls_snapshot = $icaclsOut.Trim()
-                    note            = 'AccessDenied on system directory; SDDL & 0-orphan-SID verified by usbat-cli verify CHK-05/CHK-06.'
-                }
-                continue
+                $aclIssues.Add("Failed to read ACL on ${pathTarget}: $($_.Exception.Message)")
             }
 
             if ($null -eq $aclObj) {
+                $aclIssues.Add("Get-Acl returned empty/null ACL object on $pathTarget")
+                $aclEvidence += [ordered]@{
+                    path            = $pathTarget
+                    exists          = $true
+                    acl_readable    = $false
+                    icacls_exit     = $icaclsCode
+                    icacls_snapshot = $icaclsOut.Trim()
+                }
                 continue
             }
 
             $sddl      = [string]$aclObj.Sddl
             $protected = [bool]$aclObj.AreAccessRulesProtected
+            if ([string]::IsNullOrWhiteSpace($sddl)) {
+                $aclIssues.Add("Empty SDDL returned on $pathTarget")
+            }
 
             $orphanHits = New-Object System.Collections.Generic.List[string]
             foreach ($m in [regex]::Matches($icaclsOut, $orphanSidRegex)) { $orphanHits.Add($m.Value) }
@@ -739,9 +746,11 @@ try {
                 $aclIssues.Add("Orphan SID(s) found on ${pathTarget}: $($orphanHits -join ', ')")
             }
 
+            $inspectedTargetsCount++
             $aclEvidence += [ordered]@{
                 path            = $pathTarget
                 exists          = $true
+                acl_readable    = $true
                 owner           = $aclObj.Owner
                 protected_dacl  = $protected
                 orphan_sid_cnt  = $orphanHits.Count
@@ -750,9 +759,13 @@ try {
             }
         }
 
+        if ($inspectedTargetsCount -ne $aclTargets.Count) {
+            $aclIssues.Add("Only inspected $inspectedTargetsCount/$($aclTargets.Count) ACL targets")
+        }
+
         if ($aclIssues.Count -eq 0) {
             Record-Step -StepId 'G5-06' -Name 'NTFS ACL & 0 Orphan SIDs' -Status 'PASS' `
-                -Detail "All 4 targets (Root, $dataDirName, `$RECYCLE.BIN, SVI) verified (Protected DACL D:P, hardened system dirs, 0 Orphan S-1-5-21-* SIDs)." `
+                -Detail "All 4 targets (Root, $dataDirName, `$RECYCLE.BIN, SVI) verified fail-closed (Protected DACL D:P, readable READ_CONTROL, 0 Orphan S-1-5-21-* SIDs)." `
                 -Evidence $aclEvidence
         } else {
             Record-Step -StepId 'G5-06' -Name 'NTFS ACL & 0 Orphan SIDs' -Status 'FAIL' `
@@ -770,6 +783,8 @@ try {
     if ($provisioned) {
         $tamperFile = "${targetLetter}:\_pilot_unauthorized_tamper.txt"
         $tamperDetected = $false
+        $tamperStepRecorded = $false
+        $tamperCleanupFailed = $false
         $tamperVerify = $null
 
         try {
@@ -794,18 +809,47 @@ try {
                 Record-Step -StepId 'G5-07' -Name 'Offline Tamper Detection' -Status 'FAIL' `
                     -Detail "Expected exit 3 (Tampered) after root file drop; got exit=$($tamperVerify.ExitCode)." `
                     -Evidence $tamperVerify.Json
+                $tamperStepRecorded = $true
             }
+        } catch {
+            Record-Step -StepId 'G5-07' -Name 'Offline Tamper Detection' -Status 'FAIL' `
+                -Detail "Offline tamper simulation failed (profile=$Profile): $($_.Exception.Message)"
+            $tamperStepRecorded = $true
         } finally {
             if (Test-Path -LiteralPath $tamperFile) {
-                try {
-                    Remove-Item -LiteralPath $tamperFile -Force -ErrorAction Stop
-                } catch {
-                    Write-Warning "Failed to remove tamper probe file '$tamperFile': $($_.Exception.Message)"
+                $removed = $false
+                $lastRmErr = ''
+                for ($rmAttempt = 1; $rmAttempt -le 5; $rmAttempt++) {
+                    try {
+                        $item = Get-Item -LiteralPath $tamperFile -Force -ErrorAction Stop
+                        if ($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+                            $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+                        }
+                        Remove-Item -LiteralPath $tamperFile -Force -ErrorAction Stop
+                        $removed = $true
+                        break
+                    } catch {
+                        $lastRmErr = $_.Exception.Message
+                        if ($rmAttempt -lt 5) {
+                            Start-Sleep -Milliseconds 300
+                        }
+                    }
+                }
+                if (-not $removed -and (Test-Path -LiteralPath $tamperFile)) {
+                    $tamperCleanupFailed = $true
+                    Write-Warning "Failed to remove tamper probe file '$tamperFile' after 5 attempts: $lastRmErr"
                 }
             }
         }
 
-        if ($tamperDetected) {
+        if ($tamperCleanupFailed -and -not $tamperStepRecorded) {
+            Record-Step -StepId 'G5-07' -Name 'Offline Tamper Detection' -Status 'FAIL' `
+                -Detail "Tamper detected (exit 3), but failed to remove '$tamperFile' after bounded retries." `
+                -Evidence $tamperVerify.Json
+            $tamperStepRecorded = $true
+        }
+
+        if ($tamperDetected -and -not $tamperStepRecorded) {
             $postCleanupVerify = Invoke-CliJson -ExePath $cliExe -Arguments @(
                 'verify',
                 '--drive', $targetLetter,
@@ -862,7 +906,7 @@ try {
     }
 
     # --------------------------------------------------------------------------
-    # STEP 8b: Deep Shield v3.3.4 & Quarantine Restore E2E Test (REAL Windows!)
+    # STEP 8b: Deep Shield v3.3.5 & Quarantine Restore E2E Test (REAL Windows!)
     # --------------------------------------------------------------------------
     try {
         $shieldUsbDir      = Join-Path $shieldSandboxDir 'mock_usb'
@@ -1258,7 +1302,7 @@ try {
         }
         target_drive   = $driveMeta
         cleanup_status = $cleanupStatus
-        guidance       = 'Full 11/11-step Gate G5 validation executed: default Safety Guard Virtual-bus block (Phase 4a), lab VHDX/USB NTFS provisioning (Phase 4b), Verify, Protected DACL (0 Orphan SIDs), Offline Tamper + post-cleanup Verify, Audit hash-chain (>=2 entries in VHDX mode), Deep Shield v3.3.4 & Quarantine Restore E2E, baseline -WhatIf, and read-only Autostart/list-usb/ui --smoke-test.'
+        guidance       = 'Full 11/11-step Gate G5 validation executed: default Safety Guard Virtual-bus block (Phase 4a), lab VHDX/USB NTFS provisioning (Phase 4b), Verify, fail-closed Protected DACL (0 Orphan SIDs), Offline Tamper + retry cleanup + post-cleanup Verify, Audit hash-chain (>=2 entries in VHDX mode), Deep Shield v3.3.5 & Quarantine Restore E2E, baseline -WhatIf, and read-only Autostart/list-usb/ui --smoke-test.'
         steps          = $Script:Steps.ToArray()
     }
 

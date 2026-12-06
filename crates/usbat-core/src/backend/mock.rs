@@ -2,6 +2,7 @@
 //! provisioning, safety guard, ACL, tamper detection, and failure cascade scenarios (`SC-01`..`SC-34`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Mutex;
 
 use crate::acl::{evaluate_effective_access_from_sddls, AclTargetSpec};
@@ -59,6 +60,7 @@ pub struct MockVolumeState {
     pub drive_info: DriveInfo,
     pub fs_info: VolumeFsInfo,
     pub dirs: BTreeSet<String>,
+    pub reparse_dirs: BTreeSet<String>,
     pub files: BTreeMap<String, Vec<u8>>,
     pub acls: BTreeMap<String, AclTargetSpec>,
     pub raw_sddl_overrides: BTreeMap<String, String>,
@@ -86,6 +88,7 @@ impl MockVolumeState {
             drive_info: drive,
             fs_info,
             dirs,
+            reparse_dirs: BTreeSet::new(),
             files: BTreeMap::new(),
             acls: BTreeMap::new(),
             raw_sddl_overrides,
@@ -228,6 +231,33 @@ impl MockBackend {
         }
     }
 
+    /// Inject a simulated reparse point / junction directory for VerifyEngine testing (`CHK-09`).
+    pub fn inject_reparse_dir(&self, drive_letter: char, rel_path: &str) {
+        let mut guard = self.inner.lock().expect("MockBackend mutex poisoned");
+        if let Some(vol) = guard.volumes.get_mut(&drive_letter.to_ascii_uppercase()) {
+            let key = normalize_rel_path(rel_path);
+            vol.dirs.insert(key.clone());
+            vol.reparse_dirs.insert(key);
+        }
+    }
+
+    /// Inject a volume label override directly (simulating post-provision label tampering).
+    pub fn inject_volume_label(&self, drive_letter: char, label: &str) {
+        let mut guard = self.inner.lock().expect("MockBackend mutex poisoned");
+        if let Some(vol) = guard.volumes.get_mut(&drive_letter.to_ascii_uppercase()) {
+            vol.fs_info.volume_label = label.to_string();
+            vol.drive_info.current_label = label.to_string();
+        }
+    }
+
+    /// Inject a hardware serial number override directly without wiping files/manifest (simulating cloned manifest onto another USB).
+    pub fn inject_serial_number(&self, drive_letter: char, serial: &str) {
+        let mut guard = self.inner.lock().expect("MockBackend mutex poisoned");
+        if let Some(vol) = guard.volumes.get_mut(&drive_letter.to_ascii_uppercase()) {
+            vol.drive_info.serial_number = serial.to_string();
+        }
+    }
+
     pub fn volume_readonly(&self, drive_letter: char) -> bool {
         let guard = self.inner.lock().expect("MockBackend mutex poisoned");
         guard
@@ -334,6 +364,7 @@ impl SystemBackend for MockBackend {
         // Clean format to NTFS 3.1 wiping all old files, dirs, and stale ACLs (idempotent re-hardening!)
         vol.dirs.clear();
         vol.dirs.insert(String::new());
+        vol.reparse_dirs.clear();
         vol.files.clear();
         vol.acls.clear();
         vol.raw_sddl_overrides.clear();
@@ -555,6 +586,44 @@ impl SystemBackend for MockBackend {
             &svi_sddl,
             vol.readonly_volume,
         ))
+    }
+
+    fn is_non_reparse_directory(&self, path: &Path) -> Result<bool, String> {
+        let guard = self.inner.lock().expect("MockBackend mutex poisoned");
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim().strip_prefix(r"\\?\").unwrap_or(raw.trim());
+        let bytes = trimmed.as_bytes();
+        if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+            return Err(format!(
+                "Đường dẫn '{}' không phải đường dẫn ổ đĩa hợp lệ.",
+                path.display()
+            ));
+        }
+
+        let letter = (bytes[0] as char).to_ascii_uppercase();
+        let vol = guard
+            .volumes
+            .get(&letter)
+            .ok_or_else(|| format!("ERROR_DEVICE_NOT_CONNECTED: Ổ đĩa {}: không tồn tại.", letter))?;
+
+        let rel = normalize_rel_path(&trimmed[2..]);
+        let rel = rel.trim_end_matches('\\').to_string();
+        if vol.reparse_dirs.contains("") {
+            return Ok(false);
+        }
+        if !rel.is_empty() {
+            let mut acc = String::new();
+            for seg in rel.split('\\').filter(|s| !s.is_empty()) {
+                if !acc.is_empty() {
+                    acc.push('\\');
+                }
+                acc.push_str(seg);
+                if vol.reparse_dirs.contains(&acc) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(vol.dirs.contains(&rel) && !vol.reparse_dirs.contains(&rel))
     }
 
     fn enable_bitlocker_to_go(

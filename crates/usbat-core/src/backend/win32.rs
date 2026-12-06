@@ -13,17 +13,17 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_OWNER,
-    ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_WRITE_PROTECT, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    HLOCAL, HMODULE, INVALID_HANDLE_VALUE, LUID, MAX_PATH, WAIT_ABANDONED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_OWNER, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, ERROR_WRITE_PROTECT,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, HMODULE, INVALID_HANDLE_VALUE, LUID, MAX_PATH,
+    WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
@@ -40,13 +40,15 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusTypeFileBackedVirtual, BusTypeNvme, BusTypeRAID, BusTypeSas, BusTypeSata, BusTypeScsi,
-    BusTypeUsb, BusTypeVirtual, BusTypeiScsi, CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW,
-    GetFileAttributesW, GetLogicalDrives, GetVolumeInformationW,
-    GetVolumeNameForVolumeMountPointW, SetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY,
+    BusTypeUsb, BusTypeVirtual, BusTypeiScsi, CreateFileW, FindClose, FindFirstFileW,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetFileInformationByHandle,
+    GetLogicalDrives, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, ReadFile,
+    SetFileAttributesW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     INVALID_FILE_ATTRIBUTES, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING, READ_CONTROL,
+    WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_ERROR_TYPE,
@@ -89,6 +91,7 @@ pub const EVENT_LOG_SOURCE: &str = "USBAnToan";
 /// System-wide Named Mutex preventing concurrent destructive provisioning (`SC-11`).
 pub const PROVISIONER_MUTEX_NAME: &str = "Global\\USBAnToan_v3_Provisioner";
 
+const MAX_SYSTEM_BACKEND_READ_BYTES: usize = 16 * 1024 * 1024;
 const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
 const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
 const DRIVE_REMOVABLE_TYPE: u32 = 2;
@@ -222,10 +225,55 @@ impl Drop for SleepPreventionGuard {
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
-    std::ffi::OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    to_wide_null_os(std::ffi::OsStr::new(s))
+}
+
+fn to_wide_null_os(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn query_path_attributes_no_follow(path: &Path) -> Result<Option<u32>, String> {
+    if path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let path_w = to_wide_null_os(path.as_os_str());
+    let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
+    if attrs != INVALID_FILE_ATTRIBUTES {
+        return Ok(Some(attrs));
+    }
+
+    let err = unsafe { GetLastError() };
+    if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+        return Ok(None);
+    }
+
+    // Standard users on locked $RECYCLE.BIN / System Volume Information may lack FILE_READ_ATTRIBUTES
+    // on the leaf object while retaining FILE_LIST_DIRECTORY on Root: fall back to FindFirstFileW.
+    if err == ERROR_ACCESS_DENIED {
+        let raw_str = path.to_string_lossy();
+        let trimmed = raw_str.trim_end_matches(['\\', '/']);
+        if !trimmed.is_empty() && !trimmed.ends_with(':') {
+            let trim_w = to_wide_null(trimmed);
+            let mut find_data: WIN32_FIND_DATAW = unsafe { zeroed() };
+            let fh = unsafe { FindFirstFileW(trim_w.as_ptr(), &mut find_data) };
+            if fh != INVALID_HANDLE_VALUE && !fh.is_null() {
+                unsafe {
+                    FindClose(fh);
+                }
+                return Ok(Some(find_data.dwFileAttributes));
+            }
+            let ferr = unsafe { GetLastError() };
+            if ferr == ERROR_FILE_NOT_FOUND || ferr == ERROR_PATH_NOT_FOUND {
+                return Ok(None);
+            }
+        }
+    }
+
+    Err(format!(
+        "GetFileAttributesW('{}') thất bại (Win32 error {}).",
+        path.display(),
+        err
+    ))
 }
 
 fn wide_slice_to_string(buf: &[u16]) -> String {
@@ -1224,8 +1272,130 @@ impl SystemBackend for Win32Backend {
     }
 
     fn read_file(&self, drive_letter: char, rel_path: &str) -> Result<Vec<u8>, String> {
-        let path = extended_path(drive_letter, rel_path);
-        fs::read(&path).map_err(|e| format!("Không thể đọc tệp '{}': {}", path.display(), e))
+        let cleaned = rel_path
+            .trim()
+            .trim_start_matches(['\\', '/'])
+            .replace('/', "\\");
+        if cleaned.is_empty()
+            || cleaned.contains('\0')
+            || cleaned
+                .split('\\')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(format!("Đường dẫn tệp đọc '{}' không hợp lệ.", rel_path));
+        }
+
+        let letter = drive_letter.to_ascii_uppercase();
+        let segments: Vec<&str> = cleaned.split('\\').collect();
+        let mut cur_dir = PathBuf::from(format!("{}:\\", letter));
+        if !self.is_non_reparse_directory(&cur_dir)? {
+            return Err(format!(
+                "Từ chối đọc '{}': thư mục gốc '{}:\\' không hợp lệ hoặc là reparse point.",
+                cleaned, letter
+            ));
+        }
+        for seg in &segments[..segments.len().saturating_sub(1)] {
+            cur_dir.push(seg);
+            if !self.is_non_reparse_directory(&cur_dir)? {
+                return Err(format!(
+                    "Từ chối đọc '{}': thư mục trung gian '{}' là reparse point hoặc không hợp lệ.",
+                    cleaned,
+                    cur_dir.display()
+                ));
+            }
+        }
+
+        let path = extended_path(letter, &cleaned);
+        let path_w = to_wide_null_os(path.as_os_str());
+        let raw_handle = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "Không thể mở tệp '{}' (Win32 error {}).",
+                path.display(),
+                err
+            ));
+        }
+        let handle = OwnedHandle(raw_handle);
+
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        let info_ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
+        if info_ok == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "GetFileInformationByHandle thất bại cho '{}' (Win32 error {}).",
+                path.display(),
+                err
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "Từ chối đọc '{}': tệp là liên kết tượng trưng / reparse point không an toàn.",
+                path.display()
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(format!(
+                "Từ chối đọc '{}': đường dẫn là thư mục, không phải tệp.",
+                path.display()
+            ));
+        }
+
+        let file_size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+        if file_size > MAX_SYSTEM_BACKEND_READ_BYTES as u64 {
+            return Err(format!(
+                "Từ chối đọc '{}': kích thước ({} byte) vượt giới hạn an toàn {} byte.",
+                path.display(),
+                file_size,
+                MAX_SYSTEM_BACKEND_READ_BYTES
+            ));
+        }
+
+        let mut out = Vec::with_capacity((file_size as usize).min(MAX_SYSTEM_BACKEND_READ_BYTES));
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let mut bytes_read = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    handle.0,
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    &mut bytes_read,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!(
+                    "Lỗi đọc dữ liệu từ '{}' (Win32 error {}).",
+                    path.display(),
+                    err
+                ));
+            }
+            if bytes_read == 0 {
+                break;
+            }
+            if out.len().saturating_add(bytes_read as usize) > MAX_SYSTEM_BACKEND_READ_BYTES {
+                return Err(format!(
+                    "Tệp '{}' vượt giới hạn đọc an toàn {} byte trong lúc đọc.",
+                    path.display(),
+                    MAX_SYSTEM_BACKEND_READ_BYTES
+                ));
+            }
+            out.extend_from_slice(&chunk[..bytes_read as usize]);
+        }
+
+        Ok(out)
     }
 
     fn list_root_entries(&self, drive_letter: char) -> Result<Vec<String>, String> {
@@ -1644,10 +1814,12 @@ impl SystemBackend for Win32Backend {
         let recycle_sddl = self.read_sddl(drive_letter, "$RECYCLE.BIN")?;
         let svi_sddl = self.read_sddl(drive_letter, "System Volume Information")?;
 
-        // Check volume read-only flag without requiring write access
-        let root_w = to_wide_null(&format!("{}:\\", drive_letter.to_ascii_uppercase()));
+        // Check volume read-only flag without requiring write access (`FILE_READ_ONLY_VOLUME`
+        // plus immediate `IOCTL_DISK_IS_WRITABLE` check for `DISK_ATTRIBUTE_READ_ONLY` volumes).
+        let letter = drive_letter.to_ascii_uppercase();
+        let root_w = to_wide_null(&format!("{}:\\", letter));
         let mut fs_flags = 0u32;
-        let volume_readonly = unsafe {
+        let mut volume_readonly = unsafe {
             GetVolumeInformationW(
                 root_w.as_ptr(),
                 null_mut(),
@@ -1660,6 +1832,39 @@ impl SystemBackend for Win32Backend {
             ) != 0
                 && (fs_flags & FILE_READ_ONLY_VOLUME) != 0
         };
+        if !volume_readonly {
+            let vol_path_w = to_wide_null(&format!("\\\\.\\{}:", letter));
+            let vol_handle = unsafe {
+                CreateFileW(
+                    vol_path_w.as_ptr(),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    null(),
+                    OPEN_EXISTING,
+                    0,
+                    null_mut(),
+                )
+            };
+            if vol_handle != INVALID_HANDLE_VALUE && !vol_handle.is_null() {
+                let _vol_guard = OwnedHandle(vol_handle);
+                let mut ret = 0u32;
+                let writable_ok = unsafe {
+                    DeviceIoControl(
+                        vol_handle,
+                        IOCTL_DISK_IS_WRITABLE,
+                        null(),
+                        0,
+                        null_mut(),
+                        0,
+                        &mut ret,
+                        null_mut(),
+                    )
+                };
+                if writable_ok == 0 && unsafe { GetLastError() } == ERROR_WRITE_PROTECT {
+                    volume_readonly = true;
+                }
+            }
+        }
 
         Ok(evaluate_effective_access_from_sddls(
             &root_sddl,
@@ -1668,6 +1873,51 @@ impl SystemBackend for Win32Backend {
             &svi_sddl,
             volume_readonly,
         ))
+    }
+
+    fn is_non_reparse_directory(&self, path: &Path) -> Result<bool, String> {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim().strip_prefix(r"\\?\").unwrap_or(raw.trim());
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let letter = (bytes[0] as char).to_ascii_uppercase();
+            let mut cur = PathBuf::from(format!("{}:\\", letter));
+            match query_path_attributes_no_follow(&cur)? {
+                Some(attrs)
+                    if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+                        && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 => {}
+                _ => return Ok(false),
+            }
+
+            let rest = trimmed[2..].trim_matches(['\\', '/']);
+            if !rest.is_empty() {
+                for seg in rest.split(['\\', '/']).filter(|s| !s.is_empty()) {
+                    if seg == "." || seg == ".." {
+                        return Ok(false);
+                    }
+                    cur.push(seg);
+                    match query_path_attributes_no_follow(&cur)? {
+                        Some(attrs)
+                            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+                                && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 => {}
+                        _ => return Ok(false),
+                    }
+                }
+            }
+            return Ok(true);
+        }
+
+        match query_path_attributes_no_follow(path)? {
+            Some(attrs) => {
+                Ok((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+                    && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+            }
+            None => Ok(false),
+        }
     }
 
     fn enable_bitlocker_to_go(

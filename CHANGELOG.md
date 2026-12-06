@@ -4,9 +4,52 @@ All notable changes to **USB An Toàn** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.3.5] - 2026-12-06
+
+**Deep Shield Bypass Closures, Windows Keygen/Signing Isolation, Live MSI OS/Install Verification, Win32 Auto-Guard/Scroll Fixes & Web UI Hardening** — closes Zip Cloaking, OOXML `aFChunk`/non-XML, nested ZIP/PDF stream limit, and `> 64 MiB` large-file scan/copy gaps; adds hardware-identity, `volume_readonly`, and non-reparse directory checks to `VerifyEngine`; hardens `watch` (`flock` + `clean_usb_filtered`), `keygen` (identical-path check + Windows Owner-only DACL), and `usbat-cli ui` (port-scoped cookie, graceful job drain, `badgeOnly` restore sync, busy guards, and 13-check Playwright QA); fixes Win32 Auto-Guard queue/redraw/scrollbar-width bugs; fixes WiX MSI Windows 10/11/Server 2025 OS LaunchCondition + adds opt-in `ENABLEAUTOSTART=1` + live CI `msiexec /i`/`/x` verification; strips placeholder WDAC signer on `-CertPath`; enforces out-of-`DistDir` signing keys + signed `PilotBundle.zip` repacking in `sign_release.ps1`; and locks CI Cargo builds (`--locked`), release tag parity, and 2-layer XDG `install.sh` escaping (`v3.3.5` / `3.3.5.0`).
+
+### Security & Core (`usbat-core`)
+
+- **Deep Shield Bypass Closures (`crates/usbat-core/src/shield.rs`, `vault.rs`):**
+  - **Zip Cloaking (`CORE-H1`):** Inspects raw Local File Headers (`PK\x03\x04`) and Central Directory File Headers (`PK\x01\x02`), flagging name/size/offset mismatches and unindexed `PK\x03\x04` entries hidden outside the central directory.
+  - **OOXML `aFChunk` / `package` & Non-XML Parts (`CORE-H2`):** Strips and blocks `aFChunk` (`altChunk`), `package`, and `olepackage` relationships/entries during inspection & disarming, and scans non-XML entries inside OOXML packages for disguised executables or dangerous scripts.
+  - **Fail-Closed Depth & PDF Stream Ceilings (`CORE-M3`):** Nested `.zip` inspection exceeding max depth `2` and PDF `/FlateDecode` streams exceeding decode/stream limits or malformed bounds now fail closed with explicit `Suspicious`/`High` findings instead of silently passing.
+  - **`> 64 MiB` Large-File Boundary & Single-Handle Copy (`CORE-H3`):** Streams `> 64 MiB` OLE2/RTF files through a `4 KiB`-overlapped sliding window to catch macro/object vectors past the 64 MiB mark, and copies clean `> 64 MiB` files in `safe_copy_from_usb` using a single verified file handle rather than separate inspect/copy opens.
+- **Selective Auto-Clean, Bundle Isolation & Windows DACL Helper (`crates/usbat-core/src/vault.rs`, `lib.rs`):**
+  - Added `clean_usb_filtered` (per-finding quarantine predicate plus parent non-symlink re-checks before unlinking/quarantining) and `apply_windows_owner_only_dacl` (`#[cfg(windows)]` Protected Owner-only NTFS DACL helper); re-exported `pub use zeroize::Zeroizing;` from `usbat-core`.
+  - Confined recursive `.app`/`.workflow`/`.action` bundle restoration inside `restore_from_quarantine` so canonicalized child entries cannot escape the bundle root via symlinks.
+- **`VerifyEngine` Hardware Identity, Read-Only & Reparse Hardening (`crates/usbat-core/src/pipeline.rs`, `acl.rs`, `backend/mod.rs`, `backend/mock.rs`, `backend/win32.rs`):**
+  - `VerifyEngine` verifies signed `usb_serial_sha256` and `volume_label`, checks `EffectiveAccessProbe.volume_readonly` for `ReadOnlyDistribution` profiles, asserts `is_non_reparse_directory` on root/data/system folders, and enforces a bounded `16 MiB` `read_file` cap when reading manifests.
+  - Added regression scenarios across `crates/usbat-core/tests/hardening_v331_test.rs`.
+
+### CLI, Web UI & Win32 GUI (`usbat-cli`, `usbat-gui`)
+
+- **Selective Watch Filter, `flock` Lockfile & Keygen Hardening (`crates/usbat-cli/src/watch.rs`, `main.rs`):**
+  - `watch --auto-clean` now quarantines exclusively per-finding matches via `clean_usb_filtered`; Unix `watch.lock` uses non-blocking `flock(LOCK_EX | LOCK_NB)` preventing stale PID-reuse lockouts after `SIGINT` or reboot.
+  - `usbat-cli keygen` rejects identical `--out-private` and `--out-public` paths, wraps Unix key bytes in `Zeroizing`, and enforces `apply_windows_owner_only_dacl` on Windows.
+- **Port-Scoped Cookie, Graceful Job Drain & Web UI Polish (`crates/usbat-cli/src/webui.rs`, `webui_html.rs`):**
+  - Scoped session cookies per port (`usbat_session_<port>`) so parallel instances on `127.0.0.1` never collide; `POST /api/shutdown` and idle timeout wait for `active_jobs` to drain gracefully (bounded `5s`).
+  - Restoring a quarantined item calls `silentScanUsb(target, false, false, { badgeOnly: true })` so USB status badges refresh immediately without clobbering `#resultHeadline` (`"Đã khôi phục tệp từ Kho Cách Ly"`); `#applyManualBtn`, `#clearManualBtn`, and `#shutdownBtn` guard `state.busy`; inline confirmations manage focus & `Escape` cleanly with ARIA labels.
+- **Win32 Auto-Guard Queue & HiDPI Redraw Fixes (`crates/usbat-gui/src/win32_ui.rs`, `formatters.rs`):**
+  - Preserved pending Auto-Guard queue entries on error/busy paths and re-verified `UsbDriveIdentity` immediately before auto-clean; used `BeginDeferWindowPos`/`EndDeferWindowPos` + `RedrawWindow` to eliminate HiDPI scroll ghosting, compensated `WS_VSCROLL` width via `compute_clamped_outer_window_size`, used `MonitorFromRect` on `WM_DPICHANGED`, added Tab auto-scroll + `DM_GETDEFID` handling, passed `null_mut()` owner on duplicate-instance dialog, and fixed `OPAQUE` confirm dialog label brush.
+
+### Deployment, Signing, CI & Pilot (`deploy/`, `scripts/`, `.github/`, `docs/`, `plans/`)
+
+- **WiX v4 MSI LaunchCondition Fix & `ENABLEAUTOSTART=1` (`deploy/wix/USBAnToan_v3.wxs`):**
+  - Replaced `VersionNT64 >= 603 AND WindowsBuild >= 17763` (which failed on Win10/11/Server 2025 due to msiexec's `WindowsBuild=9600` compatibility shim) with 64-bit `RegistrySearch` properties (`WIN_MAJOR_VER`, `WIN_BUILD_NUM` from `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`) and `Installed OR (VersionNT64 AND ((WIN_MAJOR_VER = "#10" AND WIN_BUILD_NUM >= 17763) OR WIN_MAJOR_VER >= "#11"))`.
+  - Added opt-in `ENABLEAUTOSTART` (`0` default, preserved via `PREV_ENABLE_AUTOSTART`) creating `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\USBAnToanAutoGuard` (`"...\USBAnToan_v3.exe" --watch-bg`) for AppLocker/WDAC `-Mode Enforce` endpoints.
+- **WDAC `-CertPath` Placeholder Strip & Enterprise Autostart Docs (`deploy/gpo-wdac/`):**
+  - `Apply-USBAnToan-Baseline.ps1` strips the all-zero `ID_SIGNER_USBANTOAN_INTERNAL_PKI` signer/AllowedSigner nodes prior to `Add-SignerRule` whenever `-CertPath` is provided; updated baseline policies and docs (`3.3.5` / `3.3.5.0`, preserving `ProductName="USB An Toan v3.3"` and AppLocker `LowSection="3.3.0.0"`).
+- **Offline Signing Key Isolation & Signed Bundle Re-Pack (`scripts/sign_release.ps1`):**
+  - Rejected missing or in-`$DistDir` `-Ed25519PrivateKeyPath` (even with `-GenerateEd25519KeyIfMissing`) and re-packed `*PilotBundle*.zip` with Authenticode-signed `.exe`/`.msi` binaries BEFORE computing `sbom.cdx.json` and `SHA256SUMS.txt`.
+- **Fail-Closed VHDX Pilot (`scripts/Run-WindowsVHDX-Pilot.ps1`):**
+  - Fixed `G5-06` to fail closed if `Get-Acl`/`icacls` fails on any of the 4 targets (removing the old `AccessDenied` bypass), added `try/catch` + 5-attempt `Remove-Item` retry to `G5-07`, and passed `--allow-fixed-usb` conditionally only when a VHDX is classified fixed (`removable_media == false`).
+- **CI Supply-Chain, Linux 2-Layer XDG, Live MSI Smoke & 13-Check Playwright Gate (`.github/workflows/ci-release.yml`, `scripts/verify_webui_playwright.py`):**
+  - Added `--locked` to all 12 `cargo` invocations, enforced release tag parity against `Cargo.toml`, fixed Linux `install.sh` 2-layer XDG `Exec=` escaping verified under special-character `$HOME` (` `, `%`, `"`, `$`, `` ` ``, `\`) with GLib `GKeyFile` + `desktop-file-validate`, added live Windows CI silent `msiexec /i` + `ENABLEAUTOSTART=1` + `msiexec /x` smoke tests, tightened Playwright desktop touch targets to `>= 36.0px` + Check 12 `console_issues == 0`/`failed_requests == 0` + Check 13 manual-path & quarantine restore E2E (`13/13`), corrected docs from `SetSecurityInfo` to `SetKernelObjectSecurity` and `G1–G5` to `G1–G6`, and expanded `QA_CHECKLIST.md` to 84 scenarios (`SC-01`–`SC-84`).
+
 ## [3.3.4] - 2026-12-06
 
-**Full Live VHDX NTFS Pilot, Win32 `SetSecurityInfo` ACLs, HiDPI Vertical Scroll, Keygen/Signing Hardening & CI Parity** — unlocks real end-to-end 11/11-step NTFS provisioning, ACL verification, offline tamper recovery, and dual-entry audit verification on ephemeral Windows VHDX CI runners (`overall_status == PASS`), hardens cryptographic key/audit/signing temp file handling, adds Win32 HiDPI vertical scrolling and UX safeguards, and strengthens macOS/MSI CI verification (`v3.3.4` / `3.3.4.0`).
+**Full Live VHDX NTFS Pilot, Win32 `SetKernelObjectSecurity` ACLs, HiDPI Vertical Scroll, Keygen/Signing Hardening & CI Parity** — unlocks real end-to-end 11/11-step NTFS provisioning, ACL verification, offline tamper recovery, and dual-entry audit verification on ephemeral Windows VHDX CI runners (`overall_status == PASS`), hardens cryptographic key/audit/signing temp file handling, adds Win32 HiDPI vertical scrolling and UX safeguards, and strengthens macOS/MSI CI verification (`v3.3.4` / `3.3.4.0`).
 
 ### Security & Core (`usbat-core`, `usbat-cli`, `scripts/`)
 

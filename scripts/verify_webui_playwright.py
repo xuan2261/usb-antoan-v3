@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-USB An Toàn v3.3.4 — Live Headless Chrome Playwright UI, WCAG & E2E Verification Gate
+USB An Toàn v3.3.5 — Live Headless Chrome Playwright UI, WCAG & E2E Verification Gate
 
 Spawns a real `usbat-cli ui --no-open --no-idle-exit` loopback server, drives a
 real headless Chromium/Chrome browser via `playwright.sync_api`, and fails closed
-if ANY of the 12 browser, accessibility, responsive, security, or behavioral
+if ANY of the 13 browser, accessibility, responsive, security, or behavioral
 checks fail.
 
 CLI interface:
@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -47,7 +48,7 @@ except ImportError as exc:  # pragma: no cover
     )
     sys.exit(1)
 
-TOOL_VERSION = "3.3.4"
+TOOL_VERSION = "3.3.5"
 DEFAULT_CHROME_CANDIDATES = (
     "/usr/bin/google-chrome",
     "/usr/bin/chromium",
@@ -806,11 +807,11 @@ def run_browser_checks(
                 )
 
                 # ------------------------------------------------------------
-                # 5. touch_targets (1440x900 >= 34px, 375x812 >= 44px)
+                # 5. touch_targets (1440x900 >= 36px, 375x812 >= 44px)
                 # ------------------------------------------------------------
                 page.set_viewport_size({"width": 1440, "height": 900})
                 page.wait_for_timeout(40)
-                tt_desktop = page.evaluate(JS_TOUCH_TARGETS, 34.0)
+                tt_desktop = page.evaluate(JS_TOUCH_TARGETS, 36.0)
 
                 page.set_viewport_size({"width": 375, "height": 812})
                 page.wait_for_timeout(40)
@@ -940,7 +941,7 @@ def run_browser_checks(
                 drawer_contrast_light = page.evaluate(
                     JS_WCAG_CONTRAST, {"minRatio": 4.5, "darkFallback": False}
                 )
-                drawer_touch = page.evaluate(JS_TOUCH_TARGETS, 34.0)
+                drawer_touch = page.evaluate(JS_TOUCH_TARGETS, 36.0)
 
                 summary.click()
                 closed_ok = drawer.get_attribute("open") is None
@@ -1283,20 +1284,212 @@ def run_browser_checks(
                     and cancel_gone
                     and server_alive
                     and ui_active
+                    and len(console_issues) == 0
+                    and len(failed_requests) == 0
                     and len(page_errors) == 0
                     and len(non_loopback_requests) == 0
                 )
+                c12_detail = (
+                    f"native_dialogs={len(native_dialogs)}, inline_appeared={inline_appeared}, "
+                    f"cancel_gone={cancel_gone}, server_alive={server_alive}, ui_active={ui_active}, "
+                    f"console_issues={len(console_issues)}, failed_requests={len(failed_requests)}, "
+                    f"page_errors={len(page_errors)}, non_loopback={len(non_loopback_requests)}"
+                )
+                if not c12_ok and (console_issues or failed_requests or page_errors):
+                    c12_detail += (
+                        f" | console={console_issues[:3]} failed={failed_requests[:3]} "
+                        f"page_errs={page_errors[:3]}"
+                    )
                 checks.append(
                     CheckResult(
                         id="inline_confirm_no_native_dialog",
                         passed=c12_ok,
-                        detail=(
-                            f"native_dialogs={len(native_dialogs)}, inline_appeared={inline_appeared}, "
-                            f"cancel_gone={cancel_gone}, server_alive={server_alive}, ui_active={ui_active}, "
-                            f"page_errors={len(page_errors)}, non_loopback={len(non_loopback_requests)}"
-                        ),
+                        detail=c12_detail,
                     )
                 )
+
+                # ------------------------------------------------------------
+                # 13. manual_path_quarantine_restore_e2e
+                # ------------------------------------------------------------
+                try:
+                    with tempfile.TemporaryDirectory(prefix="usbat_pw_e2e_") as tmp_dir:
+                        sandbox_dir = Path(tmp_dir).resolve()
+                        sandbox_str = str(sandbox_dir)
+                        clean_doc = sandbox_dir / "clean_note.txt"
+                        clean_doc.write_text(
+                            f"USB An Toan v{TOOL_VERSION} Playwright E2E clean document\n",
+                            encoding="utf-8",
+                        )
+                        fake_pe = bytearray(128)
+                        fake_pe[0:2] = b"MZ"
+                        fake_pe[0x3C] = 0x40
+                        fake_pe[0x40:0x46] = b"PE\x00\x00\x64\x86"
+                        disguised_pdf = sandbox_dir / "FakePayload.pdf"
+                        disguised_pdf.write_bytes(bytes(fake_pe))
+
+                        adv_drawer = page.locator("#advancedDrawer")
+                        adv_summary = page.locator("#advancedDrawer > summary")
+                        if adv_drawer.get_attribute("open") is None:
+                            adv_summary.click()
+                            wait_until_eval(
+                                page,
+                                "() => document.getElementById('advancedDrawer').hasAttribute('open')",
+                                timeout_ms=3000,
+                                desc="open advancedDrawer for Check 13",
+                            )
+
+                        page.locator("#manualPathInput").fill(sandbox_str)
+                        with page.expect_response(
+                            lambda r: r.url.endswith("/api/scan") and r.status == 200,
+                            timeout=10000,
+                        ):
+                            page.locator("#applyManualBtn").click()
+
+                        wait_until_eval(
+                            page,
+                            f"""() => {{
+                              const btn = document.getElementById('applyManualBtn');
+                              const items = Array.from(document.querySelectorAll('#usbListContainer .usb-item'));
+                              const target = items.find((it) => it.textContent.includes({json.dumps(sandbox_str)}));
+                              return Boolean(btn && !btn.disabled && target && target.querySelector('.pill-crimson'));
+                            }}""",
+                            timeout_ms=8000,
+                            desc="applyManualBtn scan detects threat badge",
+                        )
+                        dismiss_toast_if_visible(page)
+
+                        with page.expect_response(
+                            lambda r: r.url.endswith("/api/oneclick-clean") and r.status == 200,
+                            timeout=10000,
+                        ):
+                            page.locator("#btnClean").click()
+
+                        wait_until_eval(
+                            page,
+                            f"""() => {{
+                              const qBtn = document.getElementById('loadQuarantineBtn');
+                              const items = Array.from(document.querySelectorAll('#usbListContainer .usb-item'));
+                              const target = items.find((it) => it.textContent.includes({json.dumps(sandbox_str)}));
+                              return Boolean(qBtn && !qBtn.disabled && target && !target.querySelector('.pill-crimson'));
+                            }}""",
+                            timeout_ms=8000,
+                            desc="oneclick-clean moves threat to quarantine",
+                        )
+                        cleaned_on_disk = (
+                            not disguised_pdf.exists()
+                            and (sandbox_dir / ".usbat_quarantine").is_dir()
+                            and clean_doc.is_file()
+                        )
+
+                        with page.expect_response(
+                            lambda r: r.url.endswith("/api/quarantine") and r.status == 200,
+                            timeout=10000,
+                        ):
+                            page.locator("#loadQuarantineBtn").click()
+
+                        wait_until_eval(
+                            page,
+                            "() => document.querySelectorAll('#quarantineList .q-item').length >= 1 && !document.getElementById('loadQuarantineBtn').disabled",
+                            timeout_ms=6000,
+                            desc="quarantineList renders quarantined item",
+                        )
+
+                        q_item = page.locator("#quarantineList .q-item").first
+                        q_item.locator("button", has_text=re.compile(r"^Khôi phục$")).click()
+                        confirm_restore_btn = q_item.locator(
+                            "button", has_text=re.compile(r"^Xác nhận khôi phục$")
+                        )
+                        confirm_restore_btn.wait_for(state="visible", timeout=3000)
+
+                        with page.expect_response(
+                            lambda r: r.url.endswith("/api/restore") and r.status == 200,
+                            timeout=10000,
+                        ) as restore_resp_info:
+                            confirm_restore_btn.click()
+
+                        restore_payload = restore_resp_info.value.json()
+                        restored_rel = (restore_payload.get("report") or {}).get("restored_to") or ""
+
+                        wait_until_eval(
+                            page,
+                            f"""() => {{
+                              const btn = document.getElementById('btnClean');
+                              const qItems = document.querySelectorAll('#quarantineList .q-item');
+                              const items = Array.from(document.querySelectorAll('#usbListContainer .usb-item'));
+                              const target = items.find((it) => it.textContent.includes({json.dumps(sandbox_str)}));
+                              return Boolean(btn && !btn.disabled && qItems.length === 0 && target && target.querySelector('.pill-crimson'));
+                            }}""",
+                            timeout_ms=10000,
+                            desc="post-restore quarantine empty and USB badge updated to crimson",
+                        )
+                        page.wait_for_timeout(120)
+
+                        restore_headline = page.locator("#resultHeadline").inner_text().strip()
+                        restored_badge_text = page.evaluate(
+                            f"""() => {{
+                              const items = Array.from(document.querySelectorAll('#usbListContainer .usb-item'));
+                              const target = items.find((it) => it.textContent.includes({json.dumps(sandbox_str)}));
+                              const pill = target ? target.querySelector('.pill-crimson') : null;
+                              return pill ? pill.innerText.trim() : '';
+                            }}"""
+                        )
+                        restored_path = (sandbox_dir / restored_rel).resolve() if restored_rel else None
+                        restored_exists = bool(
+                            restored_rel
+                            and restored_path is not None
+                            and sandbox_dir in restored_path.parents
+                            and ".usbat_quarantine" not in restored_path.parts
+                            and restored_path.is_file()
+                        )
+
+                        dismiss_toast_if_visible(page)
+                        page.locator("#clearManualBtn").click()
+                        wait_until_eval(
+                            page,
+                            "() => (document.getElementById('manualPathInput').value || '') === ''",
+                            timeout_ms=3000,
+                            desc="clearManualBtn resets input",
+                        )
+                        if adv_drawer.get_attribute("open") is not None:
+                            adv_summary.click()
+
+                        c13_ok = (
+                            cleaned_on_disk
+                            and restored_exists
+                            and restore_headline == "Đã khôi phục tệp từ Kho Cách Ly"
+                            and "virus" in restored_badge_text.lower()
+                            and len(native_dialogs) == 0
+                            and len(console_issues) == 0
+                            and len(page_errors) == 0
+                            and len(failed_requests) == 0
+                            and len(non_loopback_requests) == 0
+                        )
+                        c13_detail = (
+                            f"cleaned={cleaned_on_disk}, restored_exists={restored_exists}, "
+                            f"headline={restore_headline!r}, badge={restored_badge_text!r}, "
+                            f"console_issues={len(console_issues)}, failed_requests={len(failed_requests)}, "
+                            f"page_errors={len(page_errors)}, native_dialogs={len(native_dialogs)}"
+                        )
+                        if not c13_ok and (console_issues or failed_requests or page_errors):
+                            c13_detail += (
+                                f" | console={console_issues[:3]} failed={failed_requests[:3]} "
+                                f"page_errs={page_errors[:3]}"
+                            )
+                        checks.append(
+                            CheckResult(
+                                id="manual_path_quarantine_restore_e2e",
+                                passed=c13_ok,
+                                detail=c13_detail,
+                            )
+                        )
+                except Exception as exc:
+                    checks.append(
+                        CheckResult(
+                            id="manual_path_quarantine_restore_e2e",
+                            passed=False,
+                            detail=f"Exception during manual path / quarantine restore E2E: {exc}",
+                        )
+                    )
 
                 context.close()
             finally:
@@ -1344,7 +1537,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "version": TOOL_VERSION,
                         "error": err_msg,
                         "checks_passed": 0,
-                        "checks_total": 12,
+                        "checks_total": 13,
                         "checks": [],
                     },
                     indent=2,
@@ -1373,7 +1566,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "binary": str(bin_path),
                         "error": str(exc),
                         "checks_passed": 0,
-                        "checks_total": 12,
+                        "checks_total": 13,
                         "checks": [],
                     },
                     indent=2,
@@ -1386,7 +1579,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     passed_count = sum(1 for c in checks if c.passed)
     total_count = len(checks)
-    all_ok = passed_count == total_count and total_count == 12
+    all_ok = passed_count == total_count and total_count == 13
 
     if args.json:
         print(

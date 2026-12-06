@@ -8,10 +8,10 @@
 
 use std::collections::HashSet;
 use std::env;
-#[cfg(windows)]
-use std::fs::File;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use usbat_core::mount::{discover_mounted_usbs, MountedUsbInfo};
 use usbat_core::shield::{ThreatFinding, ThreatKind};
-use usbat_core::vault::{clean_usb, scan_usb, CleanReport, ScanReport, ScanVerdict};
+use usbat_core::vault::{clean_usb_filtered, scan_usb, CleanReport, ScanReport, ScanVerdict};
 use usbat_core::TOOL_VERSION;
 
 use crate::{
@@ -101,43 +101,60 @@ struct WatchStartNotice {
     auto_clean: bool,
 }
 
+#[cfg(unix)]
+mod unix_flock {
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::io::AsRawFd;
+
+    const LOCK_EX: std::ffi::c_int = 2;
+    const LOCK_NB: std::ffi::c_int = 4;
+    const LOCK_UN: std::ffi::c_int = 8;
+
+    unsafe extern "C" {
+        fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    pub(super) fn try_lock_exclusive_nonblocking(file: &File) -> Result<bool, io::Error> {
+        let fd = file.as_raw_fd();
+        loop {
+            let rc = unsafe { flock(fd, LOCK_EX | LOCK_NB) };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+    }
+
+    pub(super) fn unlock(file: &File) {
+        unsafe {
+            let _ = flock(file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct WatchInstanceLock {
     path: PathBuf,
-    #[cfg(windows)]
     _file: File,
-    #[cfg(not(windows))]
-    token: String,
-}
-
-#[cfg(not(windows))]
-fn active_watch_tokens() -> &'static std::sync::Mutex<HashSet<String>> {
-    use std::sync::{Mutex, OnceLock};
-    static ACTIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 impl Drop for WatchInstanceLock {
     fn drop(&mut self) {
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            if let Ok(mut guard) = active_watch_tokens().lock() {
-                guard.remove(&self.token);
-            }
-            if let Ok(content) = fs::read_to_string(&self.path) {
-                let mut lines = content.lines();
-                let _pid = lines.next();
-                let file_tok = lines.next().map(str::trim);
-                if file_tok == Some(self.token.as_str()) {
-                    let _ = fs::remove_file(&self.path);
-                }
-            }
+            unix_flock::unlock(&self._file);
         }
-        #[cfg(windows)]
-        {
-            // Keep path cleanup best-effort; handle drops right after this body.
-            let _ = &self.path;
-        }
+        // Keep the lockfile inode in place on drop so concurrent openers synchronize cleanly
+        // on the OS lock without unlink races; the kernel also releases flock on crash/signal.
+        let _ = &self.path;
     }
 }
 
@@ -195,40 +212,6 @@ fn default_watch_lock_path() -> PathBuf {
     env::temp_dir().join(format!("usbat_watch_{tag}.lock"))
 }
 
-#[cfg(not(windows))]
-fn is_unix_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-        if !proc_dir.exists() {
-            return false;
-        }
-        // Treat zombies ('Z') as dead so stale locks recover cleanly.
-        if let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) {
-            if let Some(after_comm) = stat.rsplit_once(')') {
-                if after_comm.1.trim_start().starts_with('Z') {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        std::process::Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-}
-
 fn acquire_watch_lock_at(lock_path: &Path) -> Result<WatchInstanceLock, String> {
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Ok(meta) = fs::symlink_metadata(parent) {
@@ -248,7 +231,7 @@ fn acquire_watch_lock_at(lock_path: &Path) -> Result<WatchInstanceLock, String> 
                 ));
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         if parent.file_name().and_then(|s| s.to_str()) == Some(".usbat") {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
@@ -261,7 +244,7 @@ fn acquire_watch_lock_at(lock_path: &Path) -> Result<WatchInstanceLock, String> 
         if let Ok(meta) = fs::symlink_metadata(lock_path) {
             if meta.file_type().is_symlink() {
                 return Err(format!(
-                    "Từ chối khóa phiên Auto-Guard vì '{}' là liên kết tượng trưng.",
+                    "Từ chối khóa phiên Auto-Guard vì '{}' là liên kết tượng trưng (symlink).",
                     lock_path.display()
                 ));
             }
@@ -284,79 +267,84 @@ fn acquire_watch_lock_at(lock_path: &Path) -> Result<WatchInstanceLock, String> 
         })
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        use rand::RngCore;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-        let my_pid = std::process::id();
-        let mut tok_bytes = [0u8; 8];
-        rand::rngs::OsRng.fill_bytes(&mut tok_bytes);
-        let my_token = hex::encode(tok_bytes);
-
-        for attempt in 0..3 {
-            if let Ok(meta) = fs::symlink_metadata(lock_path) {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "Từ chối khóa phiên Auto-Guard vì '{}' là liên kết tượng trưng.",
-                        lock_path.display()
-                    ));
-                }
+        if let Ok(meta) = fs::symlink_metadata(lock_path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Từ chối khóa phiên Auto-Guard vì '{}' là liên kết tượng trưng (symlink).",
+                    lock_path.display()
+                ));
             }
-
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(lock_path)
-            {
-                Ok(mut f) => {
-                    if let Ok(mut guard) = active_watch_tokens().lock() {
-                        guard.insert(my_token.clone());
-                    }
-                    let _ = writeln!(f, "{my_pid}\n{my_token}");
-                    let _ = f.sync_all();
-                    return Ok(WatchInstanceLock {
-                        path: lock_path.to_path_buf(),
-                        token: my_token,
-                    });
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    let mut raw = fs::read_to_string(lock_path).unwrap_or_default();
-                    if raw.trim().is_empty() && attempt == 0 {
-                        thread::sleep(Duration::from_millis(40));
-                        raw = fs::read_to_string(lock_path).unwrap_or_default();
-                    }
-                    let mut lines = raw.lines();
-                    let existing_pid = lines.next().and_then(|s| s.trim().parse::<u32>().ok());
-                    let existing_tok = lines.next().map(str::trim);
-                    if let Some(pid) = existing_pid {
-                        let same_proc_active = pid == my_pid
-                            && existing_tok.is_some_and(|t| {
-                                active_watch_tokens()
-                                    .lock()
-                                    .map(|g| g.contains(t))
-                                    .unwrap_or(false)
-                            });
-                        let other_proc_alive = pid != my_pid && is_unix_pid_alive(pid);
-                        if same_proc_active || other_proc_alive {
-                            return Err(format!(
-                                "Auto-Guard (usbat-cli watch) đã có phiên khác đang chạy (PID {pid})."
-                            ));
-                        }
-                    }
-                    // Stale or corrupt lockfile from crashed process — clean up and retry.
-                    let _ = fs::remove_file(lock_path);
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "Không thể tạo tệp khóa phiên Auto-Guard '{}': {e}",
-                        lock_path.display()
-                    ));
-                }
+            if meta.is_dir() {
+                return Err(format!(
+                    "Khóa phiên Auto-Guard '{}' đang là thư mục, không thể mở khóa tệp.",
+                    lock_path.display()
+                ));
             }
         }
-        Err("Không thể chiếm quyền chạy đơn tiến trình Auto-Guard.".to_string())
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(usbat_core::audit::unix_o_nofollow_flag())
+            .open(lock_path)
+            .map_err(|e| {
+                format!(
+                    "Không thể mở tệp khóa phiên Auto-Guard '{}': {e}",
+                    lock_path.display()
+                )
+            })?;
+
+        let meta = file.metadata().map_err(|e| {
+            format!(
+                "Không thể kiểm tra tệp khóa phiên Auto-Guard '{}': {e}",
+                lock_path.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "Tệp khóa phiên Auto-Guard '{}' không phải tệp hợp lệ.",
+                lock_path.display()
+            ));
+        }
+
+        match unix_flock::try_lock_exclusive_nonblocking(&file) {
+            Ok(true) => {
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.flush();
+                let _ = file.sync_all();
+                Ok(WatchInstanceLock {
+                    path: lock_path.to_path_buf(),
+                    _file: file,
+                })
+            }
+            Ok(false) => {
+                let mut raw = String::new();
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = std::io::Read::by_ref(&mut file).take(64).read_to_string(&mut raw);
+                let pid_note = raw
+                    .lines()
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .map(|pid| format!(" (PID {pid})"))
+                    .unwrap_or_default();
+                Err(format!(
+                    "Auto-Guard (usbat-cli watch) đã có phiên khác đang chạy{pid_note}."
+                ))
+            }
+            Err(e) => Err(format!(
+                "Không thể khóa độc quyền (flock) tệp phiên Auto-Guard '{}': {e}",
+                lock_path.display()
+            )),
+        }
     }
 }
 
@@ -516,8 +504,8 @@ fn mount_identity_key(usb: &MountedUsbInfo) -> (String, String, Option<u64>) {
 }
 
 /// Evaluate added & removed USB mounts between two snapshots (keyed on `(mount_path, label, total_bytes)`),
-/// running read-only `scan_usb` (and selective `clean_usb` if `auto_clean` is true and
-/// high-confidence `quarantine_recommended` threats are found).
+/// running read-only `scan_usb` (and selective `clean_usb_filtered` if `auto_clean` is true and
+/// policy-approved `quarantine_recommended` threats are found).
 #[cfg(test)]
 pub fn process_mount_diff(
     previous: &[MountedUsbInfo],
@@ -680,14 +668,17 @@ fn inspect_attached_usb(
             let mut auto_cleaned = false;
             let mut clean_err: Option<String> = None;
 
+            let manifest_present = scan_report.manifest_present;
             let should_run_clean = auto_clean
                 && initial_verdict != ScanVerdict::Clean
                 && scan_report.findings.iter().any(|f| {
-                    should_auto_quarantine_finding(f, scan_report.manifest_present, auto_clean_all)
+                    should_auto_quarantine_finding(f, manifest_present, auto_clean_all)
                 });
 
             if should_run_clean {
-                match clean_usb(path, verifying_key_hex) {
+                match clean_usb_filtered(path, verifying_key_hex, |finding| {
+                    should_auto_quarantine_finding(finding, manifest_present, auto_clean_all)
+                }) {
                     Ok(cr) => {
                         auto_cleaned = true;
                         clean_report = Some(cr);
@@ -1160,6 +1151,70 @@ mod tests {
     }
 
     #[test]
+    fn autoclean_uses_clean_usb_filtered_to_preserve_disallowed_items_alongside_malware() {
+        // 1. Unsealed USB with BOTH a legitimate installer (`Installer.sh`) and a worm trap (`autorun.inf`):
+        //    --auto-clean (without --auto-clean-all) must quarantine ONLY `autorun.inf` and keep `Installer.sh`.
+        let dir_unsealed = tempdir().expect("unsealed mixed tempdir");
+        fs::write(dir_unsealed.path().join("Installer.sh"), b"#!/bin/sh\necho ok\n")
+            .expect("write Installer.sh");
+        fs::write(
+            dir_unsealed.path().join("autorun.inf"),
+            b"[AutoRun]\nopen=worm.exe\nshellexecute=worm.exe\n",
+        )
+        .expect("write malicious autorun.inf");
+        let usb_unsealed = fake_usb(dir_unsealed.path(), "MIXED_UNSEALED");
+
+        let ev_unsealed = process_mount_diff(&[], &[usb_unsealed], None, true, false);
+        assert_eq!(ev_unsealed.len(), 1);
+        assert!(ev_unsealed[0].auto_cleaned);
+        let cr_unsealed = ev_unsealed[0].clean_report.as_ref().expect("clean report");
+        assert_eq!(cr_unsealed.quarantined_count, 1);
+        assert!(!dir_unsealed.path().join("autorun.inf").exists());
+        assert!(dir_unsealed.path().join("Installer.sh").is_file());
+
+        // 2. Sealed USB with BOTH a newly added clean document (`BaoCao.txt`, InjectedUnauthorizedFile)
+        //    and a malicious shortcut (`Trap.lnk`): --auto-clean must quarantine ONLY `Trap.lnk`
+        //    and preserve `BaoCao.txt` and sealed `Original.txt`.
+        let dir_sealed = tempdir().expect("sealed mixed tempdir");
+        fs::write(dir_sealed.path().join("Original.txt"), b"Sealed doc").expect("write Original.txt");
+        let kp = usbat_core::manifest::generate_ed25519_keypair();
+        let sealed = usbat_core::vault::seal_usb(
+            dir_sealed.path(),
+            &kp.signing_key_hex,
+            "SEALED_MIXED",
+            false,
+        )
+        .expect("seal_usb");
+        assert!(sealed.sealed);
+
+        fs::write(dir_sealed.path().join("BaoCao.txt"), b"New user document")
+            .expect("write BaoCao.txt");
+        let mut trap_lnk = vec![
+            0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+        ];
+        trap_lnk.extend_from_slice(b"cmd.exe /c calc.exe");
+        fs::write(dir_sealed.path().join("Trap.lnk"), &trap_lnk).expect("write Trap.lnk");
+
+        let mut usb_sealed = fake_usb(dir_sealed.path(), "SEALED_MIXED");
+        usb_sealed.sealed = true;
+        let ev_sealed = process_mount_diff(
+            &[],
+            &[usb_sealed],
+            Some(&kp.verifying_key_hex),
+            true,
+            false,
+        );
+        assert_eq!(ev_sealed.len(), 1);
+        assert!(ev_sealed[0].auto_cleaned);
+        let cr_sealed = ev_sealed[0].clean_report.as_ref().expect("sealed clean report");
+        assert_eq!(cr_sealed.quarantined_count, 1);
+        assert!(!dir_sealed.path().join("Trap.lnk").exists());
+        assert!(dir_sealed.path().join("BaoCao.txt").is_file());
+        assert!(dir_sealed.path().join("Original.txt").is_file());
+    }
+
+    #[test]
     fn watch_single_instance_lock_prevents_double_run_and_recovers_stale_lock() {
         let dir = tempdir().expect("lock tempdir");
         let lock_path = dir.path().join("watch_test.lock");
@@ -1168,12 +1223,27 @@ mod tests {
         assert!(acquire_watch_lock_at(&lock_path).is_err());
         drop(guard);
 
-        // Stale dead PID lock on Unix recovers cleanly
-        #[cfg(not(windows))]
+        // Stale PID files (dead PID or reused live PID without an active flock) recover cleanly on Unix.
+        #[cfg(unix)]
         {
-            fs::write(&lock_path, "99999999\n").expect("write stale pid");
-            let guard2 = acquire_watch_lock_at(&lock_path).expect("stale lock recovers");
+            fs::write(&lock_path, "99999999\n").expect("write stale dead pid");
+            let guard2 = acquire_watch_lock_at(&lock_path).expect("stale dead pid recovers");
+            assert!(acquire_watch_lock_at(&lock_path).is_err());
             drop(guard2);
+
+            // Simulate PID reuse after crash/reboot: PID 1 or current PID written on disk, no active flock.
+            fs::write(&lock_path, format!("{}\n", std::process::id())).expect("write stale live pid");
+            let guard3 = acquire_watch_lock_at(&lock_path).expect("stale live pid without flock recovers");
+            drop(guard3);
+
+            // Symlink at lockfile path itself must be rejected (O_NOFOLLOW + symlink_metadata).
+            let target = dir.path().join("victim.txt");
+            fs::write(&target, b"SENTINEL").expect("write victim");
+            let sym_lock = dir.path().join("sym.lock");
+            std::os::unix::fs::symlink(&target, &sym_lock).expect("create symlink lock");
+            let err = acquire_watch_lock_at(&sym_lock).expect_err("must reject symlink lockfile");
+            assert!(err.contains("symlink"));
+            assert_eq!(fs::read(&target).expect("victim untouched"), b"SENTINEL");
         }
     }
 

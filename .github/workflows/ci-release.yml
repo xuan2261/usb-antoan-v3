@@ -1,4 +1,4 @@
-name: CI & Cross-OS Release (USB An Toan v3.3.4)
+name: CI & Cross-OS Release (USB An Toan v3.3.5)
 
 on:
   push:
@@ -27,6 +27,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Enforce tag-to-Cargo.toml version parity on tagged builds
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(/usr/bin/python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          EXPECTED_TAG="v${CARGO_VER}"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "ERROR: Tag '${GITHUB_REF_NAME}' does not match Cargo.toml workspace version '${EXPECTED_TAG}'" >&2
+            exit 1
+          fi
+          echo "[TAG OK] ${GITHUB_REF_NAME} == ${EXPECTED_TAG}"
+
       - name: Install Rust stable toolchain (with x86_64-pc-windows-gnu & clippy)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -48,13 +60,13 @@ jobs:
             desktop-file-utils
 
       - name: Run workspace tests on Linux (Gate G1 — One-Click, Autostart, Deep Shield, Mount & UI)
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Run Clippy with -D warnings on Linux host and Windows GNU cross-target
         run: |
           set -euo pipefail
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 
       - name: Validate embedded Web UI JavaScript syntax with node --check
         run: |
@@ -80,16 +92,16 @@ jobs:
               print(f"[JS OK] webui_html.rs script #{idx} passed node --check ({len(js)} chars)")
           PY
 
-      - name: Build native Linux x64 release CLI & double-click tarball (USBAnToan_v3.3.4_Linux_x64.tar.gz)
+      - name: Build native Linux x64 release CLI & double-click tarball (USBAnToan_v3.3.5_Linux_x64.tar.gz)
         run: |
           set -euo pipefail
-          cargo build --release -p usbat-cli
+          cargo build --locked --release -p usbat-cli
           mkdir -p dist
           cp target/release/usbat-cli dist/usbat-cli-linux-x86_64
           chmod 0755 dist/usbat-cli-linux-x86_64
           ./dist/usbat-cli-linux-x86_64 --version
 
-          PKG_ROOT="dist/linux-pkg/USBAnToan_v3.3.4_Linux_x64"
+          PKG_ROOT="dist/linux-pkg/USBAnToan_v3.3.5_Linux_x64"
           rm -rf dist/linux-pkg
           mkdir -p "$PKG_ROOT"
           cp dist/usbat-cli-linux-x86_64 "$PKG_ROOT/usbat-cli"
@@ -111,7 +123,7 @@ jobs:
           Version=1.0
           Name=USB An Toan v3.3
           GenericName=USB Security Shield
-          Comment=Bao ve USB 1 cham v3.3.4 (Quet & Lam sach, Bao ve USB, Lay tai lieu sach)
+          Comment=Bao ve USB 1 cham v3.3.5 (Quet & Lam sach, Bao ve USB, Lay tai lieu sach)
           Exec=sh -c "f=\\"\\${1#file://}\\"; cd \\"\\$(dirname \\"\\$f\\")\\" && exec ./Mo_USB_An_Toan.sh" _ %k
           Icon=drive-removable-media
           Terminal=false
@@ -131,11 +143,33 @@ jobs:
           BIN_PATH="${BIN_DIR}/usbat-cli"
           DESKTOP_PATH="${APP_DIR}/USBAnToan.desktop"
 
+          if [[ "$BIN_PATH" == *$'\n'* || "$BIN_PATH" == *$'\r'* ]]; then
+            echo "ERROR: Invalid control character in installation path: $BIN_PATH" >&2
+            exit 1
+          fi
+
           mkdir -p "$BIN_DIR" "$APP_DIR"
           install -m 0755 "${SCRIPT_DIR}/usbat-cli" "$BIN_PATH"
 
-          # Escape XDG Exec double-quoted special characters (\, ", $, `)
-          ESCAPED_BIN="$(printf '%s' "$BIN_PATH" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g' -e 's/`/\\`/g')"
+          # 2-layer XDG Desktop Entry Exec= double-quoted escaping (INI unescape first, then Exec quote parse + %%)
+          xdg_escape_exec_arg() {
+            local s="$1"
+            local out=""
+            local i ch
+            for (( i=0; i<${#s}; i++ )); do
+              ch="${s:i:1}"
+              case "$ch" in
+                '\') out+='\\\\' ;;
+                '"') out+='\\"' ;;
+                '`') out+='\\`' ;;
+                '$') out+='\\$' ;;
+                '%') out+='%%' ;;
+                *)   out+="$ch" ;;
+              esac
+            done
+            printf '%s' "$out"
+          }
+          ESCAPED_BIN="$(xdg_escape_exec_arg "$BIN_PATH")"
 
           cat <<DESKTOP_EOF > "$DESKTOP_PATH"
           [Desktop Entry]
@@ -143,7 +177,7 @@ jobs:
           Version=1.0
           Name=USB An Toan v3.3
           GenericName=USB Security Shield
-          Comment=Bao ve USB 1 cham v3.3.4 (Quet & Lam sach, Bao ve USB, Lay tai lieu sach)
+          Comment=Bao ve USB 1 cham v3.3.5 (Quet & Lam sach, Bao ve USB, Lay tai lieu sach)
           Exec="${ESCAPED_BIN}" ui
           Icon=drive-removable-media
           Terminal=false
@@ -166,17 +200,41 @@ jobs:
           chmod 0755 "$PKG_ROOT/install.sh"
           bash -n "$PKG_ROOT/install.sh"
 
-          # Verify ./install.sh end-to-end inside an isolated temporary HOME
-          TMP_HOME="$(mktemp -d)"
+          # Verify ./install.sh end-to-end inside an isolated HOME containing spaces, %, quotes, $, `, and \
+          TMP_BASE="$(mktemp -d)"
+          TMP_HOME="${TMP_BASE}/User 100% \"Quote\" \$Var \`Tick\` \\Slash"
           HOME="$TMP_HOME" "$PKG_ROOT/install.sh"
           test -x "$TMP_HOME/.local/bin/usbat-cli"
           "$TMP_HOME/.local/bin/usbat-cli" --version
           desktop-file-validate "$TMP_HOME/.local/share/applications/USBAnToan.desktop"
-          rm -rf "$TMP_HOME"
+          /usr/bin/python3 - "$TMP_HOME/.local/share/applications/USBAnToan.desktop" "$TMP_HOME/.local/bin/usbat-cli" <<'PY'
+          import ctypes, sys
+          glib = ctypes.CDLL("libglib-2.0.so.0")
+          glib.g_key_file_new.restype = ctypes.c_void_p
+          glib.g_key_file_load_from_file.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+          glib.g_key_file_load_from_file.restype = ctypes.c_int
+          glib.g_key_file_get_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p]
+          glib.g_key_file_get_string.restype = ctypes.c_char_p
+          glib.g_shell_parse_argv.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.POINTER(ctypes.c_char_p)), ctypes.c_void_p]
+          glib.g_shell_parse_argv.restype = ctypes.c_int
 
-          tar -C dist/linux-pkg -czf dist/USBAnToan_v3.3.4_Linux_x64.tar.gz USBAnToan_v3.3.4_Linux_x64
+          kf = glib.g_key_file_new()
+          assert glib.g_key_file_load_from_file(kf, sys.argv[1].encode(), 0, None), "GKeyFile load failed"
+          exec_val = glib.g_key_file_get_string(kf, b"Desktop Entry", b"Exec", None)
+          assert exec_val, "GKeyFile Exec returned NULL"
+          argc = ctypes.c_int()
+          argv = ctypes.POINTER(ctypes.c_char_p)()
+          assert glib.g_shell_parse_argv(exec_val, ctypes.byref(argc), ctypes.byref(argv), None), "g_shell_parse_argv failed"
+          assert argc.value == 2 and argv[0].decode() == sys.argv[2].replace("%", "%%") and argv[1].decode() == "ui", (
+              f"Unexpected parsed Exec argv: argc={argc.value}"
+          )
+          print(f"[XDG OK] Verified 2-layer Exec round-trip: {exec_val.decode()}")
+          PY
+          rm -rf "$TMP_BASE"
+
+          tar -C dist/linux-pkg -czf dist/USBAnToan_v3.3.5_Linux_x64.tar.gz USBAnToan_v3.3.5_Linux_x64
           rm -rf dist/linux-pkg
-          tar -tzf dist/USBAnToan_v3.3.4_Linux_x64.tar.gz
+          tar -tzf dist/USBAnToan_v3.3.5_Linux_x64.tar.gz
 
       - name: Smoke-test Linux x64 CLI (autostart status --json, list-usb --json & ui --smoke-test)
         run: |
@@ -211,7 +269,7 @@ jobs:
           /usr/bin/python3 scripts/docs_release_gate.py \
             --strict \
             --include-code \
-            --expected-version 3.3.4 \
+            --expected-version 3.3.5 \
             Cargo.toml crates/ deploy/ docs/ plans/ scripts/ README.md CHANGELOG.md .github/
 
       - name: Validate GPO/WDAC/AppLocker/SIEM XML and WiX v4 WXS well-formedness (Gate G4)
@@ -231,12 +289,12 @@ jobs:
           PY
 
       - name: Cross-build Windows x64 GNU release binaries (Gate G2)
-        run: cargo build --release --workspace --target x86_64-pc-windows-gnu
+        run: cargo build --locked --release --workspace --target x86_64-pc-windows-gnu
 
       - name: Verify PE32+ hardening, asInvoker manifest and brand sanitization (x86_64-pc-windows-gnu)
         run: |
           /usr/bin/python3 scripts/verify_pe_hardening.py \
-            --expected-version 3.3.4.0 \
+            --expected-version 3.3.5.0 \
             --expected-company USBAnToan \
             --expected-product "USB An Toan v3.3" \
             --expected-uac asInvoker \
@@ -251,7 +309,7 @@ jobs:
           retention-days: 30
           path: |
             dist/usbat-cli-linux-x86_64
-            dist/USBAnToan_v3.3.4_Linux_x64.tar.gz
+            dist/USBAnToan_v3.3.5_Linux_x64.tar.gz
 
   macos-build-test:
     name: macOS Universal (arm64 + x86_64) Build, .app Bundle, Clippy, Tests & UI Smoke
@@ -273,17 +331,17 @@ jobs:
           key: macos-universal-cli
 
       - name: Run Clippy with -D warnings on workspace (macOS)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests natively on macOS
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Build macOS Universal Mach-O CLI & signed USB An Toan.app bundle (AppIcon + LSUIElement)
         run: |
           set -euo pipefail
           uname -m
-          cargo build --release -p usbat-cli --target aarch64-apple-darwin
-          cargo build --release -p usbat-cli --target x86_64-apple-darwin
+          cargo build --locked --release -p usbat-cli --target aarch64-apple-darwin
+          cargo build --locked --release -p usbat-cli --target x86_64-apple-darwin
 
           mkdir -p dist
           lipo -create \
@@ -364,9 +422,9 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>vn.usbantoan.app</string>
             <key>CFBundleVersion</key>
-            <string>3.3.4</string>
+            <string>3.3.5</string>
             <key>CFBundleShortVersionString</key>
-            <string>3.3.4</string>
+            <string>3.3.5</string>
             <key>CFBundleExecutable</key>
             <string>USBAnToan</string>
             <key>CFBundleIconFile</key>
@@ -387,9 +445,9 @@ jobs:
           codesign --force --deep --sign - "$APP_BUNDLE"
           codesign --verify --deep --strict "$APP_BUNDLE"
 
-          (cd dist/macos-app && ditto -c -k --sequesterRsrc --keepParent "USB An Toan.app" "../USBAnToan_v3.3.4_macOS_Universal.zip")
+          (cd dist/macos-app && ditto -c -k --sequesterRsrc --keepParent "USB An Toan.app" "../USBAnToan_v3.3.5_macOS_Universal.zip")
           rm -rf dist/macos-app
-          unzip -l dist/USBAnToan_v3.3.4_macOS_Universal.zip
+          unzip -l dist/USBAnToan_v3.3.5_macOS_Universal.zip
 
       - name: Smoke-test macOS Universal CLI (autostart status --json, list-usb --json & ui --smoke-test)
         run: |
@@ -409,7 +467,7 @@ jobs:
           retention-days: 30
           path: |
             dist/usbat-cli-macos-universal
-            dist/USBAnToan_v3.3.4_macOS_Universal.zip
+            dist/USBAnToan_v3.3.5_macOS_Universal.zip
 
   windows-msvc-build-pilot:
     name: Windows x64 MSVC Build, Clippy, UI/Autostart Smoke, WiX v4 MSI & Live VHDX Pilot
@@ -469,23 +527,23 @@ jobs:
 
       - name: Run workspace tests natively on Windows x64 MSVC (Gate G1)
         run: |
-          cargo test --workspace --target x86_64-pc-windows-msvc
+          cargo test --locked --workspace --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Clippy with -D warnings on Windows x64 MSVC
         run: |
-          cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build native Windows x64 MSVC release binaries (Static CRT + CFG + CET)
         run: |
-          cargo build --release --workspace --target x86_64-pc-windows-msvc
+          cargo build --locked --release --workspace --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify PE32+ hardening, asInvoker, CFG (PE-12) & brand sanitization (MSVC)
         run: |
           python scripts/verify_pe_hardening.py `
-            --expected-version 3.3.4.0 `
+            --expected-version 3.3.5.0 `
             --expected-company USBAnToan `
             --expected-product "USB An Toan v3.3" `
             --expected-uac asInvoker `
@@ -638,16 +696,123 @@ jobs:
           if ($msiProps['ProductName'] -ne 'USB An Toan v3.3') {
             throw "Unexpected MSI ProductName: '$($msiProps['ProductName'])'"
           }
-          if ($msiProps['ProductVersion'] -ne '3.3.4.0') {
+          if ($msiProps['ProductVersion'] -ne '3.3.5.0') {
             throw "Unexpected MSI ProductVersion: '$($msiProps['ProductVersion'])'"
           }
           if ($msiProps['Manufacturer'] -ne 'USBAnToan') {
             throw "Unexpected MSI Manufacturer: '$($msiProps['Manufacturer'])'"
           }
+          if ($msiProps['ENABLEAUTOSTART'] -ne '0') {
+            throw "Unexpected MSI ENABLEAUTOSTART default: '$($msiProps['ENABLEAUTOSTART'])' (expected '0')"
+          }
           if ([string]::IsNullOrWhiteSpace($msiProps['UpgradeCode'])) {
             throw "Missing MSI UpgradeCode in Property table"
           }
-          Write-Host "[MSI OK] ProductName='$($msiProps['ProductName'])', ProductVersion='$($msiProps['ProductVersion'])', Manufacturer='$($msiProps['Manufacturer'])', UpgradeCode=$($msiProps['UpgradeCode'])"
+          Write-Host "[MSI OK] ProductName='$($msiProps['ProductName'])', ProductVersion='$($msiProps['ProductVersion'])', Manufacturer='$($msiProps['Manufacturer'])', ENABLEAUTOSTART=$($msiProps['ENABLEAUTOSTART']), UpgradeCode=$($msiProps['UpgradeCode'])"
+
+      - name: Smoke-test live silent MSI install, Registry metadata, ENABLEAUTOSTART=1 & clean uninstall (CI-MSI-01)
+        run: |
+          $msiFullPath = (Resolve-Path -LiteralPath 'dist\USBAnToan_v3.msi').Path
+          $installDir  = Join-Path $env:ProgramFiles 'USBAnToan'
+          $regKey      = 'HKLM:\SOFTWARE\USBAnToan'
+          $runKey      = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+
+          function Show-MsiLogTail {
+            param([string]$LogPath, [string]$Label)
+            if (Test-Path -LiteralPath $LogPath) {
+              Write-Host "=== $Label ($LogPath) ==="
+              Get-Content -LiteralPath $LogPath -Tail 120
+            }
+          }
+
+          function Uninstall-TestMsi {
+            param([string]$LogPath)
+            $uninstProc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/x', $msiFullPath, '/qn', '/norestart', '/l*v', $LogPath) -Wait -PassThru
+            if ($uninstProc.ExitCode -ne 0) {
+              Show-MsiLogTail -LogPath $LogPath -Label 'MSI Uninstall Failure Log'
+              throw "msiexec /x failed with exit code $($uninstProc.ExitCode)"
+            }
+            if (Test-Path -LiteralPath $installDir) {
+              throw "Install directory still exists after msiexec /x: $installDir"
+            }
+            if (Test-Path -LiteralPath $regKey) {
+              throw "Registry metadata key still exists after msiexec /x: $regKey"
+            }
+            if (Test-Path -LiteralPath $runKey) {
+              $runProps = Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue
+              if ($runProps -and $runProps.PSObject.Properties.Match('USBAnToanAutoGuard').Count -gt 0) {
+                throw "Run\USBAnToanAutoGuard still exists after msiexec /x"
+              }
+            }
+          }
+
+          # Pass 1: Default silent install (ENABLEAUTOSTART=0) -> verify binaries, Registry & clean uninstall
+          $log1 = Join-Path $env:RUNNER_TEMP 'usbat_msi_install_default.log'
+          $ulog1 = Join-Path $env:RUNNER_TEMP 'usbat_msi_uninstall_default.log'
+          $installed1 = $false
+          try {
+            $p1 = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msiFullPath, '/qn', '/norestart', '/l*v', $log1) -Wait -PassThru
+            if ($p1.ExitCode -ne 0) {
+              Show-MsiLogTail -LogPath $log1 -Label 'MSI Default Install Failure Log'
+              throw "msiexec /i failed with exit code $($p1.ExitCode)"
+            }
+            $installed1 = $true
+
+            $guiInstalled = Join-Path $installDir 'USBAnToan_v3.exe'
+            $cliInstalled = Join-Path $installDir 'usbat-cli.exe'
+            foreach ($req in @($installDir, $guiInstalled, $cliInstalled)) {
+              if (-not (Test-Path -LiteralPath $req)) {
+                Show-MsiLogTail -LogPath $log1 -Label 'MSI Missing File Log'
+                throw "Missing installed artifact after msiexec /i: $req"
+              }
+            }
+            $verOut = (& $cliInstalled --version) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $verOut -notmatch '3\.3\.5') {
+              throw "Installed usbat-cli.exe --version failed or mismatched: exit=$LASTEXITCODE, out='$verOut'"
+            }
+            if (-not (Test-Path -LiteralPath $regKey)) {
+              throw "Missing Registry key after msiexec /i: $regKey"
+            }
+            $rp = Get-ItemProperty -LiteralPath $regKey
+            if ($rp.Version -ne '3.3.5' -or $rp.InstallPath.TrimEnd('\') -ine $installDir.TrimEnd('\')) {
+              throw "Unexpected Registry metadata: Version='$($rp.Version)', InstallPath='$($rp.InstallPath)'"
+            }
+            if (Test-Path -LiteralPath $runKey) {
+              $runProps = Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue
+              if ($runProps -and $runProps.PSObject.Properties.Match('USBAnToanAutoGuard').Count -gt 0) {
+                throw "Run\USBAnToanAutoGuard should not exist when ENABLEAUTOSTART=0"
+              }
+            }
+            Write-Host "[MSI PASS 1 OK] Default silent install verified ($($verOut.Trim()))"
+          } finally {
+            if ($installed1) {
+              Uninstall-TestMsi -LogPath $ulog1
+            }
+          }
+
+          # Pass 2: Opt-in ENABLEAUTOSTART=1 install -> verify HKLM Run entry -> clean uninstall
+          $log2 = Join-Path $env:RUNNER_TEMP 'usbat_msi_install_autostart.log'
+          $ulog2 = Join-Path $env:RUNNER_TEMP 'usbat_msi_uninstall_autostart.log'
+          $installed2 = $false
+          try {
+            $p2 = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msiFullPath, 'ENABLEAUTOSTART=1', '/qn', '/norestart', '/l*v', $log2) -Wait -PassThru
+            if ($p2.ExitCode -ne 0) {
+              Show-MsiLogTail -LogPath $log2 -Label 'MSI ENABLEAUTOSTART=1 Install Failure Log'
+              throw "msiexec /i ENABLEAUTOSTART=1 failed with exit code $($p2.ExitCode)"
+            }
+            $installed2 = $true
+
+            $expectedRun = "`"$(Join-Path $installDir 'USBAnToan_v3.exe')`" --watch-bg"
+            $runProps2 = Get-ItemProperty -LiteralPath $runKey -ErrorAction Stop
+            if ($runProps2.USBAnToanAutoGuard -ine $expectedRun) {
+              throw "Unexpected Run\USBAnToanAutoGuard value: '$($runProps2.USBAnToanAutoGuard)' (expected '$expectedRun')"
+            }
+            Write-Host "[MSI PASS 2 OK] ENABLEAUTOSTART=1 verified ($($runProps2.USBAnToanAutoGuard)) & cleanly uninstalled"
+          } finally {
+            if ($installed2) {
+              Uninstall-TestMsi -LogPath $ulog2
+            }
+          }
 
       - name: Run Live Gate G5 VHDX & Personal Shield Pilot on Windows x64 (Elevated Admin)
         run: |
@@ -671,7 +836,7 @@ jobs:
           Copy-Item -LiteralPath target\x86_64-pc-windows-msvc\release\usbat-cli.exe -Destination dist\usbat-cli.exe -Force
 
           $stageRoot = Join-Path $env:RUNNER_TEMP 'usbat_pilot_bundle_stage'
-          $bundleDir = Join-Path $stageRoot 'USBAnToan_v3.3.4'
+          $bundleDir = Join-Path $stageRoot 'USBAnToan_v3.3.5'
           if (Test-Path -LiteralPath $stageRoot) {
             Remove-Item -LiteralPath $stageRoot -Recurse -Force
           }
@@ -686,7 +851,7 @@ jobs:
           Copy-Item -LiteralPath README.md -Destination (Join-Path $bundleDir 'README.md') -Force
           Copy-Item -LiteralPath plans\v3-upgrade\QA_CHECKLIST.md -Destination (Join-Path $bundleDir 'QA_CHECKLIST.md') -Force
 
-          $zipPath = Join-Path (Resolve-Path 'dist').Path 'USBAnToan_v3.3.4_Windows_x64_PilotBundle.zip'
+          $zipPath = Join-Path (Resolve-Path 'dist').Path 'USBAnToan_v3.3.5_Windows_x64_PilotBundle.zip'
           if (Test-Path -LiteralPath $zipPath) {
             Remove-Item -LiteralPath $zipPath -Force
           }
@@ -697,7 +862,7 @@ jobs:
             'USBAnToan_v3.exe',
             'usbat-cli.exe',
             'USBAnToan_v3.msi',
-            'USBAnToan_v3.3.4_Windows_x64_PilotBundle.zip',
+            'USBAnToan_v3.3.5_Windows_x64_PilotBundle.zip',
             'pilot-report.json'
           )
           $sumLines = foreach ($name in $hashTargets) {
@@ -728,7 +893,7 @@ jobs:
             dist/USBAnToan_v3.exe
             dist/usbat-cli.exe
             dist/USBAnToan_v3.msi
-            dist/USBAnToan_v3.3.4_Windows_x64_PilotBundle.zip
+            dist/USBAnToan_v3.3.5_Windows_x64_PilotBundle.zip
             dist/SHA256SUMS.txt
             dist/pilot-report.json
 
@@ -746,6 +911,17 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify release tag matches Cargo.toml workspace version
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(/usr/bin/python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          EXPECTED_TAG="v${CARGO_VER}"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "ERROR: Git tag '${GITHUB_REF_NAME}' does not match Cargo.toml workspace version '${EXPECTED_TAG}'" >&2
+            exit 1
+          fi
+          echo "[TAG OK] ${GITHUB_REF_NAME} == ${EXPECTED_TAG}"
 
       - name: Download verified Windows x64 release artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -776,10 +952,10 @@ jobs:
             USBAnToan_v3.exe
             usbat-cli.exe
             USBAnToan_v3.msi
-            USBAnToan_v3.3.4_Windows_x64_PilotBundle.zip
-            USBAnToan_v3.3.4_macOS_Universal.zip
+            USBAnToan_v3.3.5_Windows_x64_PilotBundle.zip
+            USBAnToan_v3.3.5_macOS_Universal.zip
             usbat-cli-macos-universal
-            USBAnToan_v3.3.4_Linux_x64.tar.gz
+            USBAnToan_v3.3.5_Linux_x64.tar.gz
             usbat-cli-linux-x86_64
             pilot-report.json
           )
@@ -801,10 +977,10 @@ jobs:
             release-assets/USBAnToan_v3.exe
             release-assets/usbat-cli.exe
             release-assets/USBAnToan_v3.msi
-            release-assets/USBAnToan_v3.3.4_Windows_x64_PilotBundle.zip
-            release-assets/USBAnToan_v3.3.4_macOS_Universal.zip
+            release-assets/USBAnToan_v3.3.5_Windows_x64_PilotBundle.zip
+            release-assets/USBAnToan_v3.3.5_macOS_Universal.zip
             release-assets/usbat-cli-macos-universal
-            release-assets/USBAnToan_v3.3.4_Linux_x64.tar.gz
+            release-assets/USBAnToan_v3.3.5_Linux_x64.tar.gz
             release-assets/usbat-cli-linux-x86_64
             release-assets/SHA256SUMS.txt
             release-assets/pilot-report.json
@@ -814,22 +990,22 @@ jobs:
           done
 
           RELEASE_NOTES="$(cat <<'EOF'
-          ## USB An Toàn v3.3.4 — Full Live VHDX NTFS Pilot, Win32 HiDPI Scroll, Keygen/Signing Hardening & Cross-OS Polish
+          ## USB An Toàn v3.3.5 — Deep Shield Bypass & ACL/Signing Hardening, Real MSI Validation, Win32 Auto-Guard & Web UI Polish
 
-          **Mở lên → Chọn USB → Bấm 1 nút → Xong!** Phiên bản `v3.3.4` kế thừa toàn bộ nền tảng bảo mật Deep Shield đa HĐH, giao diện WCAG AA & biểu tượng SVG của bản tiền nhiệm, đồng thời hoàn thiện **kiểm thử NTFS ACL + Verify + Tamper thực tế 11/11 bước trên VHDX Windows x64** (`overall_status == PASS`), cải thiện cuộn dọc HiDPI trên `USBAnToan_v3.exe`, nhận diện tráo USB cùng ký tự ổ, giới hạn hộp thoại Auto-Guard gọn gàng, và cứng hóa `O_NOFOLLOW` cho `keygen` cùng thư mục ký tạm riêng tư trong `sign_release.ps1`.
+          **Mở lên → Chọn USB → Bấm 1 nút → Xong!** Phiên bản `v3.3.5` kế thừa toàn bộ nền tảng bảo mật đa HĐH & 11/11 bước kiểm thử VHDX Windows x64 (`overall_status == PASS`), đồng thời bịt chặt **lỗ hổng Zip Cloaking / OOXML `aFChunk` / luồng ZIP lồng sâu / tệp `> 64 MiB`**, nâng cấp **kiểm định phần cứng & `volume_readonly` trong `VerifyEngine`**, khóa quyền riêng tư `personal.key` trên Windows (`apply_windows_owner_only_dacl`) + `flock` cho `watch.lock` + cookie theo cổng `usbat_session_<port>` & dọn tác vụ êm trên Web UI, sửa triệt để điều kiện OS WiX MSI (`WIN_MAJOR_VER` / `WIN_BUILD_NUM` + tùy chọn `ENABLEAUTOSTART=1`) kèm kiểm thử `msiexec /i` & `/x` trực tiếp trên CI, đóng gói lại `PilotBundle.zip` sau ký trong `sign_release.ps1`, và mở rộng bộ kiểm thử trình duyệt Playwright lên 13/13 bước.
 
           ### Tải đúng bản cho máy của bạn (Bấm đúp mở ngay)
-          - **Windows `x64`:** `USBAnToan_v3.exe` (`asInvoker` mở thẳng không cần Admin; tích hợp sẵn hộp chọn *Tự chạy nền khi bật Windows*, hộp chọn *Kho Cách Ly* cuộn ngang, cuộn dọc tự động ở HiDPI 150%+ / màn hình thấp và chỉ xin UAC khi bấm *Tạo mới USB An Toàn (Format)*), `usbat-cli.exe` (bấm đúp tự mở Giao diện Web 3 nút và ẩn cửa sổ đen console), `USBAnToan_v3.msi` (xác thực Property table qua Windows Installer COM), hoặc `USBAnToan_v3.3.4_Windows_x64_PilotBundle.zip`. *(Nếu SmartScreen cảnh báo trên bản chưa ký EV công cộng, đối chiếu `SHA256SUMS.txt` rồi chọn **More info → Run anyway**).*
-          - **macOS Universal (`arm64` Apple Silicon + `x86_64` Intel):** `USBAnToan_v3.3.4_macOS_Universal.zip` — giải nén rồi bấm đúp **`USB An Toan.app`**! *(Trên macOS 15 Sequoia, nếu Gatekeeper chặn lần đầu: mở **System Settings → Privacy & Security → Open Anyway**).* *(Hoặc CLI rời `usbat-cli-macos-universal`).*
-          - **Linux `x64`:** `USBAnToan_v3.3.4_Linux_x64.tar.gz` — giải nén rồi chạy **`./install.sh`** (cài đặt vào `~/.local/bin` và menu ứng dụng `~/.local/share/applications/`, không cần `sudo`) hoặc chạy **`./Mo_USB_An_Toan.sh`**! *(Hoặc CLI rời `usbat-cli-linux-x86_64`).*
+          - **Windows `x64`:** `USBAnToan_v3.exe` (`asInvoker` mở thẳng không cần Admin; bảo toàn hàng đợi Auto-Guard + xác thực `UsbDriveIdentity` trước khi dọn, cuộn dọc HiDPI không lem chữ `BeginDeferWindowPos`/`RedrawWindow`, hộp chọn *Tự chạy nền khi bật Windows*, hộp chọn *Kho Cách Ly* cuộn ngang, và chỉ xin UAC khi bấm *Tạo mới USB An Toàn (Format)*), `usbat-cli.exe` (bấm đúp tự mở Giao diện Web 3 nút và ẩn cửa sổ đen console), `USBAnToan_v3.msi` (xác thực Property table + kiểm thử `msiexec /i` & `/x` trực tiếp trên Windows Server 2025 CI; hỗ trợ `ENABLEAUTOSTART=1` tương thích AppLocker/WDAC), hoặc `USBAnToan_v3.3.5_Windows_x64_PilotBundle.zip`. *(Nếu SmartScreen cảnh báo trên bản chưa ký EV công cộng, đối chiếu `SHA256SUMS.txt` rồi chọn **More info → Run anyway**).*
+          - **macOS Universal (`arm64` Apple Silicon + `x86_64` Intel):** `USBAnToan_v3.3.5_macOS_Universal.zip` — giải nén rồi bấm đúp **`USB An Toan.app`**! *(Trên macOS 15 Sequoia, nếu Gatekeeper chặn lần đầu: mở **System Settings → Privacy & Security → Open Anyway**).* *(Hoặc CLI rời `usbat-cli-macos-universal`).*
+          - **Linux `x64`:** `USBAnToan_v3.3.5_Linux_x64.tar.gz` — giải nén rồi chạy **`./install.sh`** (cài đặt vào `~/.local/bin` và menu ứng dụng `~/.local/share/applications/` với thoát ký tự XDG 2 lớp chuẩn xác, không cần `sudo`) hoặc chạy **`./Mo_USB_An_Toan.sh`**! *(Hoặc CLI rời `usbat-cli-linux-x86_64`).*
 
           ### 3 nút siêu đơn giản (Cross-OS Simple Edition)
-          1. **Bảo vệ USB này** — Tự tạo khóa cá nhân (`0600` + `O_NOFOLLOW` / Owner-only DACL), tự dọn mã độc nếu có và niêm phong tệp sạch trước khi mang đi in/cắm máy lạ.
-          2. **Quét & Làm sạch** — Quét sâu Deep Shield (`.lnk`, PE/ELF/Mach-O/`.appimage`, `.url`/`.library-ms`/`.searchconnector-ms` WebDAV/UNC NTLM, `.settingcontent-ms`/`.msc`/`.diagcab`/`.msix`/`.appx`/`.application`, `.terminal`, `.zip` nội tại/lồng nhau/Zip-Slip/decoy, PDF `/ObjStm`, OOXML UTF-16/XLM 4.0, OLE2/RTF, `.svg`, `$RECYCLE.BIN`/`.Trashes`), cách ly an toàn (gồm cả khôi phục thư mục `.app`/`.workflow`/`.action`) và tự hiện lại thư mục bị virus ẩn.
-          3. **Lấy tài liệu sạch** — Tự tước VBA Macro/ActiveX/OLE/External Link/XLM trong Office, chặn PDF nguy hiểm, đổi tên chống đè thông minh (`_2`, `_3`), chặn tên thiết bị Windows/ký tự cấm, lưu về `Desktop/USBAnToan_TaiLieuSach/` và **tự động mở ngay thư mục** để dùng.
-          - **1 công tắc Tự chạy khi bật máy (`autostart`):** Không cần Admin/root (chỉ ghi đúng phạm vi người dùng hiện tại, dùng `setlocal DisableDelayedExpansion` + `if exist` an toàn khi gỡ bỏ) trên cả Giao diện Web và nút tích **`Tự chạy nền khi bật Windows`** của `USBAnToan_v3.exe`.
+          1. **Bảo vệ USB này** — Tự tạo khóa cá nhân (`0600` + `O_NOFOLLOW` + `Zeroizing` trên Unix / Owner-only Protected DACL trên Windows), tự dọn mã độc nếu có và niêm phong tệp sạch trước khi mang đi in/cắm máy lạ.
+          2. **Quét & Làm sạch** — Quét sâu Deep Shield (Zip Cloaking, OOXML `aFChunk`/`package`/non-XML/UTF-16/XLM 4.0, `.lnk`, PE/ELF/Mach-O/`.appimage`, `.url`/`.library-ms`/`.searchconnector-ms` WebDAV/UNC NTLM, `.settingcontent-ms`/`.msc`/`.diagcab`/`.msix`/`.appx`/`.application`, `.terminal`, `.zip` lồng nhau/Zip-Slip/decoy, PDF `/ObjStm` & stream limit, OLE2/RTF `> 64 MiB`, `.svg`, `$RECYCLE.BIN`/`.Trashes`), cách ly an toàn (gồm cả khôi phục thư mục `.app`/`.workflow`/`.action`) và tự hiện lại thư mục bị virus ẩn.
+          3. **Lấy tài liệu sạch** — Tự tước VBA Macro/ActiveX/OLE/External Link/XLM/`aFChunk` trong Office, chặn PDF nguy hiểm, đổi tên chống đè thông minh (`_2`, `_3`), chặn tên thiết bị Windows/ký tự cấm, lưu về `Desktop/USBAnToan_TaiLieuSach/` và **tự động mở ngay thư mục** để dùng.
+          - **1 công tắc Tự chạy khi bật máy (`autostart`):** Không cần Admin/root trên cả Giao diện Web và nút tích **`Tự chạy nền khi bật Windows`** của `USBAnToan_v3.exe`; đối với máy trạm tổ chức bật AppLocker/WDAC `-Mode Enforce`, triển khai `USBAnToan_v3.msi ENABLEAUTOSTART=1`.
 
-          > **English Summary:** v3.3.4 Full Live VHDX Pilot, Win32 HiDPI Scroll & Signing Hardening Release verified by live Headless Chrome Playwright QA (`scripts/verify_webui_playwright.py`: 12 browser checks) and full 11/11-step Windows VHDX Gate G5 (`overall_status == PASS` via `SetSecurityInfo` backup-semantics ACLs + hidden 2 GiB `--allow-lab-vhdx-bus` CI lab flag). Also adds Win32 HiDPI/small-screen dynamic vertical scrolling, bounded Auto-Guard `MessageBoxW` summaries (`<= 10`), same-letter USB swap identity tracking, `O_NOFOLLOW` ancestor symlink protection in `keygen`, private CurrentUser-DACL temp dirs in `sign_release.ps1`, Web UI `applyManualBtn` busy guard & post-restore badge sync, macOS `--workspace` Clippy/tests, pinned `pefile==2024.8.26`, and COM-verified WiX MSI properties while preserving all prior v3.3.3/v3.3.2/v3.3.1 security guarantees. Always verify downloads against `SHA256SUMS.txt`.
+          > **English Summary:** v3.3.5 Security Hardening & Packaging Integrity Release verified by live Headless Chrome Playwright QA (`scripts/verify_webui_playwright.py`: 13 browser checks incl. >= 36px desktop touch targets, 0 console/network errors & manual-path quarantine restore E2E), live silent `msiexec /i` + `ENABLEAUTOSTART=1` + `/x` Windows CI verification, and full 11/11-step Windows VHDX Gate G5 (`overall_status == PASS` with fail-closed `G5-06`, retry-hardened `G5-07`, and `SetKernelObjectSecurity` Protected DACLs). Also closes Zip Cloaking, OOXML `aFChunk`/non-XML bypasses, fail-closed nested ZIP depth & PDF stream limits, >64 MiB OLE2/RTF boundary scan & single-handle streaming copy, selective `watch --auto-clean`, `flock` lockfile, port-scoped Web UI cookies, Windows `keygen` Owner-only DACL, Win32 Auto-Guard queue/redraw fixes, WDAC `-CertPath` placeholder signer stripping, `sign_release.ps1` key isolation + signed `PilotBundle.zip` re-packing, `--locked` Cargo builds, tag-to-Cargo parity, and 2-layer XDG `install.sh` escaping. Always verify downloads against `SHA256SUMS.txt`.
           EOF
           )"
 
@@ -837,7 +1013,7 @@ jobs:
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
             gh release create "$TAG" "${ASSETS[@]}" \
-              --title "USB An Toan ${TAG} — Live VHDX NTFS Pilot, Win32 HiDPI Scroll & Signing Hardening" \
+              --title "USB An Toan ${TAG} — Deep Shield, MSI/Signing Hardening & Cross-OS Polish" \
               --notes "$RELEASE_NOTES" \
               --generate-notes
           fi

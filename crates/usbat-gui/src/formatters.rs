@@ -17,14 +17,14 @@ use usbat_core::vault::{
 };
 use usbat_core::TOOL_VERSION;
 
-pub const HEADER_TITLE_SIMPLE_VI: &str = "USB An Toàn v3.3.4 — Đơn giản, An toàn, 1 Chạm";
+pub const HEADER_TITLE_SIMPLE_VI: &str = "USB An Toàn v3.3.5 — Đơn giản, An toàn, 1 Chạm";
 pub const HEADER_SUBTITLE_SIMPLE_VI: &str =
     "Cắm USB → Chọn ổ → Bấm 1 nút là xong  •  Tự quét an toàn khi cắm USB";
 pub const HEADER_SUBTITLE_ADVANCED_VI: &str =
     "Chế độ Nâng cao  •  Kho Cách Ly • NTFS ACL • BitLocker • Ed25519";
 
 pub const SECURITY_BOUNDARY_BANNER_VI: &str =
-    "USB AN TOÀN v3.3.4 (ĐƠN GIẢN 1-CHẠM & NÂNG CAO): Auto-Guard tự quét khi cắm USB + Bảo vệ chống giả mạo + Kho Cách Ly/Khôi phục + Lấy tài liệu sạch + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
+    "USB AN TOÀN v3.3.5 (ĐƠN GIẢN 1-CHẠM & NÂNG CAO): Auto-Guard tự quét khi cắm USB + Bảo vệ chống giả mạo + Kho Cách Ly/Khôi phục + Lấy tài liệu sạch + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
 
 #[allow(dead_code)]
 pub fn format_header_title_simple() -> String {
@@ -36,7 +36,7 @@ pub fn format_window_title() -> String {
 }
 
 // ============================================================================
-// v3.3.4 Shared Simple (660x470) & Expanded Advanced (860x740) DIP Layout
+// v3.3.5 Shared Simple (660x470) & Expanded Advanced (860x740) DIP Layout
 // ============================================================================
 
 pub const SIMPLE_CLIENT_W: i32 = 660;
@@ -882,11 +882,45 @@ pub fn usb_drive_identity(drive: &DriveInfo) -> UsbDriveIdentity {
     )
 }
 
-fn usb_drive_identity_matches(a: &UsbDriveIdentity, b: &UsbDriveIdentity) -> bool {
+pub fn usb_drive_identity_matches(a: &UsbDriveIdentity, b: &UsbDriveIdentity) -> bool {
     a.0.eq_ignore_ascii_case(&b.0)
         && a.1.trim().eq_ignore_ascii_case(b.1.trim())
         && a.2.trim().eq_ignore_ascii_case(b.2.trim())
         && a.3 == b.3
+}
+
+/// Re-verifies right before an Auto-Guard clean that the live drive at `expected.0`
+/// is still a non-system `BusType::Usb` drive matching `expected` (`volume_guid`,
+/// `serial_number`, `size_bytes`) so a swapped drive at the same letter cannot be cleaned mistakenly.
+pub fn verify_live_usb_drive_identity<'a>(
+    expected: &UsbDriveIdentity,
+    live_drives: &'a [DriveInfo],
+) -> Result<&'a DriveInfo, String> {
+    let target_letter = expected.0.to_ascii_uppercase();
+    let Some(live) = live_drives
+        .iter()
+        .find(|d| d.drive_letter.to_ascii_uppercase() == target_letter)
+    else {
+        return Err(format!(
+            "Từ chối làm sạch tự động: Ổ USB [{target_letter}:] đã bị rút ra hoặc ngắt kết nối trước khi xử lý."
+        ));
+    };
+
+    if live.bus_type != BusType::Usb || live.is_system_or_boot || live.has_pagefile_or_hiber {
+        return Err(format!(
+            "Từ chối làm sạch tự động: Ổ đĩa [{target_letter}:] không còn là USB ngoài hợp lệ (Bus: {}).",
+            bus_type_name(live.bus_type)
+        ));
+    }
+
+    let actual = usb_drive_identity(live);
+    if !usb_drive_identity_matches(expected, &actual) {
+        return Err(format!(
+            "CẢNH BÁO AN TOÀN: Ổ đĩa [{target_letter}:] đã bị tráo đổi sang thiết bị USB khác (không khớp Volume GUID / Serial / dung lượng với thiết bị vừa quét). Đã hủy làm sạch tự động."
+        ));
+    }
+
+    Ok(live)
 }
 
 /// Detects newly arrived or swapped non-system USB drives (`bus_type == BusType::Usb`)
@@ -1360,7 +1394,7 @@ pub fn format_auto_guard_notification(report: &ScanReport) -> (String, String) {
 }
 
 // ============================================================================
-// v3.3.4 Simple 1-Click Mode Plain-Vietnamese Formatters & Provision Defaults
+// v3.3.5 Simple 1-Click Mode Plain-Vietnamese Formatters & Provision Defaults
 // ============================================================================
 
 pub const EMPTY_DRIVE_VERDICT_VI: &str =
@@ -1939,14 +1973,14 @@ mod tests {
     }
 
     #[test]
-    fn window_title_and_banner_reference_v334() {
-        assert_eq!(TOOL_VERSION, "3.3.4");
-        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.3.4"));
+    fn window_title_and_banner_reference_v335() {
+        assert_eq!(TOOL_VERSION, "3.3.5");
+        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.3.5"));
         assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Auto-Guard"));
         assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Kho Cách Ly"));
         assert_eq!(
             HEADER_TITLE_SIMPLE_VI,
-            "USB An Toàn v3.3.4 — Đơn giản, An toàn, 1 Chạm"
+            "USB An Toàn v3.3.5 — Đơn giản, An toàn, 1 Chạm"
         );
         assert_eq!(format_header_title_simple(), HEADER_TITLE_SIMPLE_VI);
         assert_eq!(
@@ -2916,6 +2950,44 @@ mod tests {
         let simple_h_144 = scale_dip(SIMPLE_CLIENT_H, 144);
         assert_eq!(simple_h_144, 705);
         assert_eq!(compute_vertical_scroll_metrics(simple_h_144, 960, 90), (0, 0, false));
+    }
+
+    #[test]
+    fn verify_live_usb_drive_identity_blocks_swap_disconnect_and_non_usb() {
+        let sandisk = sample_drive();
+        let expected = usb_drive_identity(&sandisk);
+
+        // 1. Same physical USB (even with case/whitespace differences) passes.
+        let mut sandisk_live = sandisk.clone();
+        sandisk_live.drive_letter = 'e';
+        sandisk_live.volume_guid = format!(" {} ", sandisk.volume_guid.to_ascii_lowercase());
+        sandisk_live.serial_number = format!(" {} ", sandisk.serial_number.to_ascii_lowercase());
+        let verified = verify_live_usb_drive_identity(&expected, std::slice::from_ref(&sandisk_live))
+            .expect("matching live USB must verify");
+        assert_eq!(verified.size_bytes, sandisk.size_bytes);
+
+        // 2. Disconnected USB at E: fails.
+        let mut other_f = sample_drive();
+        other_f.drive_letter = 'F';
+        let err_missing = verify_live_usb_drive_identity(&expected, &[other_f])
+            .expect_err("missing drive letter must fail");
+        assert!(err_missing.contains("[E:]"));
+
+        // 3. Swapped Kingston USB on E: fails (prevents cleaning wrong physical USB).
+        let mut kingston_swapped = sample_drive();
+        kingston_swapped.drive_letter = 'E';
+        kingston_swapped.volume_guid =
+            r"\\?\Volume{99999999-8888-7777-6666-555555555555}\".to_string();
+        kingston_swapped.serial_number = "KINGSTON64GB".to_string();
+        kingston_swapped.size_bytes = 64_000_000_000;
+        let err_swap = verify_live_usb_drive_identity(&expected, &[kingston_swapped])
+            .expect_err("swapped USB on same letter must be blocked");
+        assert!(err_swap.contains("tráo đổi"));
+
+        // 4. Non-USB / system drive reassigned to E: fails.
+        let mut non_usb = sandisk;
+        non_usb.bus_type = BusType::Sata;
+        assert!(verify_live_usb_drive_identity(&expected, &[non_usb]).is_err());
     }
 }
 

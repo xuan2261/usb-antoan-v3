@@ -38,7 +38,7 @@ const MINIMAL_ICON_BYTES: &[u8] = &[
 pub struct ProvisionPipeline;
 
 impl ProvisionPipeline {
-    /// Execute the atomic, fail-closed USB An Toàn v3.3.4 provisioning state machine.
+    /// Execute the atomic, fail-closed USB An Toàn v3.3.5 provisioning state machine.
     ///
     /// Guarantees:
     /// - Never executes destructive disk operations before privilege check, input validation,
@@ -947,7 +947,9 @@ impl VerifyEngine {
     /// 4. `CHK-04`: Root Files SHA-256 Integrity (catches Linux/macOS/WinPE offline edits)
     /// 5. `CHK-05`: Canonical SDDL Match on every protected target
     /// 6. `CHK-06`: Zero Orphan Local SIDs (`S-1-5-21-*`) across all targets
-    /// 7. `CHK-07`: Effective Access Probe for `Everyone` (`S-1-1-0`)
+    /// 7. `CHK-07`: Effective Access Probe for `Everyone` (`S-1-1-0`) + `volume_readonly` profile enforcement
+    /// 8. `CHK-08`: Hardware Serial SHA-256 & Volume Label binding against signed Manifest
+    /// 9. `CHK-09`: Non-Reparse Directory Integrity on Root, `DATA_*`, `$RECYCLE.BIN`, `System Volume Information`
     ///
     /// Precedence: `Tampered` > `Fail` > `Pass`.
     pub fn verify(
@@ -962,7 +964,7 @@ impl VerifyEngine {
         let mut any_failed = false;
 
         // 1. CHK-01: NTFS & Persistent ACLs
-        match backend.get_volume_fs_info(letter) {
+        let volume_fs_info = match backend.get_volume_fs_info(letter) {
             Ok(fs) => {
                 let passed = fs.filesystem.eq_ignore_ascii_case("NTFS") && fs.persistent_acls;
                 if !passed {
@@ -977,6 +979,7 @@ impl VerifyEngine {
                         fs.filesystem, fs.persistent_acls, fs.volume_label
                     ),
                 });
+                Some(fs)
             }
             Err(e) => {
                 any_failed = true;
@@ -986,8 +989,9 @@ impl VerifyEngine {
                     passed: false,
                     detail: format!("Không truy vấn được thông tin volume: {}", e),
                 });
+                None
             }
-        }
+        };
 
         // 2. CHK-02: Signed Manifest
         let mut parsed_manifest: Option<UsbManifest> = None;
@@ -1306,7 +1310,7 @@ impl VerifyEngine {
             });
         }
 
-        // 6. CHK-07: Effective Access Probe
+        // 6. CHK-07: Effective Access Probe + volume_readonly enforcement
         let probe_data_dir = data_dir_detected.as_deref().unwrap_or("");
         match backend.probe_effective_access(letter, probe_data_dir) {
             Ok(probe) => {
@@ -1329,6 +1333,11 @@ impl VerifyEngine {
 
                 match expected_profile {
                     ProvisionProfile::DataOnlyNoExec => {
+                        if probe.volume_readonly {
+                            access_errors.push(
+                                "Vi phạm hồ sơ DataOnlyNoExec: volume đang bị khóa Read-Only",
+                            );
+                        }
                         if !probe.data_everyone_can_write {
                             access_errors.push("DATA_* không cho phép ghi dữ liệu");
                         }
@@ -1339,11 +1348,21 @@ impl VerifyEngine {
                         }
                     }
                     ProvisionProfile::StandardWritable => {
+                        if probe.volume_readonly {
+                            access_errors.push(
+                                "Vi phạm hồ sơ StandardWritable: volume đang bị khóa Read-Only",
+                            );
+                        }
                         if !probe.data_everyone_can_write {
                             access_errors.push("DATA_* không cho phép ghi dữ liệu");
                         }
                     }
                     ProvisionProfile::ReadOnlyDistribution => {
+                        if !probe.volume_readonly {
+                            access_errors.push(
+                                "Vi phạm hồ sơ ReadOnlyDistribution: volume chưa bật khóa Read-Only",
+                            );
+                        }
                         if probe.data_everyone_can_write {
                             access_errors.push(
                                 "Vi phạm hồ sơ ReadOnlyDistribution: DATA_* vẫn cho phép ghi",
@@ -1367,8 +1386,8 @@ impl VerifyEngine {
                     passed,
                     detail: if passed {
                         format!(
-                            "Quyền hiệu lực đạt chuẩn hồ sơ {:?} (Root chỉ đọc, $RECYCLE.BIN & SVI khóa cứng, DATA_* chống tự xóa).",
-                            expected_profile
+                            "Quyền hiệu lực đạt chuẩn hồ sơ {:?} (Root chỉ đọc, $RECYCLE.BIN & SVI khóa cứng, DATA_* chống tự xóa, volume_readonly={}).",
+                            expected_profile, probe.volume_readonly
                         )
                     } else {
                         access_errors.join("; ")
@@ -1384,6 +1403,143 @@ impl VerifyEngine {
                     detail: format!("Không thể kiểm thử quyền hiệu lực: {}", e),
                 });
             }
+        }
+
+        // 7. CHK-08: Hardware Serial SHA-256 & Volume Label binding against signed Manifest
+        if let Some(ref m) = parsed_manifest {
+            let mut tamper_reasons = Vec::new();
+            let mut probe_failures = Vec::new();
+
+            if let Some(ref fs) = volume_fs_info {
+                if !m.volume_label.trim().is_empty() && fs.volume_label != m.volume_label {
+                    tamper_reasons.push(format!(
+                        "Nhãn volume không khớp manifest (kỳ vọng '{}', thực tế '{}')",
+                        m.volume_label, fs.volume_label
+                    ));
+                }
+            } else {
+                probe_failures.push("Không có thông tin VolumeFsInfo để đối chiếu volume_label".to_string());
+            }
+
+            if !m.usb_serial_sha256.trim().is_empty() {
+                match backend.enumerate_drives() {
+                    Ok(drives) => {
+                        if let Some(live_drive) = drives
+                            .into_iter()
+                            .find(|d| d.drive_letter.to_ascii_uppercase() == letter)
+                        {
+                            let live_serial_sha256 =
+                                sha256_hex(live_drive.serial_number.trim().as_bytes());
+                            if !live_serial_sha256
+                                .eq_ignore_ascii_case(m.usb_serial_sha256.trim())
+                            {
+                                tamper_reasons.push(format!(
+                                    "Serial SHA-256 phần cứng không khớp manifest (nghi ngờ sao chép manifest sang USB khác: kỳ vọng {}, thực tế {})",
+                                    m.usb_serial_sha256, live_serial_sha256
+                                ));
+                            }
+                        } else {
+                            probe_failures.push(format!(
+                                "Không tìm thấy ổ đĩa [{}:] khi đối chiếu serial phần cứng",
+                                letter
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        probe_failures.push(format!(
+                            "Không liệt kê được thiết bị để kiểm tra serial SHA-256: {}",
+                            e
+                        ));
+                    }
+                }
+            }
+
+            if !tamper_reasons.is_empty() {
+                any_tampered = true;
+                checks.push(VerifyCheckItem {
+                    check_id: "CHK-08".to_string(),
+                    title_vi: "Đối chiếu phần cứng Serial SHA-256 & Nhãn Volume".to_string(),
+                    passed: false,
+                    detail: format!("TAMPERED: {}", tamper_reasons.join(" | ")),
+                });
+            } else if !probe_failures.is_empty() {
+                any_failed = true;
+                checks.push(VerifyCheckItem {
+                    check_id: "CHK-08".to_string(),
+                    title_vi: "Đối chiếu phần cứng Serial SHA-256 & Nhãn Volume".to_string(),
+                    passed: false,
+                    detail: probe_failures.join(" | "),
+                });
+            } else {
+                checks.push(VerifyCheckItem {
+                    check_id: "CHK-08".to_string(),
+                    title_vi: "Đối chiếu phần cứng Serial SHA-256 & Nhãn Volume".to_string(),
+                    passed: true,
+                    detail: format!(
+                        "Khớp phần cứng Serial SHA-256 và nhãn volume '{}'.",
+                        m.volume_label
+                    ),
+                });
+            }
+        }
+
+        // 8. CHK-09: Non-Reparse Directory Integrity on critical USB directories
+        let mut critical_dirs = vec![format!("{}:\\", letter)];
+        if has_data_dir {
+            if let Some(ref d) = data_dir_detected {
+                critical_dirs.push(format!("{}:\\{}", letter, d));
+            }
+        }
+        if has_recycle {
+            critical_dirs.push(format!("{}:\\$RECYCLE.BIN", letter));
+        }
+        if has_svi {
+            critical_dirs.push(format!("{}:\\System Volume Information", letter));
+        }
+
+        let mut reparse_hits = Vec::new();
+        let mut reparse_errors = Vec::new();
+        for dir_path in &critical_dirs {
+            match backend.is_non_reparse_directory(Path::new(dir_path)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    reparse_hits.push(dir_path.clone());
+                }
+                Err(e) => {
+                    reparse_errors.push(format!("{}: {}", dir_path, e));
+                }
+            }
+        }
+
+        if !reparse_hits.is_empty() {
+            any_tampered = true;
+            checks.push(VerifyCheckItem {
+                check_id: "CHK-09".to_string(),
+                title_vi: "Kiểm tra thư mục trọng yếu không phải Reparse Point".to_string(),
+                passed: false,
+                detail: format!(
+                    "TAMPERED: Phát hiện reparse point / junction hoặc thư mục giả mạo tại: {}",
+                    reparse_hits.join(", ")
+                ),
+            });
+        } else if !reparse_errors.is_empty() {
+            any_failed = true;
+            checks.push(VerifyCheckItem {
+                check_id: "CHK-09".to_string(),
+                title_vi: "Kiểm tra thư mục trọng yếu không phải Reparse Point".to_string(),
+                passed: false,
+                detail: reparse_errors.join(" | "),
+            });
+        } else {
+            checks.push(VerifyCheckItem {
+                check_id: "CHK-09".to_string(),
+                title_vi: "Kiểm tra thư mục trọng yếu không phải Reparse Point".to_string(),
+                passed: true,
+                detail: format!(
+                    "Tất cả {} thư mục trọng yếu đều là thư mục NTFS thực (0 reparse point).",
+                    critical_dirs.len()
+                ),
+            });
         }
 
         let status = if any_tampered {
@@ -1421,5 +1577,77 @@ impl VerifyEngine {
             checks,
             summary_vi,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::mock::MockBackend;
+    use crate::model::{FormatMode, ProvisionRequest};
+
+    #[test]
+    fn verify_engine_catches_serial_label_readonly_and_reparse_tampering() {
+        let drive = MockBackend::sample_removable_usb('E');
+        let kp = generate_ed25519_keypair();
+        let backend = MockBackend::with_drives(vec![drive.clone()]);
+
+        let mut req = ProvisionRequest {
+            target_drive_letter: 'E',
+            expected_volume_guid: drive.volume_guid.clone(),
+            expected_serial: drive.serial_number.clone(),
+            confirmed_drive_letter: 'E',
+            volume_label: "USB_VERIFY".to_string(),
+            data_dir_name: "DATA_2345ABCD".to_string(),
+            profile: ProvisionProfile::ReadOnlyDistribution,
+            format_mode: FormatMode::QuickNtfs,
+            allow_fixed_usb_override: false,
+            allow_lab_vhdx_bus: false,
+            include_autorun_icon: false,
+            bitlocker: None,
+            signing_key_hex: Some(kp.signing_key_hex.clone()),
+            operator_id: "op".to_string(),
+            workstation_name: "ws".to_string(),
+            unit_id: "U1".to_string(),
+            dry_run: false,
+        };
+
+        let res = ProvisionPipeline::execute(&backend, &req, None, |_| {}).unwrap();
+        assert!(res.success);
+        assert_eq!(
+            VerifyEngine::verify(&backend, 'E', Some(&kp.verifying_key_hex)).status,
+            VerifyStatus::Pass
+        );
+
+        // 1. Clearing ReadOnly on ReadOnlyDistribution must FAIL CHK-07
+        backend.set_volume_readonly('E', false).unwrap();
+        let ro_fail = VerifyEngine::verify(&backend, 'E', Some(&kp.verifying_key_hex));
+        assert_eq!(ro_fail.status, VerifyStatus::Fail);
+        assert!(ro_fail.checks.iter().any(|c| c.check_id == "CHK-07" && !c.passed));
+        backend.set_volume_readonly('E', true).unwrap();
+
+        // 2. Injecting reparse point on DATA_* must report TAMPERED via CHK-09
+        let backend_rep = MockBackend::with_drives(vec![drive.clone()]);
+        req.profile = ProvisionProfile::DataOnlyNoExec;
+        ProvisionPipeline::execute(&backend_rep, &req, None, |_| {}).unwrap();
+        backend_rep.inject_reparse_dir('E', "DATA_2345ABCD");
+        let rep_tampered = VerifyEngine::verify(&backend_rep, 'E', Some(&kp.verifying_key_hex));
+        assert_eq!(rep_tampered.status, VerifyStatus::Tampered);
+        assert!(rep_tampered.checks.iter().any(|c| c.check_id == "CHK-09" && !c.passed));
+
+        // 3. Volume label change or serial SHA-256 mismatch must report TAMPERED via CHK-08
+        let backend_lbl = MockBackend::with_drives(vec![drive.clone()]);
+        ProvisionPipeline::execute(&backend_lbl, &req, None, |_| {}).unwrap();
+        backend_lbl.inject_volume_label('E', "USB_FAKE");
+        let lbl_tampered = VerifyEngine::verify(&backend_lbl, 'E', Some(&kp.verifying_key_hex));
+        assert_eq!(lbl_tampered.status, VerifyStatus::Tampered);
+        assert!(lbl_tampered.checks.iter().any(|c| c.check_id == "CHK-08" && !c.passed));
+
+        let backend_ser = MockBackend::with_drives(vec![drive]);
+        ProvisionPipeline::execute(&backend_ser, &req, None, |_| {}).unwrap();
+        backend_ser.inject_serial_number('E', "CLONED_DIFFERENT_SN");
+        let ser_tampered = VerifyEngine::verify(&backend_ser, 'E', Some(&kp.verifying_key_hex));
+        assert_eq!(ser_tampered.status, VerifyStatus::Tampered);
+        assert!(ser_tampered.checks.iter().any(|c| c.check_id == "CHK-08" && !c.passed));
     }
 }

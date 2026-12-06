@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  USB An Toan v3.3.4 — Windows Defender Application Control (WDAC / App Control for Business)
+  USB An Toan v3.3.5 — Windows Defender Application Control (WDAC / App Control for Business)
   Removable Media & Unsigned Execution Block Baseline Policy Template.
 
   Security Objective (Closes STR-T2):
@@ -11,13 +11,14 @@
       executable/script/installer extensions inside DATA_* folders via Runtime FilePath Rule Protection.
     - Ships in Audit Mode (Rule Option 3: Enabled:Audit Mode) for zero-disruption pilot validation.
       Apply-USBAnToan-Baseline.ps1 -Mode Enforce removes Option 3 automatically before compiling .cip.
+    - Note: Deploy USBAnToan_v3.msi with ENABLEAUTOSTART=1 on WDAC-enforced workstations so Auto-Guard
+      runs signed "%ProgramFiles%\USBAnToan\USBAnToan_v3.exe" background tray watcher rather than user %APPDATA% .cmd scripts.
 
   Offline Air-Gapped Customization Steps (REQUIRED BEFORE ConvertFrom-CIPolicy):
     1. IMPORTANT TEMPLATE NOTICE: The signer ID_SIGNER_USBANTOAN_INTERNAL_PKI below contains an
-       all-zero placeholder TBS hash (0000...0000). You MUST replace it with your organization's
-       real Internal PKI Code Signing CA certificate before compiling with ConvertFrom-CIPolicy:
-         Apply-USBAnToan-Baseline.ps1 -Mode Audit -PolicyEngine WDAC -CertPath C:\PKI\USBAnToan-CodeSigning-CA.cer
-       (or manually via: Add-SignerRule -FilePath <xml> -CertificatePath <cer> -User).
+       all-zero placeholder TBS hash (0000...0000). Pass -CertPath <InternalPKI.cer> to
+       Apply-USBAnToan-Baseline.ps1 (which automatically strips the placeholder signer rule before
+       calling Add-SignerRule -FilePath <xml> -CertificatePath <cer> -User), OR replace the TBS hash manually.
     2. Merge with the workstation's official Windows default base policy if your organization already runs WDAC:
          Merge-CIPolicy -PolicyPaths "$env:SystemRoot\schemas\CodeIntegrity\ExamplePolicies\DefaultWindows_Enforced.xml", `
                                      ".\WDAC_BlockRemovableExec_Supplemental.xml" `
@@ -26,7 +27,7 @@
        Internal PKI Code Signing certificate and remove Option 6 (Enabled:Unsigned System Integrity Policy).
 -->
 <SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy" PolicyType="Base Policy">
-  <VersionEx>3.3.4.0</VersionEx>
+  <VersionEx>3.3.5.0</VersionEx>
   <BasePolicyID>{AAF2919F-E65F-4D20-92CA-D154ECACC65C}</BasePolicyID>
   <PolicyID>{AAF2919F-E65F-4D20-92CA-D154ECACC65C}</PolicyID>
   <PlatformID>{2E07F7E4-194C-4D20-B7C9-6F44A6C5A234}</PlatformID>
@@ -189,7 +190,7 @@
     </Setting>
     <Setting Provider="PolicyInfo" Key="Information" ValueName="Id">
       <Value>
-        <String>3.3.4</String>
+        <String>3.3.5</String>
       </Value>
     </Setting>
   </Settings>

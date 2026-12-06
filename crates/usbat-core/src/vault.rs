@@ -1,6 +1,6 @@
 //! Cross-OS Personal USB Vault: Ed25519 Full-Tree Seal, Malware + Tamper Scan,
 //! Non-Executable Quarantine & Safe Restore, Unhide Clean, Safe-Copy CDR,
-//! and Hardware-RO Self-Test for **USB An Toàn v3.3.3**.
+//! and Hardware-RO Self-Test for **USB An Toàn v3.3.5**.
 //!
 //! Works across Windows, Linux, and macOS on any filesystem (`exFAT`, `NTFS`, `FAT32`, `APFS`, `ext4`)
 //! with zero admin privileges required.
@@ -24,7 +24,8 @@ use crate::model::{CoreError, ErrorCode, StageId};
 use crate::shield::{
     clean_ooxml_filename, detect_svg_active_scripts, disarm_ooxml_bytes, inspect_file_bytes,
     inspect_filename, inspect_pdf_bytes, inspect_zip_or_ooxml_reader, is_bidi_control_char,
-    is_ooxml_extension, ThreatFinding, ThreatKind, ThreatSeverity,
+    is_ooxml_extension, is_rtf_magic, scan_ole2_vba_markers_in_slice,
+    scan_rtf_active_controls_in_slice, ThreatFinding, ThreatKind, ThreatSeverity, OLE2_CFBF_MAGIC,
 };
 use crate::{
     MANIFEST_FILENAME, MANIFEST_SIG_FILENAME, QUARANTINE_DIR_NAME, TOOL_VERSION,
@@ -32,7 +33,11 @@ use crate::{
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt as WinMetadataExt, OpenOptionsExt as WinOpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 
 /// Maximum file size read completely into memory for deep shield inspection (64 MiB).
 /// Larger `.zip`/OOXML/PDF/SVG files are still inspected via streaming/tail/ZipArchive reader.
@@ -270,11 +275,24 @@ pub fn default_personal_key_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("usbat-fallback-keys"))
 }
 
+fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 fn reject_symlink_path(path: &Path, label: &str) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
             return Err(format!(
-                "Từ chối truy cập {} '{}': đường dẫn là liên kết tượng trưng (symlink) không an toàn.",
+                "Từ chối truy cập {} '{}': đường dẫn là liên kết tượng trưng (symlink/reparse point) không an toàn.",
                 label,
                 path.display()
             ));
@@ -292,6 +310,11 @@ fn read_private_key_secure(path: &Path) -> Result<Zeroizing<String>, String> {
     {
         opts.custom_flags(unix_o_nofollow_flag());
     }
+    #[cfg(windows)]
+    {
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
 
     let mut file = opts
         .open(path)
@@ -303,9 +326,9 @@ fn read_private_key_secure(path: &Path) -> Result<Zeroizing<String>, String> {
             e
         )
     })?;
-    if !meta.is_file() {
+    if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_file() {
         return Err(format!(
-            "Đường dẫn khóa bí mật '{}' không phải tệp hợp lệ.",
+            "Đường dẫn khóa bí mật '{}' không phải tệp thường hợp lệ.",
             path.display()
         ));
     }
@@ -314,7 +337,7 @@ fn read_private_key_secure(path: &Path) -> Result<Zeroizing<String>, String> {
     {
         let mode = meta.permissions().mode() & 0o777;
         if (mode & 0o077) != 0 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|e| {
                 format!(
                     "Tệp khóa bí mật '{}' có quyền quá mở ({:03o}) và không thể siết về 0600: {}",
                     path.display(),
@@ -449,25 +472,41 @@ fn write_private_key_file(path: &Path, signing_key_hex: &str) -> Result<(), Stri
     {
         opts.mode(0o600).custom_flags(unix_o_nofollow_flag());
     }
+    #[cfg(windows)]
+    {
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
 
     let mut file = opts
         .open(path)
         .map_err(|e| format!("Không thể tạo tệp khóa bí mật '{}': {}", path.display(), e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Không thể đọc thông tin khóa bí mật '{}': {}", path.display(), e))?;
+    if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_file() {
+        return Err(format!(
+            "Từ chối ghi khóa bí mật '{}': đối tượng là liên kết tượng trưng hoặc không phải tệp thường.",
+            path.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                format!(
+                    "Không thể đặt quyền 0600 cho khóa bí mật '{}': {}",
+                    path.display(),
+                    e
+                )
+            })?;
+    }
+
     file.write_all(payload.as_bytes())
         .and_then(|_| file.sync_all())
         .map_err(|e| format!("Không thể ghi khóa bí mật '{}': {}", path.display(), e))?;
     drop(file);
-
-    #[cfg(unix)]
-    {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-            format!(
-                "Không thể đặt quyền 0600 cho khóa bí mật '{}': {}",
-                path.display(),
-                e
-            )
-        })?;
-    }
 
     #[cfg(windows)]
     {
@@ -1028,12 +1067,83 @@ fn compute_scan_verdict(findings: &[ThreatFinding]) -> ScanVerdict {
 /// with original extension stripped and execute bits removed (including macOS `.app`/`.workflow`/`.action`
 /// bundle directories), unhide worm-hidden user folders/files, and re-scan the USB.
 pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<CleanReport, String> {
+    clean_usb_filtered(mount_path, verifying_key_hex, |_| true)
+}
+
+fn verify_usb_rel_path_non_symlink_ancestors(
+    mount_path: &Path,
+    canon_mount: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, String> {
+    let src_path = safe_join_under(mount_path, rel_path)?;
+    let segments: Vec<&str> = rel_path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return Err("Đường dẫn tương đối rỗng không hợp lệ.".to_string());
+    }
+
+    let mut cur = mount_path.to_path_buf();
+    for seg in &segments[..segments.len().saturating_sub(1)] {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).map_err(|e| {
+            format!(
+                "Không thể kiểm tra thư mục cha '{}': {}",
+                cur.display(),
+                e
+            )
+        })?;
+        if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_dir() {
+            return Err(format!(
+                "Từ chối cách ly '{}': thư mục cha '{}' là symlink/reparse point hoặc không phải thư mục thực.",
+                rel_path,
+                cur.display()
+            ));
+        }
+    }
+
+    let parent = src_path
+        .parent()
+        .ok_or_else(|| format!("Không xác định được thư mục cha của '{}'.", rel_path))?;
+    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+        format!(
+            "Không thể chuẩn hóa thư mục cha '{}': {}",
+            parent.display(),
+            e
+        )
+    })?;
+    if canon_parent != *canon_mount && !canon_parent.starts_with(canon_mount) {
+        return Err(format!(
+            "Từ chối cách ly '{}': đường dẫn cha sau chuẩn hóa thoát ra ngoài USB.",
+            rel_path
+        ));
+    }
+
+    Ok(src_path)
+}
+
+/// Selective quarantine cleanup allowing callers (e.g., Auto-Guard) to filter which `quarantine_recommended`
+/// findings should be quarantined while rechecking that all intermediate parent directories inside the USB
+/// are real non-symlink/non-reparse directories before moving or removing entries.
+pub fn clean_usb_filtered<F>(
+    mount_path: &Path,
+    verifying_key_hex: Option<&str>,
+    mut should_quarantine: F,
+) -> Result<CleanReport, String>
+where
+    F: FnMut(&ThreatFinding) -> bool,
+{
     ensure_mount_dir(mount_path)?;
+    let canon_mount = fs::canonicalize(mount_path).map_err(|e| {
+        format!(
+            "Không thể chuẩn hóa đường dẫn USB '{}': {}",
+            mount_path.display(),
+            e
+        )
+    })?;
     let pre_scan = scan_usb(mount_path, verifying_key_hex)?;
 
     let mut to_quarantine: BTreeSet<String> = BTreeSet::new();
     for finding in &pre_scan.findings {
-        if finding.quarantine_recommended {
+        if finding.quarantine_recommended && should_quarantine(finding) {
             to_quarantine.insert(finding.relative_path.clone());
         }
     }
@@ -1059,9 +1169,9 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
         let ts = Utc::now().format("%Y%m%d_%H%M%S").to_string();
         let quarantine_dir = mount_path.join(QUARANTINE_DIR_NAME);
         if let Ok(meta) = fs::symlink_metadata(&quarantine_dir) {
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
                 return Err(format!(
-                    "Thư mục cách ly '{}' là liên kết tượng trưng (symlink) không hợp lệ — từ chối ghi.",
+                    "Thư mục cách ly '{}' là liên kết tượng trưng (symlink/reparse point) không hợp lệ — từ chối ghi.",
                     quarantine_dir.display()
                 ));
             }
@@ -1088,21 +1198,28 @@ pub fn clean_usb(mount_path: &Path, verifying_key_hex: Option<&str>) -> Result<C
                 continue;
             }
 
-            let src_path = match safe_join_under(mount_path, &rel_path) {
-                Ok(p) => p,
-                Err(e) => {
-                    actions.push(CleanAction {
-                        original_path: rel_path,
-                        action: "SKIPPED".to_string(),
-                        destination: None,
-                        detail_vi: e,
-                    });
-                    continue;
-                }
-            };
+            let src_path =
+                match verify_usb_rel_path_non_symlink_ancestors(mount_path, &canon_mount, &rel_path) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        actions.push(CleanAction {
+                            original_path: rel_path,
+                            action: "SKIPPED".to_string(),
+                            destination: None,
+                            detail_vi: e,
+                        });
+                        continue;
+                    }
+                };
 
             let src_meta = match fs::symlink_metadata(&src_path) {
-                Ok(m) if !m.file_type().is_symlink() && (m.file_type().is_file() || m.file_type().is_dir()) => m,
+                Ok(m)
+                    if !m.file_type().is_symlink()
+                        && !is_windows_reparse_point(&m)
+                        && (m.file_type().is_file() || m.file_type().is_dir()) =>
+                {
+                    m
+                }
                 _ => continue,
             };
             let is_dir_bundle = src_meta.file_type().is_dir();
@@ -1350,7 +1467,225 @@ pub fn list_quarantine(mount_path: &Path) -> Result<Vec<QuarantinedItem>, CoreEr
     Ok(items)
 }
 
-fn ensure_no_symlinks_recursive(dir: &Path) -> Result<(), CoreError> {
+fn validate_intra_bundle_symlink(
+    bundle_root: &Path,
+    canon_bundle: &Path,
+    entry_path: &Path,
+) -> Result<PathBuf, CoreError> {
+    let link_target = fs::read_link(entry_path).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!(
+                "Không thể đọc đích của liên kết tượng trưng '{}' trong gói cách ly: {}",
+                entry_path.display(),
+                e
+            ),
+            "Không khôi phục symlink bị hỏng hoặc không hợp lệ.",
+        )
+    })?;
+
+    if link_target.as_os_str().is_empty() || link_target.is_absolute() {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!(
+                "Từ chối khôi phục: symlink '{}' trỏ tới đường dẫn tuyệt đối hoặc rỗng ('{}')!",
+                entry_path.display(),
+                link_target.display()
+            ),
+            "Chỉ cho phép symlink tương đối nằm hoàn toàn bên trong gói .app.",
+        ));
+    }
+
+    let target_lossy = link_target.to_string_lossy();
+    if target_lossy.contains('\0') || target_lossy.chars().any(is_bidi_control_char) {
+        return Err(CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!(
+                "Từ chối khôi phục: symlink '{}' chứa ký tự NUL hoặc Unicode BiDi không an toàn.",
+                entry_path.display()
+            ),
+            "Không khôi phục symlink chứa ký tự giả mạo.",
+        ));
+    }
+
+    let entry_parent = entry_path.parent().ok_or_else(|| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            "Không xác định được thư mục cha của symlink trong gói.".to_string(),
+            "Hủy khôi phục gói không hợp lệ.",
+        )
+    })?;
+    let rel_parent = entry_parent.strip_prefix(bundle_root).map_err(|_| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            "Symlink nằm ngoài thư mục gốc của gói cách ly.".to_string(),
+            "Hủy khôi phục gói không hợp lệ.",
+        )
+    })?;
+
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    for comp in rel_parent.components() {
+        if let Component::Normal(seg) = comp {
+            stack.push(seg.to_os_string());
+        }
+    }
+
+    for comp in link_target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => stack.push(seg.to_os_string()),
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(CoreError::new(
+                        ErrorCode::Err02InvalidInput,
+                        StageId::InputValidation,
+                        format!(
+                            "Từ chối khôi phục: symlink '{}' ('{}') vượt ra ngoài ranh giới gói!",
+                            entry_path.display(),
+                            link_target.display()
+                        ),
+                        "Chỉ cho phép symlink tương đối nằm gọn trong gói .app.",
+                    ));
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(CoreError::new(
+                    ErrorCode::Err02InvalidInput,
+                    StageId::InputValidation,
+                    format!(
+                        "Từ chối khôi phục: symlink '{}' có thành phần đường dẫn gốc ('{}')!",
+                        entry_path.display(),
+                        link_target.display()
+                    ),
+                    "Không khôi phục symlink trỏ ra ngoài gói.",
+                ));
+            }
+        }
+    }
+
+    let raw_resolved = entry_parent.join(&link_target);
+    match fs::canonicalize(&raw_resolved) {
+        Ok(canon_target) => {
+            if canon_target != *canon_bundle && !canon_target.starts_with(canon_bundle) {
+                return Err(CoreError::new(
+                    ErrorCode::Err02InvalidInput,
+                    StageId::InputValidation,
+                    format!(
+                        "Từ chối khôi phục: symlink '{}' sau phân giải ('{}') thoát ra ngoài gói!",
+                        entry_path.display(),
+                        canon_target.display()
+                    ),
+                    "Không khôi phục symlink thoát ranh giới gói.",
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut walk_cur = bundle_root.to_path_buf();
+            for seg in &stack {
+                walk_cur.push(seg);
+                match fs::symlink_metadata(&walk_cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
+                            return Err(CoreError::new(
+                                ErrorCode::Err02InvalidInput,
+                                StageId::InputValidation,
+                                format!(
+                                    "Từ chối khôi phục: symlink treo '{}' đi qua thư mục symlink trung gian '{}'.",
+                                    entry_path.display(),
+                                    walk_cur.display()
+                                ),
+                                "Không khôi phục symlink có nguy cơ vượt ranh giới.",
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                    Err(err) => {
+                        return Err(CoreError::new(
+                            ErrorCode::Err02InvalidInput,
+                            StageId::InputValidation,
+                            format!("Lỗi kiểm tra đích symlink '{}': {}", walk_cur.display(), err),
+                            "Hủy khôi phục gói chứa symlink không xác minh được.",
+                        ));
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            return Err(CoreError::new(
+                ErrorCode::Err02InvalidInput,
+                StageId::InputValidation,
+                format!(
+                    "Từ chối khôi phục: không thể phân giải đích symlink '{}' ({}).",
+                    entry_path.display(),
+                    e
+                ),
+                "Không khôi phục gói chứa symlink vòng lặp hoặc lỗi.",
+            ));
+        }
+    }
+
+    Ok(link_target)
+}
+
+fn query_file_hardlink_identity(
+    path: &Path,
+    meta: &fs::Metadata,
+) -> Result<((u64, u64), u64), CoreError> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Ok(((meta.dev(), meta.ino()), meta.nlink()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        use std::mem::zeroed;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let file = open_file_no_follow(path).map_err(|msg| {
+            CoreError::new(
+                ErrorCode::Err02InvalidInput,
+                StageId::InputValidation,
+                msg,
+                "Không thể mở tệp trong gói cách ly để kiểm tra hardlink.",
+            )
+        })?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return Err(CoreError::new(
+                ErrorCode::Err10ProvisionIoFailed,
+                StageId::ProvisionStructure,
+                format!("GetFileInformationByHandle thất bại cho '{}'.", path.display()),
+                "Kiểm tra quyền đọc và tình trạng ổ USB.",
+            ));
+        }
+        let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        Ok((
+            (info.dwVolumeSerialNumber as u64, file_index),
+            info.nNumberOfLinks as u64,
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+        Ok(((0, 0), 1))
+    }
+}
+
+fn validate_bundle_recursive(
+    bundle_root: &Path,
+    canon_bundle: &Path,
+    dir: &Path,
+    inodes: &mut std::collections::HashMap<(u64, u64), (u64, u64)>,
+) -> Result<(), CoreError> {
     let entries = fs::read_dir(dir).map_err(|e| {
         CoreError::new(
             ErrorCode::Err10ProvisionIoFailed,
@@ -1368,47 +1703,87 @@ fn ensure_no_symlinks_recursive(dir: &Path) -> Result<(), CoreError> {
                 "Kiểm tra lại dữ liệu trong kho cách ly.",
             )
         })?;
-        let ft = entry.file_type().map_err(|e| {
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path).map_err(|e| {
             CoreError::new(
                 ErrorCode::Err10ProvisionIoFailed,
                 StageId::ProvisionStructure,
-                format!(
-                    "Lỗi đọc loại tệp trong gói cách ly '{}': {}",
-                    entry.path().display(),
-                    e
-                ),
+                format!("Lỗi đọc siêu dữ liệu '{}': {}", entry_path.display(), e),
                 "Kiểm tra lại dữ liệu trong kho cách ly.",
             )
         })?;
+        let ft = meta.file_type();
         if ft.is_symlink() {
+            let _ = validate_intra_bundle_symlink(bundle_root, canon_bundle, &entry_path)?;
+            continue;
+        }
+        if is_windows_reparse_point(&meta) {
             return Err(CoreError::new(
                 ErrorCode::Err02InvalidInput,
                 StageId::InputValidation,
                 format!(
-                    "Từ chối khôi phục: phát hiện liên kết tượng trưng (symlink) '{}' bên trong gói cách ly!",
-                    entry.path().display()
+                    "Từ chối khôi phục: phát hiện reparse point/junction '{}' bên trong gói cách ly!",
+                    entry_path.display()
                 ),
-                "Không khôi phục gói chứa symlink để tránh thoát khỏi thư mục USB.",
+                "Không khôi phục gói chứa reparse point.",
             ));
         }
         if ft.is_dir() {
-            ensure_no_symlinks_recursive(&entry.path())?;
-        } else if !ft.is_file() {
+            validate_bundle_recursive(bundle_root, canon_bundle, &entry_path, inodes)?;
+        } else if ft.is_file() {
+            let (id, nlink) = query_file_hardlink_identity(&entry_path, &meta)?;
+            let entry_rec = inodes.entry(id).or_insert((0, nlink));
+            entry_rec.0 = entry_rec.0.saturating_add(1);
+            entry_rec.1 = entry_rec.1.max(nlink);
+        } else {
             return Err(CoreError::new(
                 ErrorCode::Err02InvalidInput,
                 StageId::InputValidation,
                 format!(
-                    "Từ chối khôi phục: '{}' không phải tệp hoặc thư mục thông thường.",
-                    entry.path().display()
+                    "Từ chối khôi phục: '{}' không phải tệp, thư mục hoặc symlink hợp lệ.",
+                    entry_path.display()
                 ),
-                "Chỉ cho phép khôi phục tệp thường và thư mục con hợp lệ.",
+                "Chỉ cho phép khôi phục tệp thường, thư mục con và symlink nội bộ hợp lệ.",
             ));
         }
     }
     Ok(())
 }
 
-fn copy_bundle_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<(), CoreError> {
+fn validate_bundle_for_restore(bundle_root: &Path) -> Result<PathBuf, CoreError> {
+    let canon_bundle = fs::canonicalize(bundle_root).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Err02InvalidInput,
+            StageId::InputValidation,
+            format!("Không thể chuẩn hóa gói cách ly '{}': {}", bundle_root.display(), e),
+            "Kiểm tra lại dữ liệu trong kho cách ly.",
+        )
+    })?;
+    let mut inodes = std::collections::HashMap::new();
+    validate_bundle_recursive(bundle_root, &canon_bundle, bundle_root, &mut inodes)?;
+
+    for (count_inside, total_nlink) in inodes.values() {
+        if *total_nlink > *count_inside {
+            return Err(CoreError::new(
+                ErrorCode::Err02InvalidInput,
+                StageId::InputValidation,
+                format!(
+                    "Từ chối khôi phục: phát hiện hardlink trỏ ra ngoài gói cách ly (nlink={} > nội bộ={})!",
+                    total_nlink, count_inside
+                ),
+                "Không khôi phục gói chứa hardlink vượt ranh giới.",
+            ));
+        }
+    }
+    Ok(canon_bundle)
+}
+
+fn copy_bundle_dir_recursive(
+    bundle_root: &Path,
+    canon_bundle: &Path,
+    src_dir: &Path,
+    dst_dir: &Path,
+) -> Result<(), CoreError> {
     let src_meta = fs::symlink_metadata(src_dir).map_err(|e| {
         CoreError::new(
             ErrorCode::Err10ProvisionIoFailed,
@@ -1417,15 +1792,16 @@ fn copy_bundle_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<(), CoreE
             "Kiểm tra kết nối ổ USB và quyền đọc.",
         )
     })?;
-    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+    if src_meta.file_type().is_symlink() || is_windows_reparse_point(&src_meta) || !src_meta.is_dir()
+    {
         return Err(CoreError::new(
             ErrorCode::Err02InvalidInput,
             StageId::InputValidation,
             format!(
-                "Thư mục nguồn '{}' là symlink hoặc không phải thư mục hợp lệ.",
+                "Thư mục nguồn '{}' là symlink/reparse point hoặc không phải thư mục hợp lệ.",
                 src_dir.display()
             ),
-            "Hủy khôi phục gói chứa symlink.",
+            "Hủy khôi phục gói không hợp lệ.",
         ));
     }
 
@@ -1447,25 +1823,16 @@ fn copy_bundle_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<(), CoreE
                 "Kiểm tra kết nối ổ USB.",
             )
         })?;
-        let ft = entry.file_type().map_err(|e| {
+        let sub_src = entry.path();
+        let entry_meta = fs::symlink_metadata(&sub_src).map_err(|e| {
             CoreError::new(
                 ErrorCode::Err10ProvisionIoFailed,
                 StageId::ProvisionStructure,
-                format!("Lỗi đọc loại tệp '{}': {}", entry.path().display(), e),
+                format!("Lỗi đọc siêu dữ liệu '{}': {}", sub_src.display(), e),
                 "Kiểm tra kết nối ổ USB.",
             )
         })?;
-        if ft.is_symlink() {
-            return Err(CoreError::new(
-                ErrorCode::Err02InvalidInput,
-                StageId::InputValidation,
-                format!(
-                    "Từ chối khôi phục: phát hiện symlink '{}' trong quá trình sao chép gói!",
-                    entry.path().display()
-                ),
-                "Không khôi phục gói chứa symlink.",
-            ));
-        }
+        let ft = entry_meta.file_type();
 
         let file_name_os = entry.file_name();
         let file_name = file_name_os.to_str().ok_or_else(|| {
@@ -1485,8 +1852,75 @@ fn copy_bundle_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<(), CoreE
             )
         })?;
 
-        let sub_src = entry.path();
         let sub_dst = dst_dir.join(file_name);
+
+        if ft.is_symlink() {
+            let link_target =
+                validate_intra_bundle_symlink(bundle_root, canon_bundle, &sub_src)?;
+            if fs::symlink_metadata(&sub_dst).is_ok() {
+                return Err(CoreError::new(
+                    ErrorCode::Err10ProvisionIoFailed,
+                    StageId::ProvisionStructure,
+                    format!("Đường dẫn đích '{}' đã tồn tại (không cho phép ghi đè).", sub_dst.display()),
+                    "Kiểm tra thư mục đích khôi phục.",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&link_target, &sub_dst).map_err(|e| {
+                    CoreError::new(
+                        ErrorCode::Err10ProvisionIoFailed,
+                        StageId::ProvisionStructure,
+                        format!(
+                            "Không thể khôi phục symlink nội bộ '{}' -> '{}': {}",
+                            sub_dst.display(),
+                            link_target.display(),
+                            e
+                        ),
+                        "Kiểm tra quyền ghi trên ổ USB.",
+                    )
+                })?;
+            }
+            #[cfg(windows)]
+            {
+                let target_is_dir = sub_src
+                    .parent()
+                    .and_then(|p| fs::canonicalize(p.join(&link_target)).ok())
+                    .map(|c| c.is_dir())
+                    .unwrap_or(false);
+                let res = if target_is_dir {
+                    std::os::windows::fs::symlink_dir(&link_target, &sub_dst)
+                } else {
+                    std::os::windows::fs::symlink_file(&link_target, &sub_dst)
+                };
+                res.map_err(|e| {
+                    CoreError::new(
+                        ErrorCode::Err10ProvisionIoFailed,
+                        StageId::ProvisionStructure,
+                        format!(
+                            "Không thể khôi phục symlink nội bộ '{}' -> '{}': {}",
+                            sub_dst.display(),
+                            link_target.display(),
+                            e
+                        ),
+                        "Kiểm tra quyền tạo symlink trên Windows hoặc ổ USB.",
+                    )
+                })?;
+            }
+            continue;
+        }
+
+        if is_windows_reparse_point(&entry_meta) {
+            return Err(CoreError::new(
+                ErrorCode::Err02InvalidInput,
+                StageId::InputValidation,
+                format!(
+                    "Từ chối khôi phục: phát hiện reparse point '{}' trong quá trình sao chép gói!",
+                    sub_src.display()
+                ),
+                "Không khôi phục gói chứa reparse point.",
+            ));
+        }
 
         if ft.is_dir() {
             fs::create_dir(&sub_dst).map_err(|e| {
@@ -1512,7 +1946,7 @@ fn copy_bundle_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<(), CoreE
                     )
                 })?;
             }
-            copy_bundle_dir_recursive(&sub_src, &sub_dst)?;
+            copy_bundle_dir_recursive(bundle_root, canon_bundle, &sub_src, &sub_dst)?;
         } else if ft.is_file() {
             let mut reader = open_file_no_follow(&sub_src).map_err(|msg| {
                 CoreError::new(
@@ -1544,23 +1978,25 @@ fn copy_bundle_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<(), CoreE
                         "Kiểm tra dung lượng trống và kết nối USB rồi thử lại.",
                     )
                 })?;
-            drop(writer);
-            drop(reader);
             #[cfg(unix)]
             {
-                fs::set_permissions(&sub_dst, fs::Permissions::from_mode(0o644)).map_err(|e| {
-                    CoreError::new(
-                        ErrorCode::Err10ProvisionIoFailed,
-                        StageId::ProvisionStructure,
-                        format!(
-                            "Không thể đặt quyền 0644 cho tệp '{}': {}",
-                            sub_dst.display(),
-                            e
-                        ),
-                        "Kiểm tra quyền ghi trên ổ USB.",
-                    )
-                })?;
+                writer
+                    .set_permissions(fs::Permissions::from_mode(0o644))
+                    .map_err(|e| {
+                        CoreError::new(
+                            ErrorCode::Err10ProvisionIoFailed,
+                            StageId::ProvisionStructure,
+                            format!(
+                                "Không thể đặt quyền 0644 cho tệp '{}': {}",
+                                sub_dst.display(),
+                                e
+                            ),
+                            "Kiểm tra quyền ghi trên ổ USB.",
+                        )
+                    })?;
             }
+            drop(writer);
+            drop(reader);
         } else {
             return Err(CoreError::new(
                 ErrorCode::Err02InvalidInput,
@@ -1618,8 +2054,9 @@ fn prepare_dir_for_removal(dir: &Path) {
 
 /// Safely restore a quarantined file or directory bundle back to `<mount_path>/<dest_rel>`
 /// (defaulting to `suggested_restore_name` at USB root or under `dest_rel`). Strictly rejects path traversal,
-/// absolute paths, symlinks (including nested symlinks inside bundles), and attempts to restore into
-/// `.usbat_quarantine`. Never overwrites an existing file/directory (appends `_restored_<n>` if collision occurs).
+/// absolute paths, escaping symlinks/hardlinks/reparse points (allowing only safe intra-bundle relative symlinks
+/// confined strictly inside the bundle root), and attempts to restore into `.usbat_quarantine`.
+/// Never overwrites an existing file/directory (appends `_restored_<n>` if collision occurs).
 pub fn restore_from_quarantine(
     mount_path: &Path,
     quarantine_name: &str,
@@ -1645,11 +2082,11 @@ pub fn restore_from_quarantine(
             "Chạy `list-quarantine` để kiểm tra danh sách tệp đang bị cách ly.",
         )
     })?;
-    if q_meta.file_type().is_symlink() || !q_meta.is_dir() {
+    if q_meta.file_type().is_symlink() || is_windows_reparse_point(&q_meta) || !q_meta.is_dir() {
         return Err(CoreError::new(
             ErrorCode::Err02InvalidInput,
             StageId::InputValidation,
-            "Thư mục .usbat_quarantine là liên kết tượng trưng (symlink) hoặc không hợp lệ — từ chối khôi phục.",
+            "Thư mục .usbat_quarantine là liên kết tượng trưng (symlink/reparse point) hoặc không hợp lệ — từ chối khôi phục.",
             "Kiểm tra lại ổ USB để phòng tránh tấn công symlink.",
         ));
     }
@@ -1666,12 +2103,12 @@ pub fn restore_from_quarantine(
             "Dùng lệnh `quarantine` để xem chính xác tên mục trong kho cách ly.",
         )
     })?;
-    if src_meta.file_type().is_symlink() {
+    if src_meta.file_type().is_symlink() || is_windows_reparse_point(&src_meta) {
         return Err(CoreError::new(
             ErrorCode::Err02InvalidInput,
             StageId::InputValidation,
             format!(
-                "Từ chối khôi phục '{}': mục trong kho cách ly là liên kết tượng trưng (symlink)!",
+                "Từ chối khôi phục '{}': mục trong kho cách ly là liên kết tượng trưng (symlink/reparse point)!",
                 quarantine_name
             ),
             "Không khôi phục symlink để tránh thoát khỏi thư mục USB.",
@@ -1702,12 +2139,12 @@ pub fn restore_from_quarantine(
     for seg in &dest_segments[..dest_segments.len().saturating_sub(1)] {
         cur_dir.push(seg);
         if let Ok(meta) = fs::symlink_metadata(&cur_dir) {
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
                 return Err(CoreError::new(
                     ErrorCode::Err02InvalidInput,
                     StageId::InputValidation,
                     format!(
-                        "Từ chối khôi phục: thư mục đích trung gian '{}' là symlink!",
+                        "Từ chối khôi phục: thư mục đích trung gian '{}' là symlink/reparse point!",
                         cur_dir.display()
                     ),
                     "Chọn đường dẫn khôi phục khác không đi qua symlink.",
@@ -1737,7 +2174,7 @@ pub fn restore_from_quarantine(
         )
     })?;
     if let Ok(existing_meta) = fs::symlink_metadata(&initial_dest_abs) {
-        if existing_meta.file_type().is_symlink() {
+        if existing_meta.file_type().is_symlink() || is_windows_reparse_point(&existing_meta) {
             return Err(CoreError::new(
                 ErrorCode::Err02InvalidInput,
                 StageId::InputValidation,
@@ -1755,7 +2192,7 @@ pub fn restore_from_quarantine(
     let mut final_dest_abs = initial_dest_abs;
     let mut counter = 1usize;
     while let Ok(meta) = fs::symlink_metadata(&final_dest_abs) {
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
             return Err(CoreError::new(
                 ErrorCode::Err02InvalidInput,
                 StageId::InputValidation,
@@ -1836,7 +2273,7 @@ pub fn restore_from_quarantine(
     }
 
     if is_dir_bundle {
-        ensure_no_symlinks_recursive(&src_path)?;
+        let canon_bundle = validate_bundle_for_restore(&src_path)?;
 
         fs::create_dir(&final_dest_abs).map_err(|e| {
             CoreError::new(
@@ -1867,7 +2304,9 @@ pub fn restore_from_quarantine(
             }
         }
 
-        if let Err(err) = copy_bundle_dir_recursive(&src_path, &final_dest_abs) {
+        if let Err(err) =
+            copy_bundle_dir_recursive(&src_path, &canon_bundle, &src_path, &final_dest_abs)
+        {
             let _ = fs::remove_dir_all(&final_dest_abs);
             return Err(err);
         }
@@ -1886,18 +2325,12 @@ pub fn restore_from_quarantine(
             )
         })?;
     } else {
-        // Open source with O_NOFOLLOW (Unix) + atomic no-overwrite creation (`create_new(true)`)
-        let mut src_opts = OpenOptions::new();
-        src_opts.read(true);
-        #[cfg(unix)]
-        {
-            src_opts.custom_flags(unix_o_nofollow_flag());
-        }
-        let mut reader = src_opts.open(&src_path).map_err(|e| {
+        // Open source with no-follow (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`) + atomic `create_new(true)`
+        let mut reader = open_file_no_follow(&src_path).map_err(|msg| {
             CoreError::new(
                 ErrorCode::Err10ProvisionIoFailed,
                 StageId::ProvisionStructure,
-                format!("Không thể mở tệp cách ly '{}': {}", src_path.display(), e),
+                msg,
                 "Kiểm tra quyền đọc tệp trong .usbat_quarantine.",
             )
         })?;
@@ -1925,13 +2358,12 @@ pub fn restore_from_quarantine(
                 "Kiểm tra dung lượng trống và kết nối USB rồi thử lại.",
             ));
         }
-        drop(writer);
-        drop(reader);
-
         #[cfg(unix)]
         {
-            let _ = fs::set_permissions(&final_dest_abs, fs::Permissions::from_mode(0o644));
+            let _ = writer.set_permissions(fs::Permissions::from_mode(0o644));
         }
+        drop(writer);
+        drop(reader);
 
         #[cfg(windows)]
         {
@@ -2258,22 +2690,24 @@ pub fn safe_copy_from_usb(
                 ));
             }
         };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        if meta.file_type().is_symlink()
+            || is_windows_reparse_point(&meta)
+            || !meta.file_type().is_file()
+        {
             blocked_count += 1;
             items.push(SafeCopyItem {
                 source_rel: rel_path,
                 dest_rel: None,
                 status: "BLOCKED".to_string(),
                 detail_vi:
-                    "ĐÃ CHẶN: Tệp nguồn là liên kết tượng trưng (symlink) hoặc không phải tệp thường."
+                    "ĐÃ CHẶN: Tệp nguồn là liên kết tượng trưng (symlink/reparse point) hoặc không phải tệp thường."
                         .to_string(),
             });
             continue;
         }
 
-        let file_size = meta.len();
-        let (opt_bytes, header_bytes, findings) =
-            inspect_file_for_copy(&rel_path, &abs_path, file_size)?;
+        let (opt_bytes, header_bytes, findings, mut opt_handle) =
+            inspect_file_for_copy(&rel_path, &abs_path)?;
 
         // 1. Hard-block all executables, shortcuts, scripts, BiDi/double-ext spoofs, zip bombs/encrypted/corrupt archives
         if let Some(blocking) = findings.iter().find(|f| {
@@ -2499,9 +2933,12 @@ pub fn safe_copy_from_usb(
             }
         }
 
-        // 4. Clean regular document / media copy (write already-inspected bytes directly for <=64 MiB to eliminate TOCTOU!)
+        // 4. Clean regular document / media copy (write already-inspected bytes directly for <=64 MiB,
+        //    or copy from the already-opened non-reparse File handle for >64 MiB to eliminate TOCTOU!)
         let final_dest_rel = if let Some(ref clean_bytes) = opt_bytes {
             write_clean_output_bytes(dest_dir, &rel_path, clean_bytes)?
+        } else if let Some(ref mut src_handle) = opt_handle {
+            copy_clean_file_streaming_from_handle(dest_dir, &rel_path, src_handle)?
         } else {
             copy_clean_file_streaming(dest_dir, &rel_path, &abs_path)?
         };
@@ -3390,12 +3827,17 @@ fn walk_recursive(
             .file_type()
             .map_err(|e| format!("Lỗi đọc loại tệp '{}': {}", entry.path().display(), e))?;
 
-        // Never traverse symlinks (prevents symlink escape onto host filesystem)
+        // Never traverse symlinks or Windows reparse points (prevents symlink escape onto host filesystem)
         if file_type.is_symlink() {
             continue;
         }
-
         let path = entry.path();
+        #[cfg(windows)]
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if is_windows_reparse_point(&meta) {
+                continue;
+            }
+        }
         let rel_path = path
             .strip_prefix(root)
             .map_err(|e| format!("Lỗi chuẩn hóa đường dẫn tương đối: {}", e))?;
@@ -3479,34 +3921,36 @@ fn open_file_no_follow(abs_path: &Path) -> Result<File, String> {
     {
         opts.custom_flags(unix_o_nofollow_flag());
     }
-    opts.open(abs_path)
-        .map_err(|e| format!("Không thể mở tệp '{}': {}", abs_path.display(), e))
-}
-
-fn read_all_no_follow(abs_path: &Path) -> Result<Vec<u8>, String> {
-    let mut f = open_file_no_follow(abs_path)?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)
-        .map_err(|e| format!("Không thể đọc tệp '{}': {}", abs_path.display(), e))?;
-    Ok(buf)
-}
-
-fn read_bounded_no_follow(abs_path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let mut f = open_file_no_follow(abs_path)?;
-    let meta = f
+    #[cfg(windows)]
+    {
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(abs_path)
+        .map_err(|e| format!("Không thể mở tệp '{}': {}", abs_path.display(), e))?;
+    let meta = file
         .metadata()
         .map_err(|e| format!("Không thể đọc thông tin tệp '{}': {}", abs_path.display(), e))?;
-    if !meta.is_file() {
-        return Err(format!("Đường dẫn '{}' không phải tệp thường.", abs_path.display()));
+    if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_file() {
+        return Err(format!(
+            "Từ chối mở '{}': đối tượng là liên kết tượng trưng (symlink/reparse point) hoặc không phải tệp thường.",
+            abs_path.display()
+        ));
     }
+    Ok(file)
+}
+
+fn read_all_from_file(file: &mut File, abs_path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Không thể đặt lại vị trí đọc '{}': {}", abs_path.display(), e))?;
     let mut buf = Vec::new();
-    (&mut f)
-        .take(max_bytes.saturating_add(1))
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| format!("Không thể đọc tệp '{}': {}", abs_path.display(), e))?;
     if (buf.len() as u64) > max_bytes {
         return Err(format!(
-            "Tệp '{}' vượt quá giới hạn kích thước cho phép ({} byte).",
+            "Tệp '{}' vượt quá giới hạn kích thước đọc toàn phần ({} byte).",
             abs_path.display(),
             max_bytes
         ));
@@ -3514,13 +3958,22 @@ fn read_bounded_no_follow(abs_path: &Path, max_bytes: u64) -> Result<Vec<u8>, St
     Ok(buf)
 }
 
-fn read_tail_bytes_no_follow(abs_path: &Path, size: u64, max_len: usize) -> Result<Vec<u8>, String> {
+fn read_bounded_no_follow(abs_path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let mut f = open_file_no_follow(abs_path)?;
+    read_all_from_file(&mut f, abs_path, max_bytes)
+}
+
+fn read_tail_bytes_from_file(
+    file: &mut File,
+    abs_path: &Path,
+    size: u64,
+    max_len: usize,
+) -> Result<Vec<u8>, String> {
     let start = size.saturating_sub(max_len as u64);
-    f.seek(SeekFrom::Start(start))
+    file.seek(SeekFrom::Start(start))
         .map_err(|e| format!("Không thể đọc cuối tệp '{}': {}", abs_path.display(), e))?;
     let mut buf = Vec::new();
-    f.take(max_len as u64)
+    file.take(max_len as u64)
         .read_to_end(&mut buf)
         .map_err(|e| format!("Không thể đọc phần cuối tệp '{}': {}", abs_path.display(), e))?;
     Ok(buf)
@@ -3529,15 +3982,17 @@ fn read_tail_bytes_no_follow(abs_path: &Path, size: u64, max_len: usize) -> Resu
 fn inspect_large_file_on_disk(
     rel_path: &str,
     abs_path: &Path,
+    file: &mut File,
     size: u64,
     header: &[u8],
 ) -> Result<Vec<ThreatFinding>, String> {
     let path_obj = Path::new(rel_path);
-    let is_zip_ext = path_obj
+    let ext_lower = path_obj
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("zip"))
-        .unwrap_or(false);
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_zip_ext = ext_lower == "zip";
     let is_ooxml_ext = is_ooxml_extension(path_obj);
     let has_pk = header.starts_with(b"PK\x03\x04") || header.starts_with(b"PK\x05\x06");
 
@@ -3548,8 +4003,9 @@ fn inspect_large_file_on_disk(
                 findings.push(f);
             }
         }
-        let f = open_file_no_follow(abs_path)?;
-        let zip_findings = inspect_zip_or_ooxml_reader(rel_path, BufReader::new(f));
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Không thể đặt lại vị trí đọc '{}': {}", abs_path.display(), e))?;
+        let zip_findings = inspect_zip_or_ooxml_reader(rel_path, BufReader::new(&mut *file));
         for zf in zip_findings {
             if !findings
                 .iter()
@@ -3563,63 +4019,34 @@ fn inspect_large_file_on_disk(
 
     let mut findings = inspect_file_bytes(rel_path, header);
 
-    let is_pdf_ext = path_obj
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("pdf"))
-        .unwrap_or(false);
-    let is_pdf = is_pdf_ext || header.windows(5).any(|w| w == b"%PDF-");
+    let is_pdf = ext_lower == "pdf" || header.windows(5).any(|w| w == b"%PDF-");
+    let is_svg_ext = ext_lower == "svg";
+    let is_ole2_ext = matches!(ext_lower.as_str(), "doc" | "xls" | "ppt" | "dot" | "xlt" | "pot");
+    let is_rtf_ext = ext_lower == "rtf";
 
-    if is_pdf && !findings.iter().any(|f| f.kind == ThreatKind::PdfActiveContent && f.severity == ThreatSeverity::High) {
-        let tail = read_tail_bytes_no_follow(abs_path, size, HEADER_SNIFF_BYTES)?;
-        let mut pdf_findings = Vec::new();
+    let mut saw_ole2_magic = is_ole2_ext || header.starts_with(&OLE2_CFBF_MAGIC);
+    let mut saw_rtf_magic = is_rtf_ext || is_rtf_magic(header);
+
+    let mut pdf_findings = Vec::new();
+    let mut need_pdf_stream = is_pdf
+        && !findings
+            .iter()
+            .any(|f| f.kind == ThreatKind::PdfActiveContent && f.severity == ThreatSeverity::High);
+    if need_pdf_stream {
+        let tail = read_tail_bytes_from_file(file, abs_path, size, HEADER_SNIFF_BYTES)?;
         inspect_pdf_bytes(rel_path, &tail, &mut pdf_findings);
-
-        // Also perform overlapping streaming chunk scan across the full >64 MiB PDF
-        if pdf_findings.is_empty() {
-            let mut f = open_file_no_follow(abs_path)?;
-            let mut window = Vec::with_capacity(LARGE_STREAM_CHUNK_BYTES + LARGE_STREAM_OVERLAP_BYTES);
-            let mut chunk = vec![0u8; LARGE_STREAM_CHUNK_BYTES];
-            loop {
-                let n = f
-                    .read(&mut chunk)
-                    .map_err(|e| format!("Lỗi đọc PDF lớn '{}': {}", abs_path.display(), e))?;
-                if n == 0 {
-                    break;
-                }
-                window.extend_from_slice(&chunk[..n]);
-                inspect_pdf_bytes(rel_path, &window, &mut pdf_findings);
-                if pdf_findings
-                    .iter()
-                    .any(|pf| pf.severity == ThreatSeverity::High)
-                {
-                    break;
-                }
-                if window.len() > LARGE_STREAM_OVERLAP_BYTES {
-                    let keep_from = window.len() - LARGE_STREAM_OVERLAP_BYTES;
-                    window.drain(..keep_from);
-                }
-            }
-        }
-
-        for pf in pdf_findings {
-            if pf.severity == ThreatSeverity::High {
-                findings.retain(|f| f.kind != ThreatKind::PdfActiveContent);
-                findings.push(pf);
-                break;
-            } else if !findings.iter().any(|f| f.kind == ThreatKind::PdfActiveContent) {
-                findings.push(pf);
-            }
+        if pdf_findings
+            .iter()
+            .any(|pf| pf.severity == ThreatSeverity::High)
+        {
+            need_pdf_stream = false;
         }
     }
 
-    let is_svg_ext = path_obj
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("svg"))
-        .unwrap_or(false);
-    if is_svg_ext && !findings.iter().any(|f| f.kind == ThreatKind::DangerousScript) {
-        let tail = read_tail_bytes_no_follow(abs_path, size, HEADER_SNIFF_BYTES)?;
+    let mut need_svg_stream =
+        is_svg_ext && !findings.iter().any(|f| f.kind == ThreatKind::DangerousScript);
+    if need_svg_stream {
+        let tail = read_tail_bytes_from_file(file, abs_path, size, HEADER_SNIFF_BYTES)?;
         if let Some(hits) = detect_svg_active_scripts(rel_path, &tail) {
             findings.push(ThreatFinding {
                 relative_path: rel_path.to_string(),
@@ -3633,18 +4060,39 @@ fn inspect_large_file_on_disk(
                 quarantine_recommended: true,
                 disarmable_ooxml: false,
             });
-        } else {
-            let mut f = open_file_no_follow(abs_path)?;
-            let mut window = Vec::with_capacity(LARGE_STREAM_CHUNK_BYTES + LARGE_STREAM_OVERLAP_BYTES);
-            let mut chunk = vec![0u8; LARGE_STREAM_CHUNK_BYTES];
-            loop {
-                let n = f
-                    .read(&mut chunk)
-                    .map_err(|e| format!("Lỗi đọc SVG lớn '{}': {}", abs_path.display(), e))?;
-                if n == 0 {
-                    break;
+            need_svg_stream = false;
+        }
+    }
+
+    let mut need_office_stream = !findings
+        .iter()
+        .any(|f| f.kind == ThreatKind::OfficeMacroOrActive);
+
+    if need_pdf_stream || need_svg_stream || need_office_stream {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Không thể đặt lại vị trí đọc '{}': {}", abs_path.display(), e))?;
+        let mut window = Vec::with_capacity(LARGE_STREAM_CHUNK_BYTES + LARGE_STREAM_OVERLAP_BYTES);
+        let mut chunk = vec![0u8; LARGE_STREAM_CHUNK_BYTES];
+        loop {
+            let n = file
+                .read(&mut chunk)
+                .map_err(|e| format!("Lỗi đọc tệp lớn '{}': {}", abs_path.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            window.extend_from_slice(&chunk[..n]);
+
+            if need_pdf_stream {
+                inspect_pdf_bytes(rel_path, &window, &mut pdf_findings);
+                if pdf_findings
+                    .iter()
+                    .any(|pf| pf.severity == ThreatSeverity::High)
+                {
+                    need_pdf_stream = false;
                 }
-                window.extend_from_slice(&chunk[..n]);
+            }
+
+            if need_svg_stream {
                 if let Some(hits) = detect_svg_active_scripts(rel_path, &window) {
                     findings.push(ThreatFinding {
                         relative_path: rel_path.to_string(),
@@ -3658,35 +4106,103 @@ fn inspect_large_file_on_disk(
                         quarantine_recommended: true,
                         disarmable_ooxml: false,
                     });
-                    break;
-                }
-                if window.len() > LARGE_STREAM_OVERLAP_BYTES {
-                    let keep_from = window.len() - LARGE_STREAM_OVERLAP_BYTES;
-                    window.drain(..keep_from);
+                    need_svg_stream = false;
                 }
             }
+
+            if need_office_stream {
+                if !saw_ole2_magic
+                    && window.windows(8).any(|w| w == OLE2_CFBF_MAGIC)
+                {
+                    saw_ole2_magic = true;
+                }
+                if !saw_rtf_magic
+                    && window
+                        .windows(5)
+                        .any(|w| w.eq_ignore_ascii_case(b"{\\rtf"))
+                {
+                    saw_rtf_magic = true;
+                }
+
+                if saw_ole2_magic {
+                    if let Some(vba_hit) = scan_ole2_vba_markers_in_slice(&window) {
+                        findings.push(ThreatFinding {
+                            relative_path: rel_path.to_string(),
+                            kind: ThreatKind::OfficeMacroOrActive,
+                            severity: ThreatSeverity::High,
+                            detail_vi: format!(
+                                "Phát hiện Macro VBA bên trong tài liệu/khối nhúng OLE2 CFBF ({}) — không thể tước tự động, cần chặn hoặc kiểm tra kỹ.",
+                                vba_hit
+                            ),
+                            detected_magic: Some("OLE2/VBA".to_string()),
+                            quarantine_recommended: false,
+                            disarmable_ooxml: false,
+                        });
+                        need_office_stream = false;
+                    }
+                }
+                if need_office_stream && saw_rtf_magic {
+                    if let Some(rtf_hits) = scan_rtf_active_controls_in_slice(&window) {
+                        findings.push(ThreatFinding {
+                            relative_path: rel_path.to_string(),
+                            kind: ThreatKind::OfficeMacroOrActive,
+                            severity: ThreatSeverity::High,
+                            detail_vi: format!(
+                                "Phát hiện thành phần nhúng/template nguy hiểm bên trong tệp RTF ({}) — cần chặn hoặc chuyển đổi qua Dangerzone.",
+                                rtf_hits.join(", ")
+                            ),
+                            detected_magic: Some("RTF/Active".to_string()),
+                            quarantine_recommended: false,
+                            disarmable_ooxml: false,
+                        });
+                        need_office_stream = false;
+                    }
+                }
+            }
+
+            if !need_pdf_stream && !need_svg_stream && !need_office_stream {
+                break;
+            }
+            if window.len() > LARGE_STREAM_OVERLAP_BYTES {
+                let keep_from = window.len() - LARGE_STREAM_OVERLAP_BYTES;
+                window.drain(..keep_from);
+            }
+        }
+    }
+
+    for pf in pdf_findings {
+        if pf.severity == ThreatSeverity::High {
+            findings.retain(|f| f.kind != ThreatKind::PdfActiveContent);
+            findings.push(pf);
+            break;
+        } else if !findings.iter().any(|f| f.kind == ThreatKind::PdfActiveContent) {
+            findings.push(pf);
         }
     }
 
     Ok(findings)
 }
 
-type InspectForCopyResult = (Option<Vec<u8>>, Vec<u8>, Vec<ThreatFinding>);
+type InspectForCopyResult = (Option<Vec<u8>>, Vec<u8>, Vec<ThreatFinding>, Option<File>);
 
-fn inspect_file_for_copy(
-    rel_path: &str,
-    abs_path: &Path,
-    size: u64,
-) -> Result<InspectForCopyResult, String> {
+fn inspect_file_for_copy(rel_path: &str, abs_path: &Path) -> Result<InspectForCopyResult, String> {
+    let mut file = open_file_no_follow(abs_path)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Không thể đọc siêu dữ liệu '{}': {}", abs_path.display(), e))?;
+    let size = meta.len();
+
     if size <= MAX_FULL_INSPECT_BYTES {
-        let bytes = read_all_no_follow(abs_path)?;
+        let bytes = read_all_from_file(&mut file, abs_path, MAX_FULL_INSPECT_BYTES)?;
         let header = bytes[..bytes.len().min(HEADER_SNIFF_BYTES)].to_vec();
         let findings = inspect_file_bytes(rel_path, &bytes);
-        Ok((Some(bytes), header, findings))
+        Ok((Some(bytes), header, findings, None))
     } else {
-        let header = read_header_bytes(abs_path, HEADER_SNIFF_BYTES)?;
-        let findings = inspect_large_file_on_disk(rel_path, abs_path, size, &header)?;
-        Ok((None, header, findings))
+        let header = read_header_bytes_from_file(&mut file, abs_path, HEADER_SNIFF_BYTES)?;
+        let findings = inspect_large_file_on_disk(rel_path, abs_path, &mut file, size, &header)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Không thể đặt lại vị trí đọc '{}': {}", abs_path.display(), e))?;
+        Ok((None, header, findings, Some(file)))
     }
 }
 
@@ -3694,41 +4210,48 @@ fn inspect_and_hash_file(
     rel_path: &str,
     abs_path: &Path,
 ) -> Result<(String, u64, Vec<ThreatFinding>), String> {
-    let meta = fs::symlink_metadata(abs_path)
+    let mut file = open_file_no_follow(abs_path)?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("Không thể đọc siêu dữ liệu '{}': {}", abs_path.display(), e))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(format!(
-            "Tệp '{}' là symlink hoặc không phải tệp thường.",
-            abs_path.display()
-        ));
-    }
     let size = meta.len();
 
     if size <= MAX_FULL_INSPECT_BYTES {
-        let bytes = read_all_no_follow(abs_path)?;
+        let bytes = read_all_from_file(&mut file, abs_path, MAX_FULL_INSPECT_BYTES)?;
         let digest = sha256_hex(&bytes);
         let findings = inspect_file_bytes(rel_path, &bytes);
         Ok((digest, bytes.len() as u64, findings))
     } else {
-        let (digest, actual_size) = hash_file_streaming(abs_path)?;
-        let header = read_header_bytes(abs_path, HEADER_SNIFF_BYTES)?;
-        let findings = inspect_large_file_on_disk(rel_path, abs_path, actual_size, &header)?;
+        let (digest, actual_size) = hash_file_streaming_from_handle(&mut file, abs_path)?;
+        let header = read_header_bytes_from_file(&mut file, abs_path, HEADER_SNIFF_BYTES)?;
+        let findings =
+            inspect_large_file_on_disk(rel_path, abs_path, &mut file, actual_size, &header)?;
         Ok((digest, actual_size, findings))
     }
 }
 
-fn read_header_bytes(abs_path: &Path, max_len: usize) -> Result<Vec<u8>, String> {
-    let mut f = open_file_no_follow(abs_path)?;
+fn read_header_bytes_from_file(
+    file: &mut File,
+    abs_path: &Path,
+    max_len: usize,
+) -> Result<Vec<u8>, String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Không thể đặt lại vị trí đọc '{}': {}", abs_path.display(), e))?;
     let mut buf = Vec::with_capacity(max_len);
-    (&mut f)
-        .take(max_len as u64)
+    file.take(max_len as u64)
         .read_to_end(&mut buf)
         .map_err(|e| format!("Không thể đọc phần đầu tệp '{}': {}", abs_path.display(), e))?;
     Ok(buf)
 }
 
-fn hash_file_streaming(abs_path: &Path) -> Result<(String, u64), String> {
-    let mut file = open_file_no_follow(abs_path)?;
+fn read_header_bytes(abs_path: &Path, max_len: usize) -> Result<Vec<u8>, String> {
+    let mut f = open_file_no_follow(abs_path)?;
+    read_header_bytes_from_file(&mut f, abs_path, max_len)
+}
+
+fn hash_file_streaming_from_handle(file: &mut File, abs_path: &Path) -> Result<(String, u64), String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Không thể đặt lại vị trí đọc '{}': {}", abs_path.display(), e))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -3743,6 +4266,11 @@ fn hash_file_streaming(abs_path: &Path) -> Result<(String, u64), String> {
         total = total.saturating_add(n as u64);
     }
     Ok((hex::encode(hasher.finalize()), total))
+}
+
+fn hash_file_streaming(abs_path: &Path) -> Result<(String, u64), String> {
+    let mut file = open_file_no_follow(abs_path)?;
+    hash_file_streaming_from_handle(&mut file, abs_path)
 }
 
 fn collect_bundle_entries_sorted(
@@ -3977,7 +4505,16 @@ fn move_file_safely(src: &Path, dst: &Path) -> io::Result<()> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(_) => {
-            fs::copy(src, dst)?;
+            let mut reader = open_file_no_follow(src)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+            let mut writer = open_clean_output_file_new_raw(dst)?;
+            if let Err(err) = io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all()) {
+                drop(writer);
+                let _ = fs::remove_file(dst);
+                return Err(err);
+            }
+            drop(writer);
+            drop(reader);
             fs::remove_file(src)?;
             Ok(())
         }
@@ -3999,16 +4536,24 @@ fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry_res in fs::read_dir(src)? {
         let entry = entry_res?;
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
+        let s_path = entry.path();
+        let meta = fs::symlink_metadata(&s_path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() || is_windows_reparse_point(&meta) {
             continue;
         }
-        let s_path = entry.path();
         let d_path = dst.join(entry.file_name());
         if ft.is_dir() {
             copy_dir_no_symlinks(&s_path, &d_path)?;
         } else if ft.is_file() {
-            fs::copy(&s_path, &d_path)?;
+            let mut reader = open_file_no_follow(&s_path)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+            let mut writer = open_clean_output_file_new_raw(&d_path)?;
+            if let Err(err) = io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all()) {
+                drop(writer);
+                let _ = fs::remove_file(&d_path);
+                return Err(err);
+            }
         }
     }
     Ok(())
@@ -4067,9 +4612,9 @@ fn prepare_clean_dest_parent(dest_dir: &Path, dest_rel: &str) -> Result<PathBuf,
     for seg in &segments[..segments.len().saturating_sub(1)] {
         cur.push(seg);
         if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_dir() {
                 return Err(format!(
-                    "Thư mục đích trung gian '{}' là liên kết tượng trưng (symlink) hoặc không hợp lệ — đã chặn.",
+                    "Thư mục đích trung gian '{}' là liên kết tượng trưng (symlink/reparse point) hoặc không hợp lệ — đã chặn.",
                     cur.display()
                 ));
             }
@@ -4150,7 +4695,7 @@ fn write_clean_output_bytes(
         };
         let dest_abs = prepare_clean_dest_parent(dest_dir, &candidate_rel)?;
         if let Ok(meta) = fs::symlink_metadata(&dest_abs) {
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
                 return Err(format!(
                     "Từ chối ghi '{}': đích là liên kết tượng trưng (symlink) không an toàn.",
                     dest_abs.display()
@@ -4165,7 +4710,81 @@ fn write_clean_output_bytes(
                     .map_err(|e| format!("Không thể ghi tệp sạch '{}': {}", dest_abs.display(), e))?;
                 #[cfg(unix)]
                 {
-                    let _ = fs::set_permissions(&dest_abs, fs::Permissions::from_mode(0o644));
+                    let _ = f.set_permissions(fs::Permissions::from_mode(0o644));
+                }
+                return Ok(candidate_rel);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                reject_symlink_path(&dest_abs, "tệp đích")?;
+                continue;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Không thể tạo tệp sạch '{}': {}",
+                    dest_abs.display(),
+                    e
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Quá nhiều tệp trùng tên tại đích cho '{}' (> 10.000 bản).",
+        dest_rel
+    ))
+}
+
+fn copy_clean_file_streaming_from_handle(
+    dest_dir: &Path,
+    dest_rel: &str,
+    reader: &mut File,
+) -> Result<String, String> {
+    let meta = reader
+        .metadata()
+        .map_err(|e| format!("Không thể đọc thông tin tệp nguồn '{}': {}", dest_rel, e))?;
+    if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_file() {
+        return Err(format!(
+            "Từ chối sao chép '{}': nguồn là symlink/reparse point hoặc không phải tệp thường.",
+            dest_rel
+        ));
+    }
+
+    for counter in 1..=10_000usize {
+        let candidate_rel = if counter == 1 {
+            dest_rel.to_string()
+        } else {
+            append_copy_collision_suffix(dest_rel, counter)
+        };
+        let dest_abs = prepare_clean_dest_parent(dest_dir, &candidate_rel)?;
+        if let Ok(meta) = fs::symlink_metadata(&dest_abs) {
+            if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
+                return Err(format!(
+                    "Từ chối ghi '{}': đích là liên kết tượng trưng (symlink) không an toàn.",
+                    dest_abs.display()
+                ));
+            }
+            continue;
+        }
+        match open_clean_output_file_new_raw(&dest_abs) {
+            Ok(mut writer) => {
+                let copy_res = (|| -> Result<(), String> {
+                    reader
+                        .seek(SeekFrom::Start(0))
+                        .map_err(|e| format!("Không thể đặt lại vị trí đọc '{}': {}", dest_rel, e))?;
+                    io::copy(reader, &mut writer)
+                        .map_err(|e| format!("Lỗi sao chép tệp sang '{}': {}", dest_abs.display(), e))?;
+                    writer
+                        .sync_all()
+                        .map_err(|e| format!("Lỗi đồng bộ tệp '{}': {}", dest_abs.display(), e))?;
+                    Ok(())
+                })();
+                if let Err(err) = copy_res {
+                    drop(writer);
+                    let _ = fs::remove_file(&dest_abs);
+                    return Err(err);
+                }
+                #[cfg(unix)]
+                {
+                    let _ = writer.set_permissions(fs::Permissions::from_mode(0o644));
                 }
                 return Ok(candidate_rel);
             }
@@ -4193,61 +4812,8 @@ fn copy_clean_file_streaming(
     dest_rel: &str,
     src: &Path,
 ) -> Result<String, String> {
-    for counter in 1..=10_000usize {
-        let candidate_rel = if counter == 1 {
-            dest_rel.to_string()
-        } else {
-            append_copy_collision_suffix(dest_rel, counter)
-        };
-        let dest_abs = prepare_clean_dest_parent(dest_dir, &candidate_rel)?;
-        if let Ok(meta) = fs::symlink_metadata(&dest_abs) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Từ chối ghi '{}': đích là liên kết tượng trưng (symlink) không an toàn.",
-                    dest_abs.display()
-                ));
-            }
-            continue;
-        }
-        match open_clean_output_file_new_raw(&dest_abs) {
-            Ok(mut writer) => {
-                let copy_res = (|| -> Result<(), String> {
-                    let mut reader = open_file_no_follow(src)?;
-                    io::copy(&mut reader, &mut writer)
-                        .map_err(|e| format!("Lỗi sao chép tệp sang '{}': {}", dest_abs.display(), e))?;
-                    writer
-                        .sync_all()
-                        .map_err(|e| format!("Lỗi đồng bộ tệp '{}': {}", dest_abs.display(), e))?;
-                    Ok(())
-                })();
-                if let Err(err) = copy_res {
-                    drop(writer);
-                    let _ = fs::remove_file(&dest_abs);
-                    return Err(err);
-                }
-                #[cfg(unix)]
-                {
-                    let _ = fs::set_permissions(&dest_abs, fs::Permissions::from_mode(0o644));
-                }
-                return Ok(candidate_rel);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                reject_symlink_path(&dest_abs, "tệp đích")?;
-                continue;
-            }
-            Err(e) => {
-                return Err(format!(
-                    "Không thể tạo tệp sạch '{}': {}",
-                    dest_abs.display(),
-                    e
-                ));
-            }
-        }
-    }
-    Err(format!(
-        "Quá nhiều tệp trùng tên tại đích cho '{}' (> 10.000 bản).",
-        dest_rel
-    ))
+    let mut reader = open_file_no_follow(src)?;
+    copy_clean_file_streaming_from_handle(dest_dir, dest_rel, &mut reader)
 }
 
 fn prepare_collision_safe_clean_dest(
@@ -4379,7 +4945,8 @@ fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn apply_windows_owner_only_dacl(path: &Path, is_dir: bool) -> Result<(), String> {
+pub fn apply_windows_owner_only_dacl(path: &Path, is_dir: bool) -> Result<(), String> {
+    reject_symlink_path(path, "đối tượng bảo vệ DACL")?;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};

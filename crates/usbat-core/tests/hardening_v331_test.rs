@@ -47,9 +47,9 @@ use usbat_core::shield::{
     ThreatKind, ThreatSeverity,
 };
 use usbat_core::vault::{
-    clean_usb, default_personal_key_dir, ensure_personal_keypair, list_quarantine,
-    oneclick_protect, restore_from_quarantine, safe_copy_from_usb, scan_usb, seal_usb,
-    SafeCopyOptions, ScanVerdict,
+    clean_usb, clean_usb_filtered, default_personal_key_dir, ensure_personal_keypair,
+    list_quarantine, oneclick_protect, restore_from_quarantine, safe_copy_from_usb, scan_usb,
+    seal_usb, SafeCopyOptions, ScanVerdict,
 };
 #[cfg(unix)]
 use usbat_core::vault::oneclick_scan_and_clean;
@@ -1175,5 +1175,373 @@ fn v334_lab_vhdx_guard_blocks_by_default_and_caps_2gib() {
     let res = ProvisionPipeline::execute(&backend_ok, &req_ok, None, |_| {}).unwrap();
     assert!(res.success);
     assert_eq!(res.verify_report.unwrap().status, VerifyStatus::Pass);
+}
+
+#[test]
+fn v335_zip_cloaking_lfh_cdfh_mismatch_and_unindexed_gap_detected() {
+    // 1. Clean ZIP containing a stored clean inner ZIP must NOT false-positive on covered PK\x03\x04 payload
+    let clean_inner = build_zip_bytes(&[("hello.txt", b"clean inner text")]);
+    let mut stored_cursor = Cursor::new(Vec::new());
+    {
+        let mut w = ZipWriter::new(&mut stored_cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        w.start_file("nested_clean.zip", opts).unwrap();
+        w.write_all(&clean_inner).unwrap();
+        w.finish().unwrap();
+    }
+    let clean_outer = stored_cursor.into_inner();
+    assert!(
+        inspect_file_bytes("clean_nested.zip", &clean_outer).is_empty(),
+        "Stored clean inner ZIP inside covered entry span must not trigger Zip Cloaking"
+    );
+
+    // 2. LFH/CDFH filename mismatch (Zip Cloaking: LFH says "evil_drop.exe", CDFH says "safe_note.txt")
+    let mut cloaked_name_zip = build_zip_bytes(&[("safe_note.txt", b"benign text")]);
+    assert_eq!(&cloaked_name_zip[0..4], b"PK\x03\x04");
+    assert_eq!(&cloaked_name_zip[30..43], b"safe_note.txt");
+    cloaked_name_zip[30..43].copy_from_slice(b"evil_drop.exe");
+
+    let findings_mismatch = inspect_file_bytes("cloaked.zip", &cloaked_name_zip);
+    assert!(
+        findings_mismatch.iter().any(|f| {
+            f.kind == ThreatKind::ZipBombOrEncrypted
+                && f.quarantine_recommended
+                && f.detected_magic.as_deref() == Some("ZIP/Cloaking")
+        }),
+        "Expected ZIP/Cloaking LFH/CDFH mismatch finding, got {:?}",
+        findings_mismatch
+    );
+
+    // 3. OOXML LFH/CDFH mismatch must also be rejected fail-closed by disarm_ooxml_bytes
+    let mut cloaked_docx = build_zip_bytes(&[
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        ),
+        ("word/document.xml", b"<w:document><w:body/></w:document>"),
+    ]);
+    // Patch first entry LFH name "[Content_Types].xml" -> "[Content_Typex].xml"
+    assert_eq!(&cloaked_docx[30..49], b"[Content_Types].xml");
+    cloaked_docx[43] = b'x';
+    assert!(disarm_ooxml_bytes(&cloaked_docx, "docx").is_err());
+
+    // 4. Unindexed hidden PK\x03\x04 LFH injected in gap before Central Directory
+    let base_zip = build_zip_bytes(&[("doc.txt", b"valid document")]);
+    let cd_start = {
+        let arch = ZipArchive::new(Cursor::new(&base_zip)).unwrap();
+        arch.central_directory_start() as usize
+    };
+    let eocd_pos = base_zip
+        .windows(4)
+        .rposition(|w| w == b"PK\x05\x06")
+        .expect("EOCD signature present");
+
+    let mut hidden_lfh = Vec::new();
+    hidden_lfh.extend_from_slice(b"PK\x03\x04");
+    hidden_lfh.extend_from_slice(&[0u8; 22]);
+    hidden_lfh.extend_from_slice(&8u16.to_le_bytes());
+    hidden_lfh.extend_from_slice(&0u16.to_le_bytes());
+    hidden_lfh.extend_from_slice(b"hide.exe");
+    let delta = hidden_lfh.len() as u32;
+
+    let mut gap_zip = Vec::with_capacity(base_zip.len() + hidden_lfh.len());
+    gap_zip.extend_from_slice(&base_zip[..cd_start]);
+    gap_zip.extend_from_slice(&hidden_lfh);
+    gap_zip.extend_from_slice(&base_zip[cd_start..]);
+    let eocd_cd_off_pos = eocd_pos + hidden_lfh.len() + 16;
+    let orig_cd_off = u32::from_le_bytes(gap_zip[eocd_cd_off_pos..eocd_cd_off_pos + 4].try_into().unwrap());
+    gap_zip[eocd_cd_off_pos..eocd_cd_off_pos + 4]
+        .copy_from_slice(&(orig_cd_off + delta).to_le_bytes());
+
+    let findings_gap = inspect_file_bytes("hidden_gap.zip", &gap_zip);
+    assert!(
+        findings_gap.iter().any(|f| {
+            f.kind == ThreatKind::ZipBombOrEncrypted
+                && f.quarantine_recommended
+                && f.detected_magic.as_deref() == Some("ZIP/Cloaking")
+        }),
+        "Expected unindexed PK\\x03\\x04 gap Zip Cloaking finding, got {:?}",
+        findings_gap
+    );
+}
+
+#[test]
+fn v335_ooxml_afchunk_ole2_nested_zip_and_nested_depth_fail_closed() {
+    let ct_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+    let root_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+
+    // 1. aFChunk relationship + embedded RTF payload in word/afchunk.rtf
+    let afchunk_doc = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:altChunk r:id="rId9"/></w:body>
+</w:document>"#;
+    let afchunk_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="afchunk.rtf"/>
+</Relationships>"#;
+    let rtf_payload = br"{\rtf1\ansi {\*\objdata 0105000002000000}}";
+    let docx_afchunk = build_zip_bytes(&[
+        ("[Content_Types].xml", ct_xml),
+        ("_rels/.rels", root_rels),
+        ("word/document.xml", afchunk_doc),
+        ("word/_rels/document.xml.rels", afchunk_rels),
+        ("word/afchunk.rtf", rtf_payload),
+    ]);
+    let af_findings = inspect_file_bytes("afchunk_trap.docx", &docx_afchunk);
+    assert!(
+        af_findings
+            .iter()
+            .any(|f| f.kind == ThreatKind::DangerousScript && f.quarantine_recommended),
+        "Embedded RTF in OOXML non-XML part must be flagged & quarantine_recommended: {:?}",
+        af_findings
+    );
+    assert!(
+        af_findings
+            .iter()
+            .any(|f| f.kind == ThreatKind::OfficeMacroOrActive),
+        "aFChunk rel must also trigger OfficeMacroOrActive: {:?}",
+        af_findings
+    );
+    let disarmed_af = disarm_ooxml_bytes(&docx_afchunk, "docx").unwrap();
+    let mut dis_arch = ZipArchive::new(Cursor::new(&disarmed_af.clean_bytes)).unwrap();
+    assert!(dis_arch.by_name("word/afchunk.rtf").is_err());
+    let mut clean_doc_xml = String::new();
+    dis_arch
+        .by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut clean_doc_xml)
+        .unwrap();
+    assert!(!clean_doc_xml.contains("altChunk"));
+
+    // 2. Embedded OLE2 CFBF package (olePackage / package relationship + D0 CF 11 E0 A1 B1 1A E1)
+    let ole_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/olePackage" Target="embeddings/olePackage1.bin"/>
+</Relationships>"#;
+    let mut ole2_blob = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    ole2_blob.extend_from_slice(b"OLE_PACKAGE_PAYLOAD");
+    let docx_ole = build_zip_bytes(&[
+        ("[Content_Types].xml", ct_xml),
+        ("_rels/.rels", root_rels),
+        ("word/document.xml", b"<w:document><w:body/></w:document>"),
+        ("word/_rels/document.xml.rels", ole_rels),
+        ("word/embeddings/olePackage1.bin", &ole2_blob),
+    ]);
+    let ole_findings = inspect_file_bytes("ole_pkg.docx", &docx_ole);
+    assert!(
+        ole_findings
+            .iter()
+            .any(|f| f.kind == ThreatKind::DangerousScript && f.quarantine_recommended),
+        "Embedded OLE2 non-XML part must be flagged & quarantine_recommended: {:?}",
+        ole_findings
+    );
+    let disarmed_ole = disarm_ooxml_bytes(&docx_ole, "docx").unwrap();
+    let mut ole_arch = ZipArchive::new(Cursor::new(&disarmed_ole.clean_bytes)).unwrap();
+    assert!(ole_arch.by_name("word/embeddings/olePackage1.bin").is_err());
+
+    // 3. Disguised nested ZIP inside OOXML media part (word/media/stealth.png containing evil.exe)
+    let nested_evil_zip = build_zip_bytes(&[("evil.exe", b"MZ\x90\x00")]);
+    let docx_nested_zip = build_zip_bytes(&[
+        ("[Content_Types].xml", ct_xml),
+        ("_rels/.rels", root_rels),
+        ("word/document.xml", b"<w:document><w:body/></w:document>"),
+        ("word/media/stealth.png", &nested_evil_zip),
+    ]);
+    let nz_findings = inspect_file_bytes("nested_zip.docx", &docx_nested_zip);
+    assert!(
+        nz_findings
+            .iter()
+            .any(|f| f.kind == ThreatKind::ExecutableBinary && f.quarantine_recommended),
+        "Nested ZIP containing EXE inside OOXML must escalate to ExecutableBinary: {:?}",
+        nz_findings
+    );
+    assert!(disarm_ooxml_bytes(&docx_nested_zip, "docx").is_err());
+
+    // 4. Nested ZIP depth > MAX_NESTED_ZIP_DEPTH (depth 3 archive) must fail closed
+    let lvl3 = build_zip_bytes(&[("deep.txt", b"hidden deep")]);
+    let lvl2 = build_zip_bytes(&[("lvl3.zip", &lvl3)]);
+    let lvl1 = build_zip_bytes(&[("lvl2.zip", &lvl2)]);
+    let outer = build_zip_bytes(&[("lvl1.zip", &lvl1)]);
+    let depth_findings = inspect_file_bytes("depth3.zip", &outer);
+    assert!(
+        depth_findings.iter().any(|f| {
+            f.kind == ThreatKind::ZipBombOrEncrypted
+                && f.quarantine_recommended
+                && f.detected_magic.as_deref() == Some("ZIP/DepthLimit")
+        }),
+        "Depth-3 nested ZIP must fail closed with ZIP/DepthLimit, got {:?}",
+        depth_findings
+    );
+
+    // 5. PDF non-Flate risky stream filter (/ASCIIHexDecode, including #XX escape) must fail closed
+    let pdf_hex_stream =
+        b"%PDF-1.7\n1 0 obj\n<< /Filter /A#53CIIHexDecode /Length 8 >>\nstream\n4142433E\nendstream\nendobj\n%%EOF\n";
+    let pdf_findings = inspect_file_bytes("obfuscated.pdf", pdf_hex_stream);
+    assert!(
+        pdf_findings.iter().any(|f| {
+            f.kind == ThreatKind::PdfActiveContent
+                && f.severity == ThreatSeverity::High
+                && f.detected_magic.as_deref() == Some("PDF/StreamLimit")
+        }),
+        "PDF with risky non-Flate /ASCIIHexDecode filter must fail closed: {:?}",
+        pdf_findings
+    );
+}
+
+#[test]
+fn v335_clean_usb_filtered_partial_quarantine_and_verify_readonly_reparse() {
+    // 1. clean_usb_filtered: quarantine ExecutableBinary & MaliciousShortcutLnk while keeping InjectedUnauthorizedFile
+    let usb = tempdir().unwrap();
+    let kp = generate_ed25519_keypair();
+    fs::write(usb.path().join("keep.txt"), b"sealed clean doc").unwrap();
+    let seal = seal_usb(usb.path(), &kp.signing_key_hex, "LAB", false).unwrap();
+    assert!(seal.sealed);
+
+    fs::write(usb.path().join("added_doc.txt"), b"user dropped doc after seal").unwrap();
+    fs::write(usb.path().join("virus.exe"), b"MZ\x90\x00").unwrap();
+    fs::write(usb.path().join("trap.lnk"), b"shortcut").unwrap();
+
+    let report = clean_usb_filtered(usb.path(), Some(&kp.verifying_key_hex), |finding| {
+        finding.kind != ThreatKind::InjectedUnauthorizedFile
+    })
+    .unwrap();
+    assert_eq!(report.quarantined_count, 2);
+    assert!(!usb.path().join("virus.exe").exists());
+    assert!(!usb.path().join("trap.lnk").exists());
+    assert!(
+        usb.path().join("added_doc.txt").exists(),
+        "Filtered finding must remain on USB when predicate returns false"
+    );
+
+    // 2. CORE-M4: Safe intra-bundle relative symlink restores cleanly; escaping symlink/hardlink rejected
+    #[cfg(unix)]
+    {
+        let external = tempdir().unwrap();
+        let ext_secret = external.path().join("outside_secret.txt");
+        fs::write(&ext_secret, b"OUTSIDE_SECRET").unwrap();
+
+        let bundle_usb = tempdir().unwrap();
+        let ok_bundle = bundle_usb.path().join(".usbat_quarantine/GoodApp.app.quarantined");
+        fs::create_dir_all(ok_bundle.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(ok_bundle.join("Contents/Resources")).unwrap();
+        fs::write(ok_bundle.join("Contents/Resources/info.txt"), b"inside app").unwrap();
+        std::os::unix::fs::symlink(
+            "../Resources/info.txt",
+            ok_bundle.join("Contents/MacOS/alias_info"),
+        )
+        .unwrap();
+
+        let restored = restore_from_quarantine(
+            bundle_usb.path(),
+            "GoodApp.app.quarantined",
+            Some("GoodApp.app"),
+        )
+        .unwrap();
+        assert_eq!(restored.restored_to, "GoodApp.app");
+        let restored_link = bundle_usb.path().join("GoodApp.app/Contents/MacOS/alias_info");
+        assert!(fs::symlink_metadata(&restored_link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&restored_link).unwrap(), "inside app");
+
+        // Escaping relative symlink (../../../outside_secret.txt) must be rejected
+        let esc_bundle = bundle_usb.path().join(".usbat_quarantine/EscRel.app.quarantined");
+        fs::create_dir_all(esc_bundle.join("Contents/MacOS")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../outside_secret.txt",
+            esc_bundle.join("Contents/MacOS/bad_link"),
+        )
+        .unwrap();
+        let err_rel = restore_from_quarantine(
+            bundle_usb.path(),
+            "EscRel.app.quarantined",
+            Some("EscRel.app"),
+        )
+        .unwrap_err();
+        assert_eq!(err_rel.code, ErrorCode::Err02InvalidInput);
+
+        // Escaping hardlink inside bundle (on same filesystem) must be rejected
+        let hl_outside = bundle_usb.path().join("host_same_fs.txt");
+        fs::write(&hl_outside, b"EXTERNAL_HL").unwrap();
+        let hl_bundle = bundle_usb.path().join(".usbat_quarantine/HardLink.app.quarantined");
+        fs::create_dir_all(hl_bundle.join("Contents")).unwrap();
+        fs::hard_link(&hl_outside, hl_bundle.join("Contents/leaked.txt")).unwrap();
+        let err_hl = restore_from_quarantine(
+            bundle_usb.path(),
+            "HardLink.app.quarantined",
+            Some("HardLink.app"),
+        )
+        .unwrap_err();
+        assert_eq!(err_hl.code, ErrorCode::Err02InvalidInput);
+    }
+
+    // 3. CORE-H3: >64 MiB sparse RTF with \objdata split across 1 MiB chunk boundary
+    {
+        let large_usb = tempdir().unwrap();
+        let rtf_path = large_usb.path().join("boundary_trap.rtf");
+        let mut f = File::create(&rtf_path).unwrap();
+        f.write_all(br"{\rtf1\ansi ").unwrap();
+        f.seek(SeekFrom::Start(1024 * 1024 - 3)).unwrap();
+        f.write_all(br"\objdata 0105}").unwrap();
+        f.seek(SeekFrom::Start(65 * 1024 * 1024)).unwrap();
+        f.write_all(b"}").unwrap();
+        drop(f);
+
+        let large_scan = scan_usb(large_usb.path(), None).unwrap();
+        assert!(
+            large_scan.findings.iter().any(|f| {
+                f.kind == ThreatKind::OfficeMacroOrActive && f.relative_path == "boundary_trap.rtf"
+            }),
+            "Large >64 MiB RTF with \\objdata spanning 1 MiB chunk boundary must be caught: {:?}",
+            large_scan.findings
+        );
+    }
+
+    // 4. VerifyEngine volume_readonly, reparse dir, label, and serial SHA-256 enforcement
+    let drive = MockBackend::sample_removable_usb('E');
+    let mut ro_req = ProvisionRequest {
+        target_drive_letter: 'E',
+        expected_volume_guid: drive.volume_guid.clone(),
+        expected_serial: drive.serial_number.clone(),
+        confirmed_drive_letter: 'E',
+        volume_label: "USB_RO_TEST".to_string(),
+        data_dir_name: "DATA_2345ABCD".to_string(),
+        profile: ProvisionProfile::ReadOnlyDistribution,
+        format_mode: FormatMode::QuickNtfs,
+        allow_fixed_usb_override: false,
+        allow_lab_vhdx_bus: false,
+        include_autorun_icon: false,
+        bitlocker: None,
+        signing_key_hex: Some(kp.signing_key_hex.clone()),
+        operator_id: "op".to_string(),
+        workstation_name: "ws".to_string(),
+        unit_id: "U1".to_string(),
+        dry_run: false,
+    };
+
+    let backend_ro = MockBackend::with_drives(vec![drive.clone()]);
+    ProvisionPipeline::execute(&backend_ro, &ro_req, None, |_| {}).unwrap();
+    assert_eq!(
+        VerifyEngine::verify(&backend_ro, 'E', Some(&kp.verifying_key_hex)).status,
+        VerifyStatus::Pass
+    );
+    backend_ro.set_volume_readonly('E', false).unwrap();
+    let v_ro_fail = VerifyEngine::verify(&backend_ro, 'E', Some(&kp.verifying_key_hex));
+    assert_eq!(v_ro_fail.status, VerifyStatus::Fail);
+    assert!(v_ro_fail.checks.iter().any(|c| c.check_id == "CHK-07" && !c.passed));
+
+    let backend_rep = MockBackend::with_drives(vec![drive]);
+    ro_req.profile = ProvisionProfile::DataOnlyNoExec;
+    ProvisionPipeline::execute(&backend_rep, &ro_req, None, |_| {}).unwrap();
+    backend_rep.inject_reparse_dir('E', "DATA_2345ABCD");
+    let v_rep = VerifyEngine::verify(&backend_rep, 'E', Some(&kp.verifying_key_hex));
+    assert_eq!(v_rep.status, VerifyStatus::Tampered);
+    assert!(v_rep.checks.iter().any(|c| c.check_id == "CHK-09" && !c.passed));
 }
 

@@ -1,4 +1,4 @@
-//! Cross-OS Pure-Rust Personal Anti-Virus Shield & OOXML Structural Disarmer (`USB An Toàn v3.3.3`).
+//! Cross-OS Pure-Rust Personal Anti-Virus Shield & OOXML Structural Disarmer (`USB An Toàn v3.3.5`).
 //!
 //! Zero external binaries required. Inspects filenames, executable magic bytes (Windows PE,
 //! Linux ELF, macOS Mach-O distinguishing Fat vs Java `.class`, Windows Shell Link `.lnk` with LOLBin escalation, Unix shebangs),
@@ -6,9 +6,10 @@
 //! modern MotW-bypass containers & macOS automation payloads (`.iso`, `.img`, `.vhd`, `.vhdx`,
 //! `.chm`, `.scpt`, `.applescript`, `.workflow`, `.action`, `.terminal`), active `.svg` scripts,
 //! legacy OLE2 CFBF VBA & RTF active payloads, non-OOXML `.zip` inner-archive & nested-ZIP payloads
-//! (up to `MAX_ZIP_ENTRIES`), OOXML Office archives (UTF-16/entities, XLM 4.0 macrosheets, VBA,
-//! ActiveX, OLE embeddings, external relationships, plain `DDE `/split `instrText`, zip bombs, encrypted archives),
-//! and PDF active content (`/FlateDecode` + `/ObjStm` bounded decompression, `/Encrypt`, `/GoToR`, `/GoToE`, `/SubmitForm`, `/ImportData`).
+//! (up to `MAX_ZIP_ENTRIES`) + Zip Cloaking (LFH/CDFH mismatch & unindexed LFH gaps), OOXML Office archives
+//! (UTF-16/entities, XLM 4.0 macrosheets, VBA, ActiveX, OLE/aFChunk/package embeddings, external relationships,
+//! plain `DDE `/split `instrText`, zip bombs, encrypted archives),
+//! and PDF active content (`/FlateDecode` + `/ObjStm` bounded decompression, non-Flate stream hardening, `/Encrypt`, `/GoToR`, `/GoToE`, `/SubmitForm`, `/ImportData`).
 
 use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek, Write};
@@ -46,11 +47,15 @@ const MAX_NESTED_ZIP_TOTAL_UNCOMPRESSED: u64 = 32 * 1024 * 1024;
 const MAX_PDF_FLATE_STREAMS: usize = 64;
 /// Maximum total decompressed bytes across `/FlateDecode` streams per PDF (4 MiB).
 const MAX_PDF_FLATE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum total `stream...endstream` objects permitted per PDF (fails closed above ceiling).
+const MAX_PDF_TOTAL_STREAMS: usize = 256;
+/// Maximum compressed/raw single PDF stream size permitted (16 MiB).
+const MAX_PDF_SINGLE_STREAM_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum allowed clean root `AUTORUN.INF` size (4 KiB).
 const MAX_CLEAN_AUTORUN_BYTES: usize = 4096;
 
 /// OLE2 Compound File Binary Format (CFBF) magic header (`D0 CF 11 E0 A1 B1 1A E1`).
-const OLE2_CFBF_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+pub(crate) const OLE2_CFBF_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreatSeverity {
@@ -697,6 +702,7 @@ pub fn inspect_zip_or_ooxml_reader<R: Read + Seek>(
             inspect_opened_zip_and_ooxml(
                 &norm,
                 &mut archive,
+                None,
                 0,
                 &mut nested_budget,
                 &mut findings,
@@ -734,10 +740,10 @@ pub fn inspect_zip_or_ooxml_reader<R: Read + Seek>(
     findings
 }
 
-/// Inspect PDF bytes for active tokens, `/FlateDecode` / `/ObjStm` streams, and `/Encrypt`.
+/// Inspect PDF bytes for active tokens, `/FlateDecode` / `/ObjStm` streams, non-Flate / oversized stream limits, and `/Encrypt`.
 pub fn inspect_pdf_bytes(rel_path: &str, bytes: &[u8], findings: &mut Vec<ThreatFinding>) {
     let norm = normalize_rel(rel_path);
-    let (active_tokens, is_encrypted) = scan_pdf_payload(bytes);
+    let (active_tokens, is_encrypted, fail_closed_reasons) = scan_pdf_payload(bytes);
     if !active_tokens.is_empty() {
         let mut display = active_tokens.clone();
         if is_encrypted {
@@ -752,6 +758,23 @@ pub fn inspect_pdf_bytes(rel_path: &str, bytes: &[u8], findings: &mut Vec<Threat
                 display.join(", ")
             ),
             detected_magic: Some("PDF".to_string()),
+            quarantine_recommended: false,
+            disarmable_ooxml: false,
+        });
+    } else if !fail_closed_reasons.is_empty() {
+        let mut details = fail_closed_reasons;
+        if is_encrypted {
+            details.push("/Encrypt".to_string());
+        }
+        findings.push(ThreatFinding {
+            relative_path: norm,
+            kind: ThreatKind::PdfActiveContent,
+            severity: ThreatSeverity::High,
+            detail_vi: format!(
+                "Tệp PDF vượt giới hạn kiểm tra hoặc chứa stream phi-Flate/bất thường không thể xác minh an toàn ({}) — chặn theo nguyên tắc fail-closed.",
+                details.join("; ")
+            ),
+            detected_magic: Some("PDF/StreamLimit".to_string()),
             quarantine_recommended: false,
             disarmable_ooxml: false,
         });
@@ -928,12 +951,7 @@ fn decode_utf16_ascii_with_nul_preserving_case(bytes: &[u8]) -> String {
     out
 }
 
-/// Detect legacy Office OLE2 CFBF (`D0 CF 11 E0 A1 B1 1A E1`) files containing `_VBA_PROJECT`, `Macros`, or `VBA`.
-fn detect_ole2_vba_macros(bytes: &[u8]) -> Option<&'static str> {
-    if !bytes.starts_with(&OLE2_CFBF_MAGIC) {
-        return None;
-    }
-    let slice = &bytes[..bytes.len().min(MAX_XML_ENTRY_READ_BYTES as usize)];
+pub(crate) fn scan_ole2_vba_markers_in_slice(slice: &[u8]) -> Option<&'static str> {
     let ascii = String::from_utf8_lossy(slice);
     let ascii_lower = ascii.to_ascii_lowercase();
 
@@ -973,24 +991,25 @@ fn detect_ole2_vba_macros(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Detect `.rtf` (or `{\rtf` magic) payloads containing `\objdata`, `\object`, or `\template`.
-fn detect_rtf_active_controls(norm_path: &str, bytes: &[u8]) -> Option<Vec<&'static str>> {
-    let is_rtf_ext = Path::new(norm_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("rtf"))
-        .unwrap_or(false);
+/// Detect legacy Office OLE2 CFBF (`D0 CF 11 E0 A1 B1 1A E1`) files containing `_VBA_PROJECT`, `Macros`, or `VBA`.
+fn detect_ole2_vba_macros(bytes: &[u8]) -> Option<&'static str> {
+    if !bytes.starts_with(&OLE2_CFBF_MAGIC) {
+        return None;
+    }
+    let slice = &bytes[..bytes.len().min(MAX_XML_ENTRY_READ_BYTES as usize)];
+    scan_ole2_vba_markers_in_slice(slice)
+}
+
+pub(crate) fn is_rtf_magic(bytes: &[u8]) -> bool {
     let trimmed = bytes
         .iter()
         .position(|b| !b.is_ascii_whitespace())
         .map(|i| &bytes[i..])
         .unwrap_or(&[]);
-    let is_rtf_magic = trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"{\\rtf");
-    if !is_rtf_ext && !is_rtf_magic {
-        return None;
-    }
+    trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"{\\rtf")
+}
 
-    let scan_slice = &bytes[..bytes.len().min(MAX_XML_ENTRY_READ_BYTES as usize)];
+pub(crate) fn scan_rtf_active_controls_in_slice(scan_slice: &[u8]) -> Option<Vec<&'static str>> {
     let lower = String::from_utf8_lossy(scan_slice).to_ascii_lowercase();
     let mut hits = Vec::new();
     for &ctrl in &[r"\objdata", r"\object", r"\template"] {
@@ -1014,6 +1033,21 @@ fn detect_rtf_active_controls(norm_path: &str, bytes: &[u8]) -> Option<Vec<&'sta
     } else {
         Some(hits)
     }
+}
+
+/// Detect `.rtf` (or `{\rtf` magic) payloads containing `\objdata`, `\object`, or `\template`.
+fn detect_rtf_active_controls(norm_path: &str, bytes: &[u8]) -> Option<Vec<&'static str>> {
+    let is_rtf_ext = Path::new(norm_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("rtf"))
+        .unwrap_or(false);
+    if !is_rtf_ext && !is_rtf_magic(bytes) {
+        return None;
+    }
+
+    let scan_slice = &bytes[..bytes.len().min(MAX_XML_ENTRY_READ_BYTES as usize)];
+    scan_rtf_active_controls_in_slice(scan_slice)
 }
 
 fn is_shebang_script(bytes: &[u8]) -> bool {
@@ -1151,22 +1185,89 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// Scan PDF raw bytes AND bounded `/FlateDecode` / `/ObjStm` streams (max 64 streams, 4 MiB total).
-fn scan_pdf_payload(bytes: &[u8]) -> (Vec<String>, bool) {
+struct PdfStreamDictFlags {
+    mentions_flate: bool,
+    mentions_objstm: bool,
+    risky_non_flate_filter: Option<String>,
+}
+
+fn parse_pdf_stream_dict_flags(dict_slice: &[u8]) -> PdfStreamDictFlags {
+    let mut flags = PdfStreamDictFlags {
+        mentions_flate: false,
+        mentions_objstm: false,
+        risky_non_flate_filter: None,
+    };
+
+    let len = dict_slice.len();
+    let mut i = 0usize;
+    while i < len {
+        if dict_slice[i] != b'/' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mut decoded = [0u8; 40];
+        let mut dlen = 0usize;
+        let mut overflow = false;
+        while i < len && !is_pdf_delim_or_ws(dict_slice[i]) {
+            let ch = if dict_slice[i] == b'#' && i + 2 < len {
+                if let (Some(hi), Some(lo)) =
+                    (hex_nibble(dict_slice[i + 1]), hex_nibble(dict_slice[i + 2]))
+                {
+                    i += 3;
+                    (hi << 4) | lo
+                } else {
+                    let b = dict_slice[i];
+                    i += 1;
+                    b
+                }
+            } else {
+                let b = dict_slice[i];
+                i += 1;
+                b
+            };
+            if dlen < decoded.len() {
+                decoded[dlen] = ch;
+                dlen += 1;
+            } else {
+                overflow = true;
+            }
+        }
+        if !overflow && dlen > 0 {
+            let tok = String::from_utf8_lossy(&decoded[..dlen]).to_ascii_lowercase();
+            match tok.as_str() {
+                "flatedecode" | "fl" => flags.mentions_flate = true,
+                "objstm" => flags.mentions_objstm = true,
+                "asciihexdecode" | "ahx" | "ascii85decode" | "a85" | "lzwdecode" | "lzw"
+                | "runlengthdecode" | "rl" | "crypt"
+                    if flags.risky_non_flate_filter.is_none() =>
+                {
+                    flags.risky_non_flate_filter =
+                        Some(format!("/{}", String::from_utf8_lossy(&decoded[..dlen])));
+                }
+                _ => {}
+            }
+        }
+    }
+    flags
+}
+
+/// Scan PDF raw bytes AND bounded `/FlateDecode` / `/ObjStm` streams (max 64 Flate streams, 4 MiB decompressed,
+/// 256 total streams, 16 MiB per stream), failing closed on stream limit/bomb breaches or risky non-Flate filters.
+fn scan_pdf_payload(bytes: &[u8]) -> (Vec<String>, bool, Vec<String>) {
     let mut found = Vec::new();
     let mut seen: HashSet<&'static [u8]> = HashSet::new();
     let mut is_encrypted = false;
+    let mut fail_closed_reasons: Vec<String> = Vec::new();
     scan_pdf_name_tokens(bytes, &mut found, &mut seen, &mut is_encrypted);
 
     // Inspect up to MAX_PDF_FLATE_STREAMS /FlateDecode or /ObjStm streams (4 MiB total decompressed cap)
     let mut streams_inspected = 0usize;
+    let mut total_streams = 0usize;
     let mut total_decompressed = 0usize;
     let mut offset = 0usize;
 
-    while offset < bytes.len()
-        && streams_inspected < MAX_PDF_FLATE_STREAMS
-        && total_decompressed < MAX_PDF_FLATE_TOTAL_BYTES
-    {
+    while offset < bytes.len() {
         let Some(rel_pos) = find_bytes(&bytes[offset..], b"stream") else {
             break;
         };
@@ -1191,41 +1292,89 @@ fn scan_pdf_payload(bytes: &[u8]) -> (Vec<String>, bool) {
 
         let dict_start = kw_pos.saturating_sub(512);
         let dict_slice = &bytes[dict_start..kw_pos];
-        let dict_mentions_flate_or_objstm = dict_slice
-            .windows(11)
-            .any(|w| w.eq_ignore_ascii_case(b"FlateDecode"))
-            || dict_slice
-                .windows(6)
-                .any(|w| w.eq_ignore_ascii_case(b"ObjStm"))
-            || dict_slice.windows(3).any(|w| w == b"#");
-
-        let end_pos = find_bytes(&bytes[data_start..], b"endstream")
-            .map(|p| data_start + p)
-            .unwrap_or(bytes.len());
-        let stream_slice = &bytes[data_start..end_pos];
-
-        if !dict_mentions_flate_or_objstm && !is_likely_zlib_header(stream_slice) {
-            continue;
-        }
-        if !is_likely_zlib_header(stream_slice) {
-            // Skip non-zlib streams even if dict used `#`
+        let end_rel = find_bytes(&bytes[data_start..], b"endstream");
+        if end_rel.is_none() && !dict_slice.windows(2).any(|w| w == b">>") {
+            // Avoid mistaking plain text word "stream\n" without dictionary `>>` or `endstream`
             continue;
         }
 
-        streams_inspected += 1;
-        let remaining = MAX_PDF_FLATE_TOTAL_BYTES.saturating_sub(total_decompressed);
-        if remaining == 0 {
+        total_streams += 1;
+        if total_streams > MAX_PDF_TOTAL_STREAMS {
+            fail_closed_reasons.push(format!(
+                "Số lượng stream trong PDF vượt ngưỡng kiểm tra ({})",
+                MAX_PDF_TOTAL_STREAMS
+            ));
             break;
         }
 
+        let end_pos = end_rel.map(|p| data_start + p).unwrap_or(bytes.len());
+        let stream_slice = &bytes[data_start..end_pos];
+        if stream_slice.len() > MAX_PDF_SINGLE_STREAM_BYTES {
+            fail_closed_reasons.push(format!(
+                "Kích thước stream PDF ({} MiB) vượt trần an toàn 16 MiB",
+                stream_slice.len() / (1024 * 1024)
+            ));
+            break;
+        }
+
+        let dict_flags = parse_pdf_stream_dict_flags(dict_slice);
+        if let Some(ref rf) = dict_flags.risky_non_flate_filter {
+            let msg = format!("Stream dùng bộ lọc phi-Flate không cho phép ({})", rf);
+            if !fail_closed_reasons.contains(&msg) && fail_closed_reasons.len() < 4 {
+                fail_closed_reasons.push(msg);
+            }
+        }
+
+        let is_zlib = is_likely_zlib_header(stream_slice);
+        if !is_zlib {
+            if dict_flags.mentions_flate || dict_flags.mentions_objstm {
+                let msg = "Stream /FlateDecode hoặc /ObjStm không mang phần đầu zlib hợp lệ"
+                    .to_string();
+                if !fail_closed_reasons.contains(&msg) && fail_closed_reasons.len() < 4 {
+                    fail_closed_reasons.push(msg);
+                }
+            }
+            offset = end_rel.map(|_| end_pos + 9).unwrap_or(bytes.len());
+            continue;
+        }
+
+        if streams_inspected >= MAX_PDF_FLATE_STREAMS {
+            fail_closed_reasons.push(format!(
+                "Số lượng stream /FlateDecode vượt trần kiểm tra ({})",
+                MAX_PDF_FLATE_STREAMS
+            ));
+            break;
+        }
+
+        let remaining = MAX_PDF_FLATE_TOTAL_BYTES.saturating_sub(total_decompressed);
+        if remaining == 0 {
+            fail_closed_reasons.push(
+                "Tổng dung lượng giải nén stream PDF vượt trần an toàn 4 MiB".to_string(),
+            );
+            break;
+        }
+
+        streams_inspected += 1;
         let mut decoder = ZlibDecoder::new(stream_slice);
         let mut decompressed = Vec::new();
         let _ = (&mut decoder)
             .take((remaining + 1) as u64)
             .read_to_end(&mut decompressed);
-        let usable_len = decompressed.len().min(remaining);
-        total_decompressed = total_decompressed.saturating_add(usable_len);
+        if decompressed.len() > remaining {
+            fail_closed_reasons.push(
+                "Stream /FlateDecode giải nén vượt trần 4 MiB (nghi vấn PDF bomb)".to_string(),
+            );
+            scan_pdf_name_tokens(
+                &decompressed[..remaining],
+                &mut found,
+                &mut seen,
+                &mut is_encrypted,
+            );
+            break;
+        }
 
+        let usable_len = decompressed.len();
+        total_decompressed = total_decompressed.saturating_add(usable_len);
         if usable_len > 0 {
             scan_pdf_name_tokens(
                 &decompressed[..usable_len],
@@ -1235,10 +1384,10 @@ fn scan_pdf_payload(bytes: &[u8]) -> (Vec<String>, bool) {
             );
         }
 
-        offset = end_pos;
+        offset = end_rel.map(|_| end_pos + 9).unwrap_or(bytes.len());
     }
 
-    (found, is_encrypted)
+    (found, is_encrypted, fail_closed_reasons)
 }
 
 /// Result of enforcing zip-bomb & encryption ceilings on an opened `ZipArchive`.
@@ -1764,6 +1913,86 @@ fn is_zip_slip_path(raw_name: &str) -> bool {
     raw_name.replace('\\', "/").split('/').any(|seg| seg == "..")
 }
 
+fn check_zip_cloaking<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    raw_bytes: &[u8],
+) -> Option<String> {
+    let cd_start = (archive.central_directory_start() as usize).min(raw_bytes.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(archive.len());
+
+    for idx in 0..archive.len() {
+        let raw = match archive.by_index_raw(idx) {
+            Ok(r) => r,
+            Err(e) => {
+                return Some(format!(
+                    "Không thể đọc cấu trúc Local/Central Header cho mục #{}: {} (nghi vấn Zip Cloaking).",
+                    idx, e
+                ));
+            }
+        };
+
+        let Ok(hs) = usize::try_from(raw.header_start()) else {
+            return Some("Offset Local File Header vượt giới hạn bộ nhớ (Zip Cloaking).".to_string());
+        };
+        if hs.saturating_add(30) > raw_bytes.len() || &raw_bytes[hs..hs + 4] != b"PK\x03\x04" {
+            return Some(format!(
+                "Local File Header của mục '{}' không hợp lệ hoặc sai lệch offset (Zip Cloaking).",
+                raw.name()
+            ));
+        }
+
+        let lfh_name_len = u16::from_le_bytes([raw_bytes[hs + 26], raw_bytes[hs + 27]]) as usize;
+        let Some(lfh_name) = hs
+            .checked_add(30)
+            .and_then(|s| s.checked_add(lfh_name_len).and_then(|e| raw_bytes.get(s..e)))
+        else {
+            return Some(format!(
+                "Độ dài tên tệp trong Local File Header của '{}' vượt biên tệp ZIP (Zip Cloaking).",
+                raw.name()
+            ));
+        };
+
+        if lfh_name != raw.name().as_bytes() && lfh_name != raw.name_raw() {
+            return Some(format!(
+                "Phát hiện kỹ thuật Zip Cloaking: tên tệp ở Local File Header ('{}') không khớp Central Directory ('{}').",
+                String::from_utf8_lossy(lfh_name),
+                raw.name()
+            ));
+        }
+
+        let end_u64 = raw.data_start().saturating_add(raw.compressed_size());
+        if end_u64 > cd_start as u64 {
+            return Some(format!(
+                "Dữ liệu mục nén '{}' chồng lấn sang vùng Central Directory (nghi vấn Zip Cloaking).",
+                raw.name()
+            ));
+        }
+        spans.push((hs, end_u64 as usize));
+    }
+
+    spans.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        let s = start.min(cd_start);
+        let e = end.min(cd_start);
+        if s > cursor && find_bytes(&raw_bytes[cursor..s], b"PK\x03\x04").is_some() {
+            return Some(
+                "Phát hiện Local File Header ẩn (PK\\x03\\x04) không được lập chỉ mục trong Central Directory (Zip Cloaking)."
+                    .to_string(),
+            );
+        }
+        cursor = cursor.max(e);
+    }
+    if cursor < cd_start && find_bytes(&raw_bytes[cursor..cd_start], b"PK\x03\x04").is_some() {
+        return Some(
+            "Phát hiện Local File Header ẩn (PK\\x03\\x04) trong khoảng trống trước Central Directory (Zip Cloaking)."
+                .to_string(),
+        );
+    }
+
+    None
+}
+
 fn inspect_zip_and_ooxml_slice(
     norm_path: &str,
     bytes: &[u8],
@@ -1773,20 +2002,20 @@ fn inspect_zip_and_ooxml_slice(
     findings: &mut Vec<ThreatFinding>,
 ) {
     let primary = ZipArchive::new(Cursor::new(bytes));
-    let mut archive = match primary {
-        Ok(a) => a,
+    let (mut archive, active_bytes) = match primary {
+        Ok(a) => (a, bytes),
         Err(primary_err) => {
             // Handle prefix-obfuscated ZIPs where central directory offsets are relative to `PK\x03\x04`
             let mut recovered = None;
             if !bytes.starts_with(b"PK\x03\x04") {
                 if let Some(pk_pos) = find_bytes(bytes, b"PK\x03\x04") {
                     if let Ok(a) = ZipArchive::new(Cursor::new(&bytes[pk_pos..])) {
-                        recovered = Some(a);
+                        recovered = Some((a, &bytes[pk_pos..]));
                     }
                 }
             }
             match recovered {
-                Some(a) => a,
+                Some(pair) => pair,
                 None => {
                     if expect_valid_zip {
                         match primary_err {
@@ -1829,6 +2058,7 @@ fn inspect_zip_and_ooxml_slice(
     inspect_opened_zip_and_ooxml(
         norm_path,
         &mut archive,
+        Some(active_bytes),
         depth,
         nested_budget_remaining,
         findings,
@@ -1838,6 +2068,7 @@ fn inspect_zip_and_ooxml_slice(
 fn inspect_opened_zip_and_ooxml<R: Read + Seek>(
     norm_path: &str,
     archive: &mut ZipArchive<R>,
+    raw_bytes: Option<&[u8]>,
     depth: usize,
     nested_budget_remaining: &mut u64,
     findings: &mut Vec<ThreatFinding>,
@@ -1868,6 +2099,20 @@ fn inspect_opened_zip_and_ooxml<R: Read + Seek>(
             return;
         }
         ZipSafetyCheck::Safe => {}
+    }
+
+    if let Some(bytes) = raw_bytes {
+        if let Some(cloaking_reason) = check_zip_cloaking(archive, bytes) {
+            findings.push(ThreatFinding {
+                relative_path: norm_path.to_string(),
+                kind: ThreatKind::ZipBombOrEncrypted,
+                severity: ThreatSeverity::High,
+                detail_vi: cloaking_reason,
+                detected_magic: Some("ZIP/Cloaking".to_string()),
+                quarantine_recommended: true,
+                disarmable_ooxml: false,
+            });
+        }
     }
 
     // Scan ALL entry filenames up to MAX_ZIP_ENTRIES (10,000) for Zip-Slip and `[Content_Types].xml`
@@ -1919,7 +2164,8 @@ fn inspect_opened_zip_and_ooxml<R: Read + Seek>(
         return;
     }
 
-    // OOXML Deep Inspection (ALSO checks every entry for disguised executables, .lnk, scripts, BiDi, double-ext)
+    // OOXML Deep Inspection (ALSO checks every entry for disguised executables, .lnk, scripts, BiDi, double-ext,
+    // plus embedded RTF / OLE2 / nested ZIP in non-XML parts and aFChunk / package / olePackage metadata)
     let mut triggers: Vec<String> = Vec::new();
     let mut cumulative_read: u64 = 0;
     let mut inner_execs: Vec<String> = Vec::new();
@@ -1927,11 +2173,11 @@ fn inspect_opened_zip_and_ooxml<R: Read + Seek>(
     let mut header_reads_done = 0usize;
 
     for idx in 0..archive.len() {
-        let (raw_name, is_dir_entry) = match archive.by_index_raw(idx) {
+        let (raw_name, is_dir_entry, declared_size) = match archive.by_index_raw(idx) {
             Ok(raw) => {
                 let name = raw.name().to_string();
                 let is_dir = name.ends_with('/') || name.ends_with('\\');
-                (name, is_dir)
+                (name, is_dir, raw.size())
             }
             Err(_) => continue,
         };
@@ -1987,10 +2233,12 @@ fn inspect_opened_zip_and_ooxml<R: Read + Seek>(
             continue;
         }
 
+        let is_afchunk_pkg = is_afchunk_or_package_part(&entry_lower);
         let is_known_strip_part = is_macro_part(&entry_lower)
             || is_activex_part(&entry_lower)
             || is_embedding_part(&entry_lower)
-            || is_external_link_part(&entry_lower);
+            || is_external_link_part(&entry_lower)
+            || is_afchunk_pkg;
 
         if is_macro_part(&entry_lower) {
             triggers.push(format!("Macro/XLM4 ({})", entry_name));
@@ -2003,6 +2251,9 @@ fn inspect_opened_zip_and_ooxml<R: Read + Seek>(
         }
         if is_external_link_part(&entry_lower) {
             triggers.push(format!("ExternalLink ({})", entry_name));
+        }
+        if is_afchunk_pkg {
+            triggers.push(format!("EmbeddedPackage/AFChunk ({})", entry_name));
         }
 
         let mut entry = match archive.by_index(idx) {
@@ -2079,40 +2330,159 @@ fn inspect_opened_zip_and_ooxml<R: Read + Seek>(
                     triggers.push(format!("DDE/cmd| ({})", entry_name));
                 }
             }
-        } else if header_reads_done < MAX_ZIP_INNER_INSPECT_ENTRIES {
-            header_reads_done += 1;
-            let mut header = Vec::new();
-            if (&mut entry)
-                .take(MAX_ZIP_INNER_HEADER_READ_BYTES)
-                .read_to_end(&mut header)
-                .is_ok()
-            {
-                if let Some(magic) = detect_executable_magic(&header) {
-                    if inner_execs.len() < 8 {
-                        inner_execs.push(format!("{} [magic {}]", entry_name, magic));
-                    }
+        } else {
+            let is_special_non_xml = is_known_strip_part
+                || entry_lower.ends_with(".rtf")
+                || entry_lower.ends_with(".zip")
+                || entry_lower.ends_with(".bin")
+                || entry_lower.ends_with(".dat")
+                || is_ooxml_extension(Path::new(&inner_norm));
+
+            if header_reads_done < MAX_ZIP_INNER_INSPECT_ENTRIES || is_special_non_xml {
+                if !is_special_non_xml {
+                    header_reads_done += 1;
                 }
-                if is_lnk_magic(&header) && inner_scripts.len() < 8 {
-                    inner_scripts.push(format!("{} [LNK magic]", entry_name));
-                }
-                if is_shebang_script(&header) && inner_scripts.len() < 8 {
-                    inner_scripts.push(format!("{} [Shebang #!]", entry_name));
-                }
-                if let Some((_, magic_tag, _)) =
-                    inspect_shortcut_vector_bytes(&inner_norm, &header)
+                let mut header = Vec::new();
+                if (&mut entry)
+                    .take(MAX_ZIP_INNER_HEADER_READ_BYTES)
+                    .read_to_end(&mut header)
+                    .is_ok()
                 {
-                    if inner_scripts.len() < 8 {
-                        inner_scripts.push(format!("{} [{}]", entry_name, magic_tag));
+                    if let Some(magic) = detect_executable_magic(&header) {
+                        if inner_execs.len() < 8 {
+                            inner_execs.push(format!("{} [magic {}]", entry_name, magic));
+                        }
                     }
-                }
-                if detect_svg_active_scripts(&inner_norm, &header).is_some()
-                    && inner_scripts.len() < 8
-                {
-                    inner_scripts.push(format!("{} [SVG/Script]", entry_name));
-                }
-                if !is_known_strip_part {
-                    if let Some(vba) = detect_ole2_vba_macros(&header) {
-                        triggers.push(format!("OLE2 VBA {} ({})", vba, entry_name));
+                    if is_lnk_magic(&header) && inner_scripts.len() < 8 {
+                        inner_scripts.push(format!("{} [LNK magic]", entry_name));
+                    }
+                    if is_shebang_script(&header) && inner_scripts.len() < 8 {
+                        inner_scripts.push(format!("{} [Shebang #!]", entry_name));
+                    }
+                    if let Some((_, magic_tag, _)) =
+                        inspect_shortcut_vector_bytes(&inner_norm, &header)
+                    {
+                        if inner_scripts.len() < 8 {
+                            inner_scripts.push(format!("{} [{}]", entry_name, magic_tag));
+                        }
+                    }
+                    if detect_svg_active_scripts(&inner_norm, &header).is_some()
+                        && inner_scripts.len() < 8
+                    {
+                        inner_scripts.push(format!("{} [SVG/Script]", entry_name));
+                    }
+                    if is_rtf_magic(&header) && inner_scripts.len() < 8 {
+                        inner_scripts.push(format!("{} [RTF nhúng]", entry_name));
+                    }
+                    if !is_macro_part(&entry_lower) && header.starts_with(&OLE2_CFBF_MAGIC) {
+                        if inner_scripts.len() < 8 {
+                            inner_scripts.push(format!("{} [OLE2/Package nhúng]", entry_name));
+                        }
+                    } else if !is_known_strip_part {
+                        if let Some(vba) = detect_ole2_vba_macros(&header) {
+                            triggers.push(format!("OLE2 VBA {} ({})", vba, entry_name));
+                        }
+                    }
+
+                    let has_nested_pk =
+                        header.starts_with(b"PK\x03\x04") || header.starts_with(b"PK\x05\x06");
+                    let is_nested_zip_name = entry_lower.ends_with(".zip")
+                        || is_ooxml_extension(Path::new(&inner_norm));
+                    if has_nested_pk || is_nested_zip_name {
+                        if inner_scripts.len() < 8 {
+                            inner_scripts.push(format!("{} [ZIP/Package lồng bên trong]", entry_name));
+                        }
+                        if depth < MAX_NESTED_ZIP_DEPTH {
+                            let nested_bytes = if header.len() as u64
+                                == MAX_ZIP_INNER_HEADER_READ_BYTES
+                            {
+                                let budget = *nested_budget_remaining;
+                                if budget == 0 || declared_size > budget {
+                                    findings.push(ThreatFinding {
+                                        relative_path: norm_path.to_string(),
+                                        kind: ThreatKind::ZipBombOrEncrypted,
+                                        severity: ThreatSeverity::High,
+                                        detail_vi: format!(
+                                            "Gói nén '{}' bên trong tài liệu Office vượt trần kiểm tra 32 MiB.",
+                                            raw_name
+                                        ),
+                                        detected_magic: Some("ZIP/NestedLimit".to_string()),
+                                        quarantine_recommended: true,
+                                        disarmable_ooxml: false,
+                                    });
+                                    Vec::new()
+                                } else {
+                                    let mut full = header.clone();
+                                    let rem = budget.saturating_sub(header.len() as u64);
+                                    if (&mut entry).take(rem + 1).read_to_end(&mut full).is_ok() {
+                                        if full.len() as u64 > budget {
+                                            findings.push(ThreatFinding {
+                                                relative_path: norm_path.to_string(),
+                                                kind: ThreatKind::ZipBombOrEncrypted,
+                                                severity: ThreatSeverity::Critical,
+                                                detail_vi: format!(
+                                                    "Gói nén '{}' bên trong tài liệu Office vượt trần 32 MiB (Zip Bomb).",
+                                                    raw_name
+                                                ),
+                                                detected_magic: Some("ZIP/Bomb".to_string()),
+                                                quarantine_recommended: true,
+                                                disarmable_ooxml: false,
+                                            });
+                                            *nested_budget_remaining = 0;
+                                            Vec::new()
+                                        } else {
+                                            *nested_budget_remaining =
+                                                nested_budget_remaining.saturating_sub(full.len() as u64);
+                                            full
+                                        }
+                                    } else {
+                                        header.clone()
+                                    }
+                                }
+                            } else {
+                                *nested_budget_remaining =
+                                    nested_budget_remaining.saturating_sub(header.len() as u64);
+                                header.clone()
+                            };
+
+                            if !nested_bytes.is_empty() {
+                                let mut nested_findings = Vec::new();
+                                inspect_zip_and_ooxml_slice(
+                                    &inner_norm,
+                                    &nested_bytes,
+                                    true,
+                                    depth + 1,
+                                    nested_budget_remaining,
+                                    &mut nested_findings,
+                                );
+                                for mut nf in nested_findings {
+                                    if nf.kind == ThreatKind::ExecutableBinary {
+                                        if inner_execs.len() < 8 {
+                                            inner_execs.push(format!("{} [{}]", entry_name, nf.detail_vi));
+                                        }
+                                    } else if nf.kind == ThreatKind::ZipBombOrEncrypted {
+                                        nf.relative_path = norm_path.to_string();
+                                        nf.detail_vi = format!("[Lồng trong '{}'] {}", inner_norm, nf.detail_vi);
+                                        findings.push(nf);
+                                    } else if inner_scripts.len() < 8 {
+                                        inner_scripts.push(format!("{} [{}]", entry_name, nf.detail_vi));
+                                    }
+                                }
+                            }
+                        } else {
+                            findings.push(ThreatFinding {
+                                relative_path: norm_path.to_string(),
+                                kind: ThreatKind::ZipBombOrEncrypted,
+                                severity: ThreatSeverity::High,
+                                detail_vi: format!(
+                                    "Gói nén lồng ghép '{}' trong Office vượt quá độ sâu kiểm tra tối đa ({} tầng) — chặn theo nguyên tắc fail-closed.",
+                                    raw_name, MAX_NESTED_ZIP_DEPTH
+                                ),
+                                detected_magic: Some("ZIP/DepthLimit".to_string()),
+                                quarantine_recommended: true,
+                                disarmable_ooxml: false,
+                            });
+                        }
                     }
                 }
             }
@@ -2140,7 +2510,7 @@ fn inspect_opened_zip_and_ooxml<R: Read + Seek>(
             kind: ThreatKind::DangerousScript,
             severity: ThreatSeverity::High,
             detail_vi: format!(
-                "Phát hiện kịch bản/lối tắt/tên tệp giả mạo nguy hiểm bên trong tài liệu Office: {}.",
+                "Phát hiện kịch bản/lối tắt/gói nhúng nguy hiểm bên trong tài liệu Office: {}.",
                 inner_scripts.join("; ")
             ),
             detected_magic: Some("OOXML/Script".to_string()),
@@ -2172,7 +2542,7 @@ fn inspect_opened_zip_and_ooxml<R: Read + Seek>(
 ///   dangerous scripts, `.docm`/`.xlsm`/`.pptm`, BiDi, double-ext, and Zip-Slip.
 /// - Reads bounded header bytes (`8 KiB`) for up to `512` entries (catching PE `e_lfanew` stubs).
 /// - Inspects `.pdf`, `.svg`, OOXML, and nested `.zip` entries (up to `MAX_NESTED_ZIP_DEPTH = 2`
-///   and `32 MiB` total uncompressed cap) even across large entry lists.
+///   and `32 MiB` total uncompressed cap) even across large entry lists, failing closed above depth limit.
 fn inspect_non_ooxml_zip_entries<R: Read + Seek>(
     norm_path: &str,
     archive: &mut ZipArchive<R>,
@@ -2367,10 +2737,16 @@ fn inspect_non_ooxml_zip_entries<R: Read + Seek>(
 
                         if !read_more.is_empty() {
                             if is_pdf_name || is_pdf_magic(&read_more) {
-                                let (pdf_toks, pdf_enc) = scan_pdf_payload(&read_more);
+                                let (pdf_toks, pdf_enc, pdf_limits) = scan_pdf_payload(&read_more);
                                 if !pdf_toks.is_empty() {
                                     is_script_entry = true;
                                     reasons.push(format!("PDF Active ({})", pdf_toks.join("/")));
+                                } else if !pdf_limits.is_empty() {
+                                    is_script_entry = true;
+                                    reasons.push(format!(
+                                        "PDF StreamLimit ({})",
+                                        pdf_limits.join("; ")
+                                    ));
                                 } else if pdf_enc {
                                     is_script_entry = true;
                                     reasons.push("PDF/Encrypted".to_string());
@@ -2406,6 +2782,19 @@ fn inspect_non_ooxml_zip_entries<R: Read + Seek>(
                                         reasons.push(nf.detail_vi);
                                     }
                                 }
+                            } else if is_zip_name || is_ooxml_name || has_nested_pk {
+                                findings.push(ThreatFinding {
+                                    relative_path: norm_path.to_string(),
+                                    kind: ThreatKind::ZipBombOrEncrypted,
+                                    severity: ThreatSeverity::High,
+                                    detail_vi: format!(
+                                        "Tệp nén lồng ghép '{}' vượt quá độ sâu kiểm tra tối đa ({} tầng) — chặn theo nguyên tắc fail-closed.",
+                                        raw_name, MAX_NESTED_ZIP_DEPTH
+                                    ),
+                                    detected_magic: Some("ZIP/DepthLimit".to_string()),
+                                    quarantine_recommended: true,
+                                    disarmable_ooxml: false,
+                                });
                             }
                         }
                     }
@@ -2484,23 +2873,42 @@ fn is_external_link_part(entry_lower: &str) -> bool {
     entry_lower.starts_with("externallinks/") || entry_lower.contains("/externallinks/")
 }
 
+fn is_afchunk_or_package_part(entry_lower: &str) -> bool {
+    let base = entry_lower.rsplit('/').next().unwrap_or(entry_lower);
+    base.starts_with("afchunk")
+        || base.starts_with("altchunk")
+        || base.starts_with("olepackage")
+        || base.starts_with("oleobject")
+        || entry_lower.contains("/afchunk")
+        || entry_lower.contains("/altchunk")
+        || entry_lower.contains("/olepackage")
+        || entry_lower.starts_with("package/")
+        || entry_lower.contains("/package/")
+        || entry_lower.ends_with(".rtf")
+}
+
 fn should_strip_ooxml_part(entry_lower: &str) -> bool {
     is_macro_part(entry_lower)
         || is_activex_part(entry_lower)
         || is_embedding_part(entry_lower)
         || is_external_link_part(entry_lower)
+        || is_afchunk_or_package_part(entry_lower)
         || entry_lower.ends_with(".bin")
         || entry_lower.contains("vbaproject.bin.rels")
 }
 
 fn is_dangerous_ooxml_rel_type(rel_type: &str) -> bool {
     let lower = rel_type.trim().to_ascii_lowercase();
+    let last_seg = lower.rsplit('/').next().unwrap_or(lower.as_str());
     lower.contains("vbaproject")
         || lower.contains("vbadata")
         || lower.contains("xlmacrosheet")
         || lower.contains("xlintlmacrosheet")
         || lower.contains("macrosheet")
         || lower.contains("oleobject")
+        || lower.contains("olepackage")
+        || lower.contains("afchunk")
+        || last_seg == "package"
         || lower.ends_with("/control")
         || lower.contains("activex")
         || lower.contains("externallink")
@@ -2514,6 +2922,11 @@ fn is_dangerous_ooxml_content_type(ct: &str) -> bool {
         || lower.contains("macrosheet")
         || lower.contains("activex")
         || lower.contains("oleobject")
+        || lower.contains("olepackage")
+        || lower.contains("afchunk")
+        || lower == "application/rtf"
+        || lower == "text/rtf"
+        || lower == "application/vnd.openxmlformats-officedocument.custom-package"
         || lower.contains("externallink")
 }
 
@@ -2764,6 +3177,10 @@ pub fn disarm_ooxml_bytes(bytes: &[u8], original_ext: &str) -> Result<OoxmlDisar
         ZipSafetyCheck::Safe => {}
     }
 
+    if let Some(cloaking_err) = check_zip_cloaking(&mut archive, bytes) {
+        return Err(cloaking_err);
+    }
+
     let ext_clean = original_ext.trim().trim_start_matches('.').to_ascii_lowercase();
     let mut converted_macro_extension =
         MACRO_ENABLED_OOXML_EXTENSIONS.contains(&ext_clean.as_str());
@@ -2927,6 +3344,7 @@ pub fn disarm_ooxml_bytes(bytes: &[u8], original_ext: &str) -> Result<OoxmlDisar
                 if !is_activex_part(&entry_lower)
                     && !is_embedding_part(&entry_lower)
                     && !is_external_link_part(&entry_lower)
+                    && !is_afchunk_or_package_part(&entry_lower)
                     && !entry_lower.starts_with("xl/macrosheets/")
                     && !entry_lower.contains("/macrosheets/")
                 {
@@ -2956,7 +3374,7 @@ pub fn disarm_ooxml_bytes(bytes: &[u8], original_ext: &str) -> Result<OoxmlDisar
                 );
             }
 
-            // Reject disguised PE/ELF/Mach-O, LNK, shebang, or SVG script payloads inside surviving OOXML entries
+            // Reject disguised PE/ELF/Mach-O, LNK, shebang, SVG script, RTF, OLE2, or nested ZIP payloads inside surviving OOXML entries
             if let Some(magic) = detect_executable_magic(&content[..content.len().min(8192)]) {
                 return Err(format!(
                     "Phát hiện tệp thực thi {} ngụy trang bên trong '{}' — từ chối tệp Office.",
@@ -2974,6 +3392,16 @@ pub fn disarm_ooxml_bytes(bytes: &[u8], original_ext: &str) -> Result<OoxmlDisar
             {
                 return Err(format!(
                     "Phát hiện kịch bản/vector chiếm quyền ẩn bên trong '{}' — từ chối tệp Office.",
+                    norm_entry
+                ));
+            }
+            if is_rtf_magic(&content)
+                || content.starts_with(&OLE2_CFBF_MAGIC)
+                || content.starts_with(b"PK\x03\x04")
+                || content.starts_with(b"PK\x05\x06")
+            {
+                return Err(format!(
+                    "Phát hiện gói nhúng RTF/OLE2/ZIP ẩn bên trong '{}' — từ chối tệp Office.",
                     norm_entry
                 ));
             }
@@ -2996,9 +3424,23 @@ pub fn disarm_ooxml_bytes(bytes: &[u8], original_ext: &str) -> Result<OoxmlDisar
             } else if entry_lower.ends_with(".xml") {
                 let xml = decode_xml_text(&content)
                     .unwrap_or_else(|| String::from_utf8_lossy(&content).into_owned());
-                if contains_dde_payload(&xml) {
+                let mut modified_xml = xml.clone();
+                let mut modified = false;
+                if modified_xml.to_ascii_lowercase().contains("altchunk") {
+                    let stripped_alt = filter_xml_elements(&modified_xml, "altChunk", |_| false);
+                    if stripped_alt != modified_xml {
+                        modified_xml = stripped_alt;
+                        modified = true;
+                        removed_parts.push(format!("altchunk:{}", norm_entry));
+                    }
+                }
+                if contains_dde_payload(&modified_xml) {
                     removed_parts.push(format!("dde:{}", norm_entry));
-                    normalize_xml_encoding_header_utf8(&neutralize_dde_xml(&xml)).into_bytes()
+                    modified_xml = neutralize_dde_xml(&modified_xml);
+                    modified = true;
+                }
+                if modified {
+                    normalize_xml_encoding_header_utf8(&modified_xml).into_bytes()
                 } else {
                     content
                 }
@@ -3060,6 +3502,8 @@ fn sanitize_rels_xml(xml: &str, removed_parts_lower: &HashSet<String>) -> (Strin
             || lower.contains("macrosheets/")
             || lower.contains("externallinks/")
             || lower.contains("oleobject")
+            || lower.contains("olepackage")
+            || lower.contains("afchunk")
             || lower.contains(".bin\"")
             || lower.contains(".bin'")
         {
@@ -3082,14 +3526,14 @@ fn sanitize_rels_xml(xml: &str, removed_parts_lower: &HashSet<String>) -> (Strin
 }
 
 /// Clean `[Content_Types].xml`: rewrite macro-enabled Content-Types and remove Override/Default
-/// declarations pointing to stripped macro/XLM4/ActiveX/OLE/ExternalLink/bin parts.
+/// declarations pointing to stripped macro/XLM4/ActiveX/OLE/ExternalLink/aFChunk/package/bin parts.
 fn sanitize_content_types_xml(
     xml: &str,
     removed_parts_lower: &HashSet<String>,
 ) -> (String, bool) {
     let mut rewrote_macro = false;
 
-    // Strip <Override .../> pointing to removed parts or macro/activeX/OLE/macrosheet/externalLink content types
+    // Strip <Override .../> pointing to removed parts or macro/activeX/OLE/macrosheet/externalLink/aFChunk/package content types
     let step1 = filter_xml_elements(xml, "Override", |elem| {
         if let Some(ct) = extract_xml_attr(elem, "ContentType") {
             if is_dangerous_ooxml_content_type(&ct) {
@@ -3109,10 +3553,15 @@ fn sanitize_content_types_xml(
         true
     });
 
-    // Strip <Default Extension="bin" .../>
+    // Strip <Default Extension="bin" .../> / "rtf" / dangerous content types
     let step2 = filter_xml_elements(&step1, "Default", |elem| {
         if let Some(ext) = extract_xml_attr(elem, "Extension") {
-            if ext.eq_ignore_ascii_case("bin") {
+            if ext.eq_ignore_ascii_case("bin") || ext.eq_ignore_ascii_case("rtf") {
+                return false;
+            }
+        }
+        if let Some(ct) = extract_xml_attr(elem, "ContentType") {
+            if is_dangerous_ooxml_content_type(&ct) {
                 return false;
             }
         }

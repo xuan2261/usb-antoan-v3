@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   USB An Toan v3.3 — WiX Toolset v4 (x64) MSI Installer Manifest
-  Target OS: Windows 10 LTSC (1809 / Build 17763+) & Windows 11 x64
+  Target OS: Windows 10 LTSC (1809 / Build 17763+), Windows 11, & Windows Server 2019-2025 x64
   Install Dir: %ProgramFiles%\USBAnToan\ (64-bit Program Files — admin-protected)
 
   Key Security & Deployment Guarantees:
@@ -9,7 +9,7 @@
     - Installs directly via Windows Installer Service (no %TEMP% EXE extraction that triggers AppLocker/WDAC).
     - ZERO file extension or ProgID Registry pollution (zero .myp or custom file associations).
     - Authenticity is enforced strictly by Internal PKI Authenticode signing (zero installer passwords).
-    - Clean MajorUpgrade for the v3.x lifecycle (preserving INSTALLDESKTOPSHORTCUT via RegistrySearch).
+    - Clean MajorUpgrade for the v3.x lifecycle (preserving INSTALLDESKTOPSHORTCUT and ENABLEAUTOSTART via RegistrySearch).
 
   Build Command (Offline Windows Build Station with WiX Toolset v4):
     wix build -arch x64 ^
@@ -22,15 +22,17 @@
       msiexec /i USBAnToan_v3.msi /qn /l*v %TEMP%\USBAnToan_v3_install.log
     Install + create Desktop shortcut:
       msiexec /i USBAnToan_v3.msi INSTALLDESKTOPSHORTCUT=1 /qn
+    Install + enable machine-wide Auto-Guard startup (AppLocker/WDAC-compatible %ProgramFiles%\USBAnToan\USBAnToan_v3.exe tray watcher):
+      msiexec /i USBAnToan_v3.msi ENABLEAUTOSTART=1 /qn
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
 
   <?ifndef ProductVersion ?>
-    <?define ProductVersion = "3.3.4.0" ?>
+    <?define ProductVersion = "3.3.5.0" ?>
   <?endif?>
 
   <?ifndef DisplayVersion ?>
-    <?define DisplayVersion = "3.3.4" ?>
+    <?define DisplayVersion = "3.3.5" ?>
   <?endif?>
 
   <?ifndef BinDir ?>
@@ -55,10 +57,30 @@
       Description="USB An Toan v$(var.DisplayVersion) — Cong cu bao ve USB sieu don gian 1 cham da he dieu hanh (UI 3 nut, Auto-Guard, Deep Shield), cung hoa NTFS ACL va giam dinh toan ven (x64)"
       Keywords="USB An Toan;USBAnToan;Personal Shield;Auto-Guard;NTFS ACL;Security;Installer" />
 
-    <!-- Enforce Windows 10 1809 LTSC (Build 17763) / Windows 11 64-bit minimum -->
+    <!-- Read real OS major version & build from 64-bit Registry (msiexec shims WindowsBuild=9600 on Win10/11/Server 2025) -->
+    <Property Id="WIN_MAJOR_VER" Secure="yes">
+      <RegistrySearch
+        Id="SearchWinMajorVer"
+        Root="HKLM"
+        Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        Name="CurrentMajorVersionNumber"
+        Type="raw"
+        Bitness="always64" />
+    </Property>
+    <Property Id="WIN_BUILD_NUM" Secure="yes">
+      <RegistrySearch
+        Id="SearchWinBuildNum"
+        Root="HKLM"
+        Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        Name="CurrentBuildNumber"
+        Type="raw"
+        Bitness="always64" />
+    </Property>
+
+    <!-- Enforce Windows 10 1809 LTSC (Build 17763) / Windows 11 / Server 2019-2025 64-bit minimum -->
     <Launch
-      Condition="Installed OR (VersionNT64 &gt;= 603 AND WindowsBuild &gt;= 17763)"
-      Message="USB An Toan v3.3 yeu cau Windows 10 (1809/LTSC) hoac Windows 11 64-bit tro len." />
+      Condition="Installed OR (VersionNT64 AND ((WIN_MAJOR_VER = &quot;#10&quot; AND WIN_BUILD_NUM &gt;= 17763) OR WIN_MAJOR_VER &gt;= &quot;#11&quot;))"
+      Message="USB An Toan v3.3 yeu cau Windows 10 (1809/LTSC), Windows 11, hoac Windows Server 2019-2025 64-bit tro len." />
 
     <!-- Clean MajorUpgrade: Replaces older v3.x installations cleanly and prevents silent downgrade -->
     <MajorUpgrade
@@ -91,6 +113,23 @@
       Value="1"
       After="AppSearch"
       Condition="NOT INSTALLDESKTOPSHORTCUT AND (PREV_DESKTOP_SHORTCUT = &quot;#1&quot; OR PREV_DESKTOP_SHORTCUT = &quot;1&quot;)" />
+
+    <!-- Opt-in machine-wide Auto-Guard startup (ENABLEAUTOSTART=1; unset/0 by default) -->
+    <Property Id="ENABLEAUTOSTART" Secure="yes" />
+    <Property Id="PREV_ENABLE_AUTOSTART" Secure="yes">
+      <RegistrySearch
+        Id="SearchPrevEnableAutostart"
+        Root="HKLM"
+        Key="SOFTWARE\USBAnToan"
+        Name="AutoStartInstalled"
+        Type="raw"
+        Bitness="always64" />
+    </Property>
+    <SetProperty
+      Id="ENABLEAUTOSTART"
+      Value="1"
+      After="AppSearch"
+      Condition="NOT ENABLEAUTOSTART AND (PREV_ENABLE_AUTOSTART = &quot;#1&quot; OR PREV_ENABLE_AUTOSTART = &quot;1&quot;)" />
 
     <!-- =================================================================== -->
     <!-- Directory Layout (Strict 64-bit ProgramFiles64Folder)               -->
@@ -155,6 +194,27 @@
         <RegistryKey Root="HKLM" Key="SOFTWARE\USBAnToan">
           <RegistryValue Name="Version" Type="string" Value="$(var.DisplayVersion)" KeyPath="yes" />
           <RegistryValue Name="InstallPath" Type="string" Value="[INSTALLFOLDER]" />
+        </RegistryKey>
+      </Component>
+
+      <!-- Opt-in machine-wide Auto-Guard startup (ENABLEAUTOSTART=1) using zero-console GUI watch-bg -->
+      <Component
+        Id="AutoStartRunComponent"
+        Guid="A4B8E2C1-5F34-4D9A-9C12-8B7E6F4D3A01"
+        Bitness="always64"
+        Condition="ENABLEAUTOSTART = &quot;1&quot; OR ENABLEAUTOSTART = &quot;#1&quot;">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run">
+          <RegistryValue
+            Name="USBAnToanAutoGuard"
+            Type="string"
+            Value="&quot;[#File_USBAnToanGuiExe]&quot; --watch-bg"
+            KeyPath="yes" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\USBAnToan">
+          <RegistryValue
+            Name="AutoStartInstalled"
+            Type="integer"
+            Value="1" />
         </RegistryKey>
       </Component>
     </ComponentGroup>

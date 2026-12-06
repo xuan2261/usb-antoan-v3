@@ -5,11 +5,11 @@
 //! Security boundary (`ak-security` / `CONTRACT_V331.md`):
 //! - Strictly bound to `127.0.0.1:<port>` (never `0.0.0.0`).
 //! - Single-use 256-bit `OsRng` bootstrap nonce (`/?boot=<nonce>`, 30s TTL) -> `303 See Other` `/`
-//!   setting `HttpOnly; SameSite=Strict; Path=/` session cookie (`usbat_session`), paired with a
+//!   setting `HttpOnly; SameSite=Strict; Path=/` session cookie (`usbat_session_<port>`), paired with a
 //!   distinct 256-bit `OsRng` CSRF token (`X-USBAT-Token`) and per-response 128-bit `OsRng` CSP nonce.
 //! - Browser launched via `0600` temp HTML redirect (`file://...`) so secrets never leak in OS `argv` / `ps`.
 //! - Strict `Host` allowlist (`127.0.0.1:<port>` / `localhost:<port>`) on EVERY request (blocks DNS rebinding).
-//! - Strict `Origin`, `Sec-Fetch-Site`, `usbat_session` cookie, and `X-USBAT-Token` checks on all `/api/*`.
+//! - Strict `Origin`, `Sec-Fetch-Site`, `usbat_session_<port>` cookie, and `X-USBAT-Token` checks on all `/api/*`.
 //! - Canonical filesystem scope enforcement: mutating USB endpoints require mounted removable USBs
 //!   (or `allow_non_usb: true` passing strict OS-root + sensitive-user-dir blocklist).
 //! - Total 10s request deadline across header + body reads (`408 Request Timeout`), `16 KiB` header cap (`431`),
@@ -52,6 +52,8 @@ const TOTAL_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 const BOOT_NONCE_TTL: Duration = Duration::from_secs(30);
 const DEFAULT_IDLE_SHUTDOWN_SECS: u64 = 45;
 const DEFAULT_STARTUP_GRACE_SECS: u64 = 60;
+const SHUTDOWN_JOB_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_CONN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 
 const DEFAULT_API_CSP_HEADER: &str =
@@ -581,6 +583,17 @@ fn open_browser_uri(target_uri: &str) {
     }
 }
 
+fn drain_active_work(ctx: &ServerContext, max_job_wait: Duration, max_conn_wait: Duration) {
+    let job_deadline = Instant::now() + max_job_wait;
+    while ctx.active_jobs.load(Ordering::SeqCst) > 0 && Instant::now() < job_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let conn_deadline = Instant::now() + max_conn_wait;
+    while ctx.active_conns.load(Ordering::SeqCst) > 0 && Instant::now() < conn_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn serve_loop(listener: TcpListener, ctx: Arc<ServerContext>) {
     let _ = listener.set_nonblocking(true);
 
@@ -592,6 +605,9 @@ fn serve_loop(listener: TcpListener, ctx: Arc<ServerContext>) {
         match listener.accept() {
             Ok((mut stream, _)) => {
                 if ctx.shutdown.load(Ordering::SeqCst) {
+                    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+                    HttpResponse::error(503, "Service Unavailable", "Máy chủ đang tắt.")
+                        .write_to(&mut stream);
                     break;
                 }
                 // Accepted sockets on BSD/macOS inherit O_NONBLOCK from nonblocking listener.
@@ -645,6 +661,8 @@ fn serve_loop(listener: TcpListener, ctx: Arc<ServerContext>) {
             }
         }
     }
+
+    drain_active_work(&ctx, SHUTDOWN_JOB_DRAIN_TIMEOUT, SHUTDOWN_CONN_DRAIN_TIMEOUT);
 }
 
 fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) {
@@ -840,6 +858,10 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+fn session_cookie_name(port: u16) -> String {
+    format!("usbat_session_{port}")
+}
+
 fn dispatch_request(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     // 1. Strict Host header allowlist on EVERY request (blocks DNS rebinding).
     let host_vals = req.header_values("host");
@@ -856,9 +878,11 @@ fn dispatch_request(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         return HttpResponse::no_content();
     }
 
+    let cookie_name = session_cookie_name(ctx.port);
+
     // 3. Dashboard root (`GET /` or `GET /index.html`):
     //    - `/?boot=<nonce>`: consumes single-use bootstrap nonce -> 303 `/` setting HttpOnly cookie
-    //    - `/`: verifies `usbat_session` cookie -> serves HTML with CSRF token + per-response CSP nonce
+    //    - `/`: verifies `usbat_session_<port>` cookie -> serves HTML with CSRF token + per-response CSP nonce
     if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
         if let Some(boot_param) = extract_query_param(&req.query, "boot") {
             let consumed = consume_bootstrap_nonce(ctx, &boot_param);
@@ -872,13 +896,13 @@ fn dispatch_request(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             ctx.cleanup_redirect_file();
             ctx.touch_activity();
             let cookie = format!(
-                "usbat_session={}; HttpOnly; SameSite=Strict; Path=/",
+                "{cookie_name}={}; HttpOnly; SameSite=Strict; Path=/",
                 ctx.session_cookie
             );
             return HttpResponse::see_other("/").with_header("Set-Cookie", cookie);
         }
 
-        let cookie_ok = extract_cookie(&req.headers, "usbat_session")
+        let cookie_ok = extract_cookie(&req.headers, &cookie_name)
             .as_deref()
             .is_some_and(|c| constant_time_eq(c.as_bytes(), ctx.session_cookie.as_bytes()));
 
@@ -919,14 +943,14 @@ fn dispatch_request(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             }
         }
 
-        let cookie_ok = extract_cookie(&req.headers, "usbat_session")
+        let cookie_ok = extract_cookie(&req.headers, &cookie_name)
             .as_deref()
             .is_some_and(|c| constant_time_eq(c.as_bytes(), ctx.session_cookie.as_bytes()));
         if !cookie_ok {
             return HttpResponse::error(
                 403,
                 "Forbidden",
-                "Thiếu hoặc sai cookie phiên usbat_session.",
+                &format!("Thiếu hoặc sai cookie phiên {cookie_name}."),
             );
         }
 
@@ -2283,7 +2307,8 @@ pub fn run_smoke_test_report() -> SmokeTestReport {
             Ok(r) => {
                 let location_ok = r.header("location") == Some("/");
                 let set_cookie = r.header("set-cookie").unwrap_or("");
-                let attrs_ok = set_cookie.contains("usbat_session=")
+                let expected_cookie_prefix = format!("{}=", session_cookie_name(port));
+                let attrs_ok = set_cookie.contains(&expected_cookie_prefix)
                     && set_cookie.contains("HttpOnly")
                     && set_cookie.contains("SameSite=Strict")
                     && set_cookie.contains("Path=/");
@@ -3081,6 +3106,163 @@ mod tests {
         // Should automatically shut down cleanly after ~1s idle without calling /api/shutdown.
         handle.join().expect("serve_loop exited cleanly on idle");
         assert!(ctx.shutdown.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn session_cookie_is_scoped_by_port_and_isolates_concurrent_servers() {
+        assert_eq!(session_cookie_name(45101), "usbat_session_45101");
+        assert_eq!(session_cookie_name(45102), "usbat_session_45102");
+        assert_ne!(session_cookie_name(45101), session_cookie_name(45102));
+
+        let boot1 = generate_session_token();
+        let boot2 = generate_session_token();
+        let ctx1 = ServerContext::new(45101, boot1.clone(), None, ServerConfig::default());
+        let ctx2 = ServerContext::new(45102, boot2.clone(), None, ServerConfig::default());
+
+        let r1 = dispatch_request(
+            &HttpRequest {
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                query: format!("boot={boot1}"),
+                headers: vec![("Host".to_string(), "127.0.0.1:45101".to_string())],
+                body: Vec::new(),
+            },
+            &ctx1,
+        );
+        assert_eq!(r1.status_code, 303);
+        let sc1 = r1
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(sc1.starts_with("usbat_session_45101="));
+
+        let r2 = dispatch_request(
+            &HttpRequest {
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                query: format!("boot={boot2}"),
+                headers: vec![("Host".to_string(), "127.0.0.1:45102".to_string())],
+                body: Vec::new(),
+            },
+            &ctx2,
+        );
+        assert_eq!(r2.status_code, 303);
+        let sc2 = r2
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(sc2.starts_with("usbat_session_45102="));
+
+        // Combined browser Cookie header keeps both concurrent sessions isolated and valid.
+        let combined_cookie = format!(
+            "usbat_session_45101={}; usbat_session_45102={}",
+            ctx1.session_cookie, ctx2.session_cookie
+        );
+        let ok1 = dispatch_request(
+            &HttpRequest {
+                method: "GET".to_string(),
+                path: "/api/health".to_string(),
+                query: String::new(),
+                headers: vec![
+                    ("Host".to_string(), "127.0.0.1:45101".to_string()),
+                    ("Cookie".to_string(), combined_cookie.clone()),
+                    ("X-USBAT-Token".to_string(), ctx1.csrf_token.clone()),
+                ],
+                body: Vec::new(),
+            },
+            &ctx1,
+        );
+        assert_eq!(ok1.status_code, 200);
+
+        let ok2 = dispatch_request(
+            &HttpRequest {
+                method: "GET".to_string(),
+                path: "/api/health".to_string(),
+                query: String::new(),
+                headers: vec![
+                    ("Host".to_string(), "127.0.0.1:45102".to_string()),
+                    ("Cookie".to_string(), combined_cookie),
+                    ("X-USBAT-Token".to_string(), ctx2.csrf_token.clone()),
+                ],
+                body: Vec::new(),
+            },
+            &ctx2,
+        );
+        assert_eq!(ok2.status_code, 200);
+
+        // Legacy static cookie name or mismatched port cookie must be rejected with 403.
+        let legacy_bad = dispatch_request(
+            &HttpRequest {
+                method: "GET".to_string(),
+                path: "/api/health".to_string(),
+                query: String::new(),
+                headers: vec![
+                    ("Host".to_string(), "127.0.0.1:45101".to_string()),
+                    ("Cookie".to_string(), format!("usbat_session={}", ctx1.session_cookie)),
+                    ("X-USBAT-Token".to_string(), ctx1.csrf_token.clone()),
+                ],
+                body: Vec::new(),
+            },
+            &ctx1,
+        );
+        assert_eq!(legacy_bad.status_code, 403);
+    }
+
+    #[test]
+    fn graceful_shutdown_drains_active_jobs_before_exit() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let ctx = Arc::new(ServerContext::new(
+            port,
+            generate_session_token(),
+            None,
+            ServerConfig::default(),
+        ));
+
+        let job_finished = Arc::new(AtomicBool::new(false));
+        let entered_barrier = Arc::new(std::sync::Barrier::new(2));
+        let job_ctx = Arc::clone(&ctx);
+        let job_done = Arc::clone(&job_finished);
+        let worker_barrier = Arc::clone(&entered_barrier);
+
+        let server_ctx = Arc::clone(&ctx);
+        let server_handle = thread::spawn(move || {
+            serve_loop(listener, server_ctx);
+        });
+
+        let worker_handle = thread::spawn(move || {
+            let _held = ActiveJobGuard::enter(&job_ctx);
+            worker_barrier.wait();
+            thread::sleep(Duration::from_millis(160));
+            job_done.store(true, Ordering::SeqCst);
+            drop(_held);
+        });
+
+        // Wait until worker holds ActiveJobGuard, then trigger shutdown.
+        entered_barrier.wait();
+        ctx.shutdown.store(true, Ordering::SeqCst);
+        server_handle.join().expect("serve_loop exits cleanly after draining job");
+        assert!(
+            job_finished.load(Ordering::SeqCst),
+            "serve_loop must wait for active_jobs to complete before returning"
+        );
+        worker_handle.join().expect("worker joined");
+
+        // Verify drain_active_work remains bounded if a job never completes.
+        let stuck_ctx = ServerContext::new(
+            0,
+            generate_session_token(),
+            None,
+            ServerConfig::default(),
+        );
+        stuck_ctx.active_jobs.store(1, Ordering::SeqCst);
+        let started = Instant::now();
+        drain_active_work(&stuck_ctx, Duration::from_millis(60), Duration::from_millis(20));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

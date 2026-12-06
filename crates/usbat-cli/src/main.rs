@@ -5,8 +5,8 @@ mod webui_html;
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -30,7 +30,7 @@ use usbat_core::vault::{
     CdrMode, CleanReport, HardwareRoTestReport, QuarantinedItem, RestoreReport, SafeCopyOptions,
     SafeCopyReport, ScanReport, ScanVerdict, SealReport,
 };
-use usbat_core::{PUBLISHER, TOOL_VERSION};
+use usbat_core::{Zeroizing, PUBLISHER, TOOL_VERSION};
 
 // Standardized process exit codes for automation & SIEM/PowerShell scripts.
 pub(crate) const EXIT_OK: u8 = 0;
@@ -615,10 +615,12 @@ fn parse_drive_letter(raw: &str) -> Result<char, String> {
     }
 }
 
-fn validate_and_normalize_hex_key(raw: &str, label: &str) -> Result<String, String> {
-    let cleaned: String = raw.trim().to_ascii_lowercase();
-    let decoded = hex::decode(&cleaned)
-        .map_err(|e| format!("{label} không phải chuỗi hex hợp lệ: {e}"))?;
+fn validate_and_normalize_hex_key(raw: &str, label: &str) -> Result<Zeroizing<String>, String> {
+    let cleaned = Zeroizing::new(raw.trim().to_ascii_lowercase());
+    let decoded = Zeroizing::new(
+        hex::decode(cleaned.as_str())
+            .map_err(|e| format!("{label} không phải chuỗi hex hợp lệ: {e}"))?,
+    );
     if decoded.len() != 32 {
         return Err(format!(
             "{label} phải có đúng 32 byte (64 ký tự hex), nhận được {} byte.",
@@ -628,10 +630,54 @@ fn validate_and_normalize_hex_key(raw: &str, label: &str) -> Result<String, Stri
     Ok(cleaned)
 }
 
-fn read_hex_key_file(path: &Path, label: &str) -> Result<String, String> {
-    let content = fs::read_to_string(path)
+fn read_hex_key_file(path: &Path, label: &str) -> Result<Zeroizing<String>, String> {
+    let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("Không thể đọc tệp {label} '{}': {e}", path.display()))?;
-    validate_and_normalize_hex_key(&content, label)
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Từ chối đọc tệp {label} '{}': đường dẫn là liên kết tượng trưng (symlink).",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "Đường dẫn tệp {label} '{}' không phải tệp hợp lệ.",
+            path.display()
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(usbat_core::audit::unix_o_nofollow_flag());
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("Không thể đọc tệp {label} '{}': {e}", path.display()))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("Không thể kiểm tra tệp {label} '{}': {e}", path.display()))?;
+    if !fd_meta.is_file() {
+        return Err(format!(
+            "Đường dẫn tệp {label} '{}' không phải tệp hợp lệ.",
+            path.display()
+        ));
+    }
+
+    const MAX_KEY_FILE_BYTES: u64 = 4096;
+    let mut raw = Zeroizing::new(String::new());
+    file.take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("Không thể đọc tệp {label} '{}': {e}", path.display()))?;
+    if raw.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err(format!(
+            "Tệp {label} '{}' vượt quá kích thước cho phép ({MAX_KEY_FILE_BYTES} byte).",
+            path.display()
+        ));
+    }
+    validate_and_normalize_hex_key(&raw, label)
 }
 
 fn default_operator_id() -> String {
@@ -889,7 +935,7 @@ fn run_inspect(args: InspectArgs) -> u8 {
 fn run_provision(args: ProvisionArgs) -> u8 {
     let signing_key_hex = match &args.signing_key_file {
         Some(path) => match read_hex_key_file(path, "Khóa ký số Ed25519") {
-            Ok(hex_key) => Some(hex_key),
+            Ok(hex_key) => Some((*hex_key).clone()),
             Err(err) => {
                 emit_simple_error(args.json, &err);
                 return EXIT_POLICY_OR_PREFLIGHT;
@@ -1097,7 +1143,7 @@ fn print_core_error(err: &CoreError, json: bool) {
 fn run_verify(args: VerifyArgs) -> u8 {
     let verifying_key = if let Some(hex_str) = &args.verifying_key_hex {
         match validate_and_normalize_hex_key(hex_str, "Khóa công khai Ed25519") {
-            Ok(v) => Some(v),
+            Ok(v) => Some((*v).clone()),
             Err(err) => {
                 emit_simple_error(args.json, &err);
                 return EXIT_POLICY_OR_PREFLIGHT;
@@ -1105,7 +1151,7 @@ fn run_verify(args: VerifyArgs) -> u8 {
         }
     } else if let Some(path) = &args.verifying_key_file {
         match read_hex_key_file(path, "Khóa công khai Ed25519") {
-            Ok(v) => Some(v),
+            Ok(v) => Some((*v).clone()),
             Err(err) => {
                 emit_simple_error(args.json, &err);
                 return EXIT_POLICY_OR_PREFLIGHT;
@@ -1166,6 +1212,101 @@ fn print_verify_human_body(report: &VerifyReport) {
     println!("  Tóm tắt        : {}", report.summary_vi);
 }
 
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+fn normalize_key_output_path(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_relative() {
+        env::current_dir()
+            .map_err(|e| format!("Không thể xác định thư mục làm việc hiện tại: {e}"))?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut cur = PathBuf::new();
+    let mut missing_started = false;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !missing_started {
+                    let next = cur.join("..");
+                    if next.exists() {
+                        cur = fs::canonicalize(&next).map_err(|e| {
+                            format!("Không thể chuẩn hóa đường dẫn '{}': {e}", path.display())
+                        })?;
+                    } else {
+                        cur.pop();
+                    }
+                } else {
+                    cur.pop();
+                    if cur.exists() {
+                        cur = fs::canonicalize(&cur).map_err(|e| {
+                            format!("Không thể chuẩn hóa đường dẫn '{}': {e}", path.display())
+                        })?;
+                        missing_started = false;
+                    }
+                }
+            }
+            Component::Normal(seg) => {
+                let next = cur.join(seg);
+                if !missing_started && next.exists() {
+                    cur = fs::canonicalize(&next).map_err(|e| {
+                        format!("Không thể chuẩn hóa đường dẫn '{}': {e}", next.display())
+                    })?;
+                } else {
+                    missing_started = true;
+                    cur = next;
+                }
+            }
+        }
+    }
+    if !missing_started && cur.exists() {
+        cur = fs::canonicalize(&cur)
+            .map_err(|e| format!("Không thể chuẩn hóa đường dẫn '{}': {e}", path.display()))?;
+    }
+    Ok(strip_windows_verbatim_prefix(&cur))
+}
+
+fn key_paths_refer_to_same_file(priv_path: &Path, pub_path: &Path) -> Result<bool, String> {
+    let norm_priv = normalize_key_output_path(priv_path)?;
+    let norm_pub = normalize_key_output_path(pub_path)?;
+
+    if norm_priv == norm_pub {
+        return Ok(true);
+    }
+    if cfg!(any(windows, target_os = "macos"))
+        && norm_priv
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&norm_pub.to_string_lossy())
+    {
+        return Ok(true);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(m1), Ok(m2)) = (fs::symlink_metadata(priv_path), fs::symlink_metadata(pub_path)) {
+            if m1.dev() == m2.dev() && m1.ino() == m2.ino() {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
 fn run_keygen(args: KeygenArgs) -> u8 {
     if let Err(err) = reject_key_symlink_or_parent(&args.out_private) {
         emit_simple_error(
@@ -1180,6 +1321,25 @@ fn run_keygen(args: KeygenArgs) -> u8 {
             &format!("Không thể ghi tệp khóa công khai: {err}"),
         );
         return EXIT_ERROR;
+    }
+
+    match key_paths_refer_to_same_file(&args.out_private, &args.out_public) {
+        Ok(true) => {
+            emit_simple_error(
+                args.json,
+                &format!(
+                    "Đường dẫn --out-private ('{}') và --out-public ('{}') không được trỏ tới cùng một tệp.",
+                    args.out_private.display(),
+                    args.out_public.display()
+                ),
+            );
+            return EXIT_ERROR;
+        }
+        Ok(false) => {}
+        Err(err) => {
+            emit_simple_error(args.json, &err);
+            return EXIT_ERROR;
+        }
     }
 
     if !args.force {
@@ -1206,8 +1366,9 @@ fn run_keygen(args: KeygenArgs) -> u8 {
     }
 
     let keypair = generate_ed25519_keypair();
+    let signing_key_hex = Zeroizing::new(keypair.signing_key_hex);
 
-    if let Err(err) = write_restricted_key_file(&args.out_private, &keypair.signing_key_hex) {
+    if let Err(err) = write_restricted_key_file(&args.out_private, &signing_key_hex) {
         emit_simple_error(
             args.json,
             &format!("Không thể ghi tệp khóa bí mật: {err}"),
@@ -1345,6 +1506,8 @@ fn write_restricted_key_file(path: &Path, key_hex: &str) -> Result<(), String> {
     ensure_parent_dir(path)?;
     reject_key_symlink_or_parent(path)?;
 
+    let payload = Zeroizing::new(format!("{key_hex}\n"));
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -1358,7 +1521,7 @@ fn write_restricted_key_file(path: &Path, key_hex: &str) -> Result<(), String> {
             .map_err(|e| format!("Mở tệp '{}' thất bại: {e}", path.display()))?;
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("Thiết lập quyền 0600 cho '{}' thất bại: {e}", path.display()))?;
-        file.write_all(format!("{key_hex}\n").as_bytes())
+        file.write_all(payload.as_bytes())
             .map_err(|e| format!("Ghi tệp '{}' thất bại: {e}", path.display()))?;
         file.sync_all()
             .map_err(|e| format!("Đồng bộ tệp '{}' thất bại: {e}", path.display()))?;
@@ -1372,10 +1535,15 @@ fn write_restricted_key_file(path: &Path, key_hex: &str) -> Result<(), String> {
             .truncate(true)
             .open(path)
             .map_err(|e| format!("Mở tệp '{}' thất bại: {e}", path.display()))?;
-        file.write_all(format!("{key_hex}\n").as_bytes())
+        file.write_all(payload.as_bytes())
             .map_err(|e| format!("Ghi tệp '{}' thất bại: {e}", path.display()))?;
         file.sync_all()
             .map_err(|e| format!("Đồng bộ tệp '{}' thất bại: {e}", path.display()))?;
+        drop(file);
+        #[cfg(windows)]
+        {
+            usbat_core::vault::apply_windows_owner_only_dacl(path, false)?;
+        }
     }
 
     Ok(())
@@ -1480,14 +1648,16 @@ pub(crate) fn resolve_personal_verifying_key(
     key_dir: Option<&Path>,
 ) -> Result<Option<String>, String> {
     if let Some(hex_str) = explicit_hex {
-        return validate_and_normalize_hex_key(hex_str, "Khóa công khai Ed25519").map(Some);
+        return validate_and_normalize_hex_key(hex_str, "Khóa công khai Ed25519")
+            .map(|v| Some((*v).clone()));
     }
     let dir = key_dir
         .map(PathBuf::from)
         .unwrap_or_else(default_personal_key_dir);
     let pub_path = dir.join("personal.pub");
     if pub_path.is_file() {
-        return read_hex_key_file(&pub_path, "Khóa công khai cá nhân Ed25519").map(Some);
+        return read_hex_key_file(&pub_path, "Khóa công khai cá nhân Ed25519")
+            .map(|v| Some((*v).clone()));
     }
     Ok(None)
 }
@@ -2548,6 +2718,100 @@ mod tests {
     }
 
     #[test]
+    fn keygen_rejects_identical_private_and_public_paths() {
+        let dir = tempdir().expect("tempdir");
+
+        // 1. Exact identical paths (fresh directory, force=false)
+        let same_path = dir.path().join("org.key");
+        let rc_exact = run_keygen(KeygenArgs {
+            out_private: same_path.clone(),
+            out_public: same_path.clone(),
+            force: false,
+            json: true,
+        });
+        assert_ne!(rc_exact, EXIT_OK);
+        assert!(!same_path.exists());
+
+        // 2. Relative/normalized equivalent paths (with non-existent subdir traversal + '.')
+        let nested_a = dir.path().join("sub_a/nested/../org2.key");
+        let nested_b = dir.path().join("./sub_a/./org2.key");
+        let rc_norm = run_keygen(KeygenArgs {
+            out_private: nested_a,
+            out_public: nested_b,
+            force: true,
+            json: true,
+        });
+        assert_ne!(rc_norm, EXIT_OK);
+        assert!(!dir.path().join("sub_a").exists());
+
+        // 3. Bare relative vs ./ equivalence
+        assert!(
+            key_paths_refer_to_same_file(Path::new("unit_same.key"), Path::new("./unit_same.key"))
+                .expect("bare relative equivalence")
+        );
+
+        // 4. Existing sentinel file is untouched even when --force is passed
+        let sentinel = dir.path().join("existing.key");
+        fs::write(&sentinel, b"EXISTING_PRIVATE_SENTINEL").expect("write sentinel");
+        let rc_force = run_keygen(KeygenArgs {
+            out_private: sentinel.clone(),
+            out_public: dir.path().join("./existing.key"),
+            force: true,
+            json: true,
+        });
+        assert_ne!(rc_force, EXIT_OK);
+        assert_eq!(
+            fs::read(&sentinel).expect("read sentinel"),
+            b"EXISTING_PRIVATE_SENTINEL"
+        );
+
+        // 5. Hardlink sharing the same inode on Unix must also be rejected
+        #[cfg(unix)]
+        {
+            let link_a = dir.path().join("hl_a.key");
+            let link_b = dir.path().join("hl_b.pub");
+            fs::write(&link_a, b"HARDLINK_SENTINEL").expect("write hl_a");
+            fs::hard_link(&link_a, &link_b).expect("create hard_link");
+            let rc_hl = run_keygen(KeygenArgs {
+                out_private: link_a.clone(),
+                out_public: link_b,
+                force: true,
+                json: true,
+            });
+            assert_ne!(rc_hl, EXIT_OK);
+            assert_eq!(
+                fs::read(&link_a).expect("read hl_a"),
+                b"HARDLINK_SENTINEL"
+            );
+        }
+    }
+
+    #[test]
+    fn read_hex_key_file_rejects_symlinks_and_oversized_files() {
+        let dir = tempdir().expect("tempdir");
+
+        let valid_key = dir.path().join("valid.key");
+        let valid_hex = "ab".repeat(32);
+        fs::write(&valid_key, format!("{}\n", valid_hex.to_ascii_uppercase())).expect("write valid");
+        let parsed = read_hex_key_file(&valid_key, "test key").expect("valid key succeeds");
+        assert_eq!(parsed.as_str(), valid_hex);
+
+        let oversized = dir.path().join("oversized.key");
+        fs::write(&oversized, "a".repeat(8192)).expect("write oversized");
+        assert!(read_hex_key_file(&oversized, "oversized key").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_key = dir.path().join("sym.key");
+            symlink(&valid_key, &sym_key).expect("symlink key");
+            let err = read_hex_key_file(&sym_key, "symlink key")
+                .expect_err("must reject symlink key file");
+            assert!(err.contains("symlink"));
+        }
+    }
+
+    #[test]
     fn audit_verify_detects_valid_and_tampered_chains() {
         let dir = tempdir().expect("tempdir");
         let log_path = dir.path().join("usbat_audit.jsonl");
@@ -2620,7 +2884,7 @@ mod tests {
 
     #[test]
     fn verify_and_scan_exit_codes_match_contract() {
-        assert_eq!(TOOL_VERSION, "3.3.4");
+        assert_eq!(TOOL_VERSION, "3.3.5");
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Pass), 0);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Fail), 2);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Tampered), 3);

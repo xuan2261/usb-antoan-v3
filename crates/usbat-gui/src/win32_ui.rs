@@ -13,15 +13,16 @@ use std::time::Duration;
 use chrono::Local;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, COLORREF, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-    ERROR_CANCELLED, FALSE, HANDLE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM,
+    ERROR_CANCELLED, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE,
-    FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, RedrawWindow,
+    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH,
+    HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -40,39 +41,42 @@ use windows_sys::Win32::UI::Controls::{
     PBM_SETPOS, PBM_SETRANGE32, PBM_SETSTATE, PBST_ERROR, PBST_NORMAL, PROGRESS_CLASSW,
 };
 use windows_sys::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, SetFocus, VK_NEXT, VK_PRIOR,
+};
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR,
     NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
-    GetDlgCtrlID, GetMessageW, GetScrollInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow, KillTimer,
+    BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
+    DispatchMessageW, EndDeferWindowPos, FindWindowW, GetClassNameW, GetClientRect, GetDlgCtrlID,
+    GetMessageW, GetScrollInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, IsChild, IsDialogMessageW, IsWindow, KillTimer,
     LoadCursorW, LoadImageW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW,
     BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX,
-    BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
-    CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, DBT_DEVICEARRIVAL,
-    DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_VOLUME, DC_HASDEFID, DEV_BROADCAST_HDR,
-    DEV_BROADCAST_VOLUME, DM_GETDEFID, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    ES_UPPERCASE, GWLP_USERDATA, GWL_STYLE, HICON, HMENU, IDCANCEL, IDC_ARROW, IDOK, IDYES,
-    IMAGE_ICON, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL,
-    LB_SETHORIZONTALEXTENT, LB_SETCURSEL, LR_DEFAULTSIZE, LR_SHARED, MB_DEFBUTTON1,
+    BS_PUSHBUTTON, BS_TYPEMASK, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
+    CB_GETDROPPEDSTATE, CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
+    DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_VOLUME, DC_HASDEFID,
+    DEV_BROADCAST_HDR, DEV_BROADCAST_VOLUME, DM_GETDEFID, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_READONLY, ES_UPPERCASE, GWLP_USERDATA, GWL_STYLE, HICON, HMENU, IDCANCEL,
+    IDC_ARROW, IDOK, IDYES, IMAGE_ICON, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING,
+    LB_GETCURSEL, LB_SETHORIZONTALEXTENT, LB_SETCURSEL, LR_DEFAULTSIZE, LR_SHARED, MB_DEFBUTTON1,
     MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG,
     SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
     SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SIZE_MINIMIZED,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WHEEL_DELTA, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL,
+    SM_CXSCREEN, SM_CXVSCROLL, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WHEEL_DELTA, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED,
+    WM_ENDSESSION, WM_KEYDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL,
     WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
-    WS_EX_DLGMODALFRAME, WS_HSCROLL, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WS_EX_DLGMODALFRAME, WS_EX_TRANSPARENT, WS_HSCROLL, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use usbat_core::backend::default_backend;
@@ -97,7 +101,7 @@ use usbat_core::TOOL_VERSION;
 
 use crate::formatters::{
     compute_main_layout, compute_vertical_scroll_metrics, default_simple_provision_defaults,
-    detect_newly_mounted_usbs, detect_newly_arrived_usb_identities, filter_usb_display_drives,
+    detect_newly_arrived_usb_identities, detect_newly_mounted_usbs, filter_usb_display_drives,
     format_auto_guard_arrival_log, format_auto_guard_notification, format_clean_report_text,
     format_confirmation_summary, format_core_error_dialog, format_drive_dropdown_item,
     format_drive_verdict_banner, format_empty_drive_status, format_oneclick_clean_simple,
@@ -109,11 +113,11 @@ use crate::formatters::{
     format_simple_drive_status, format_simple_error_dialog, format_verify_report_text,
     format_watch_bg_balloon, format_window_title, parse_typed_drive_letter,
     resolve_optional_hex_key, resolve_personal_verifying_key, scale_dip, set_windows_autostart_in,
-    stage_name_vi, usb_drive_identity, windows_appdata_dir, windows_autostart_status_in, DipRect,
-    UsbDriveIdentity, COMBO_DRIVE_DROP_H, COMBO_FORMAT_DROP_H, COMBO_PROFILE_DROP_H,
-    HEADER_BANNER_H, HEADER_SUBTITLE_ADVANCED_VI, HEADER_SUBTITLE_SIMPLE_VI,
-    HEADER_TITLE_SIMPLE_VI, HEADER_TRIM_H, SECURITY_BOUNDARY_BANNER_VI, SIMPLE_CLIENT_H,
-    SIMPLE_CLIENT_W,
+    stage_name_vi, usb_drive_identity, verify_live_usb_drive_identity, windows_appdata_dir,
+    windows_autostart_status_in, DipRect, UsbDriveIdentity, COMBO_DRIVE_DROP_H,
+    COMBO_FORMAT_DROP_H, COMBO_PROFILE_DROP_H, HEADER_BANNER_H, HEADER_SUBTITLE_ADVANCED_VI,
+    HEADER_SUBTITLE_SIMPLE_VI, HEADER_TITLE_SIMPLE_VI, HEADER_TRIM_H, SECURITY_BOUNDARY_BANNER_VI,
+    SIMPLE_CLIENT_H, SIMPLE_CLIENT_W,
 };
 
 // Single parameterless wake-up signal paired with Arc<Mutex<VecDeque<UiEvent>>>.
@@ -247,7 +251,10 @@ enum UiEvent {
     OneClickProtectDone(Box<Result<OneClickProtectReport, CoreError>>),
     OneClickCleanDone(Box<Result<OneClickCleanReport, CoreError>>),
     OneClickSafeCopyDone(Box<Result<OneClickSafeCopyReport, CoreError>>),
-    AutoGuardScanDone(Box<Result<ScanReport, String>>),
+    AutoGuardScanDone {
+        expected_identity: UsbDriveIdentity,
+        outcome: Box<Result<ScanReport, String>>,
+    },
     AutoGuardCleanDone(Box<Result<CleanReport, String>>),
     QuarantineListDone {
         mount_path: PathBuf,
@@ -511,10 +518,144 @@ unsafe fn get_monitor_work_area(hwnd: HWND) -> RECT {
     }
 }
 
-unsafe fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32, work: RECT) -> (i32, i32) {
+unsafe fn get_monitor_work_area_for_rect(rect: &RECT, fallback_hwnd: HWND) -> RECT {
+    let hmon = MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST);
+    if !hmon.is_null() {
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            return mi.rcWork;
+        }
+    }
+    get_monitor_work_area(fallback_hwnd)
+}
+
+fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32, work: RECT) -> (i32, i32) {
     let max_x = (work.right - w).max(work.left);
     let max_y = (work.bottom - h).max(work.top);
     (x.min(max_x).max(work.left), y.min(max_y).max(work.top))
+}
+
+unsafe fn vscroll_width_for_dpi(dpi: u32) -> i32 {
+    let sys = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+    if sys > 0 {
+        sys
+    } else {
+        scale(17, dpi)
+    }
+}
+
+/// Computes clamped outer window `(width, height, needs_vscroll)` within `work`.
+/// When vertical clamping activates `WS_VSCROLL`, expands outer width by `vscroll_w`
+/// before clamping to workarea width so right-side GroupBox borders are never clipped.
+fn compute_clamped_outer_window_size(
+    base_outer_w: i32,
+    base_outer_h: i32,
+    vscroll_w: i32,
+    work: RECT,
+) -> (i32, i32, bool) {
+    let max_w = (work.right - work.left).max(360);
+    let max_h = (work.bottom - work.top).max(320);
+    let clamped_h = base_outer_h.clamp(1, max_h);
+    let needs_vscroll = clamped_h < base_outer_h;
+    let desired_w = if needs_vscroll {
+        base_outer_w.max(1) + vscroll_w.max(0)
+    } else {
+        base_outer_w.max(1)
+    };
+    let clamped_w = desired_w.min(max_w);
+    (clamped_w, clamped_h, needs_vscroll)
+}
+
+unsafe fn outer_window_size_for_mode(expanded: bool, dpi: u32, work: RECT) -> (i32, i32, bool) {
+    let layout = compute_main_layout(expanded);
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: scale(layout.client_w, dpi),
+        bottom: scale(layout.client_h, dpi),
+    };
+    AdjustWindowRectExForDpi(&mut rc, MAIN_WND_STYLE, FALSE, 0, dpi);
+    let vscroll_w = vscroll_width_for_dpi(dpi);
+    compute_clamped_outer_window_size(
+        rc.right - rc.left,
+        rc.bottom - rc.top,
+        vscroll_w,
+        work,
+    )
+}
+
+fn compute_scroll_for_child_visibility(
+    ctrl_top: i32,
+    ctrl_bottom: i32,
+    client_h: i32,
+    cur_scroll_y: i32,
+    max_scroll_y: i32,
+    margin: i32,
+) -> Option<i32> {
+    if max_scroll_y <= 0 || client_h <= 0 {
+        return None;
+    }
+    let m = margin.clamp(0, client_h / 4);
+    let desired = if ctrl_top < m {
+        cur_scroll_y + (ctrl_top - m)
+    } else if ctrl_bottom > client_h - m {
+        let shift_down = ctrl_bottom - (client_h - m);
+        let max_shift = (ctrl_top - m).max(0);
+        cur_scroll_y + shift_down.min(max_shift)
+    } else {
+        return None;
+    };
+    let clamped = desired.clamp(0, max_scroll_y);
+    if clamped == cur_scroll_y {
+        None
+    } else {
+        Some(clamped)
+    }
+}
+
+unsafe fn ensure_child_visible_in_viewport(hwnd: HWND, focus_hwnd: HWND) {
+    if focus_hwnd.is_null() || focus_hwnd == hwnd || IsChild(hwnd, focus_hwnd) == 0 {
+        return;
+    }
+    let Some((dpi, cur_scroll_y, max_scroll_y)) =
+        with_state(hwnd, |s| (s.dpi, s.scroll_y, s.max_scroll_y))
+    else {
+        return;
+    };
+    if max_scroll_y <= 0 {
+        return;
+    }
+    let mut client: RECT = zeroed();
+    if GetClientRect(hwnd, &mut client) == 0 || client.bottom <= 0 {
+        return;
+    }
+    let mut ctrl_rc: RECT = zeroed();
+    if GetWindowRect(focus_hwnd, &mut ctrl_rc) == 0 {
+        return;
+    }
+    let mut tl = POINT {
+        x: ctrl_rc.left,
+        y: ctrl_rc.top,
+    };
+    let mut br = POINT {
+        x: ctrl_rc.right,
+        y: ctrl_rc.bottom,
+    };
+    if ScreenToClient(hwnd, &mut tl) == 0 || ScreenToClient(hwnd, &mut br) == 0 {
+        return;
+    }
+    let margin = scale(16, dpi);
+    if let Some(next_y) = compute_scroll_for_child_visibility(
+        tl.y,
+        br.y,
+        client.bottom,
+        cur_scroll_y,
+        max_scroll_y,
+        margin,
+    ) {
+        apply_scroll_position(hwnd, next_y);
+    }
 }
 
 unsafe fn create_font(face: &str, px_96: i32, weight: u32, dpi: u32) -> HFONT {
@@ -665,27 +806,6 @@ unsafe fn append_log(hwnd: HWND, line: &str) {
     SendMessageW(edit_log, EM_REPLACESEL, 0, w.as_ptr() as LPARAM);
 }
 
-unsafe fn move_ctrl(
-    hwnd: HWND,
-    rect: DipRect,
-    dpi: u32,
-    scroll_y: i32,
-    height_override: Option<i32>,
-) {
-    if hwnd.is_null() {
-        return;
-    }
-    let h_dip = height_override.unwrap_or(rect.h);
-    MoveWindow(
-        hwnd,
-        scale(rect.x, dpi),
-        scale(rect.y, dpi) - scroll_y,
-        scale(rect.w, dpi),
-        scale(h_dip, dpi),
-        TRUE,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 unsafe fn make_control(
     ex_style: u32,
@@ -765,7 +885,7 @@ pub fn run(elevated_format_drive: Option<char>) {
                     SetForegroundWindow(existing);
                 }
                 show_msg(
-                    existing,
+                    null_mut(),
                     &format!("USB An Toàn v{TOOL_VERSION} — Đang chạy"),
                     &format!(
                         "Một phiên bản USB An Toàn v{TOOL_VERSION} khác đang hoạt động trên hệ thống.\r\nKhông cho phép mở đồng thời hai cửa sổ để tránh xung đột khóa và hỏng phân vùng USB."
@@ -918,16 +1038,8 @@ pub fn run(elevated_format_drive: Option<char>) {
             rebuild_fonts(hwnd);
         }
 
-        let mut dpi_rect = RECT {
-            left: 0,
-            top: 0,
-            right: scale(SIMPLE_CLIENT_W, actual_dpi),
-            bottom: scale(SIMPLE_CLIENT_H, actual_dpi),
-        };
-        AdjustWindowRectExForDpi(&mut dpi_rect, MAIN_WND_STYLE, FALSE, 0, actual_dpi);
         let work = get_monitor_work_area(hwnd);
-        let dw = (dpi_rect.right - dpi_rect.left).min((work.right - work.left).max(360));
-        let dh = (dpi_rect.bottom - dpi_rect.top).min((work.bottom - work.top).max(320));
+        let (dw, dh, _) = outer_window_size_for_mode(false, actual_dpi, work);
         let center_x = work.left + ((work.right - work.left) - dw) / 2;
         let center_y = work.top + ((work.bottom - work.top) - dh) / 2;
         let (dx, dy) = clamp_to_work_area(center_x, center_y, dw, dh, work);
@@ -948,9 +1060,57 @@ pub fn run(elevated_format_drive: Option<char>) {
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if IsDialogMessageW(hwnd, &msg) == 0 {
+            let prev_focus = GetFocus();
+            let handled_page_scroll = if msg.message == WM_KEYDOWN
+                && (msg.wParam == VK_PRIOR as WPARAM || msg.wParam == VK_NEXT as WPARAM)
+            {
+                if let Some((max_scroll_y, edit_log, combo_drive, combo_profile, combo_format)) =
+                    with_state(hwnd, |s| {
+                        (
+                            s.max_scroll_y,
+                            s.edit_log,
+                            s.combo_drive,
+                            s.combo_profile,
+                            s.combo_format,
+                        )
+                    })
+                {
+                    let can_scroll_main = max_scroll_y > 0
+                        && !prev_focus.is_null()
+                        && (prev_focus == hwnd || IsChild(hwnd, prev_focus) != 0)
+                        && prev_focus != edit_log
+                        && prev_focus != combo_drive
+                        && prev_focus != combo_profile
+                        && prev_focus != combo_format
+                        && SendMessageW(combo_drive, CB_GETDROPPEDSTATE, 0, 0) == 0
+                        && SendMessageW(combo_profile, CB_GETDROPPEDSTATE, 0, 0) == 0
+                        && SendMessageW(combo_format, CB_GETDROPPEDSTATE, 0, 0) == 0;
+                    if can_scroll_main {
+                        let sb = if msg.wParam == VK_PRIOR as WPARAM {
+                            SB_PAGEUP
+                        } else {
+                            SB_PAGEDOWN
+                        };
+                        SendMessageW(hwnd, WM_VSCROLL, sb as WPARAM, 0);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !handled_page_scroll && IsDialogMessageW(hwnd, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+
+            let new_focus = GetFocus();
+            if new_focus != prev_focus && !new_focus.is_null() {
+                ensure_child_visible_in_viewport(hwnd, new_focus);
             }
         }
 
@@ -1296,7 +1456,7 @@ unsafe fn init_main_window(hwnd: HWND, init: InitWindowParams) {
     // Khu 1 — Chọn USB (always visible)
     // =========================================================================
     let grp_usb = make_control(
-        0,
+        WS_EX_TRANSPARENT,
         "BUTTON",
         " 1. Chọn USB ",
         WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32,
@@ -1411,7 +1571,7 @@ unsafe fn init_main_window(hwnd: HWND, init: InitWindowParams) {
     // Khu 2 — Thao tác 1 chạm
     // =========================================================================
     let grp_actions = make_control(
-        0,
+        WS_EX_TRANSPARENT,
         "BUTTON",
         " 2. Thao tác 1 chạm ",
         WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32,
@@ -1484,7 +1644,7 @@ unsafe fn init_main_window(hwnd: HWND, init: InitWindowParams) {
     // Khu 3 — Tiến trình & Kết quả + Nút Tùy chọn nâng cao
     // =========================================================================
     let grp_result = make_control(
-        0,
+        WS_EX_TRANSPARENT,
         "BUTTON",
         " 3. Tiến trình & Kết quả ",
         WS_CHILD | WS_VISIBLE | BS_GROUPBOX as u32,
@@ -1584,7 +1744,7 @@ unsafe fn init_main_window(hwnd: HWND, init: InitWindowParams) {
     let adv_layout = compute_main_layout(true);
 
     let grp_advanced = make_control(
-        0,
+        WS_EX_TRANSPARENT,
         "BUTTON",
         " 4. Tùy chọn nâng cao (Kho Cách Ly, NTFS ACL, BitLocker & Khóa Ed25519) ",
         WS_CHILD | BS_GROUPBOX as u32,
@@ -2284,8 +2444,56 @@ unsafe fn apply_layout(hwnd: HWND) {
         return;
     };
 
-    for (ctrl, rect, h_override) in moves {
-        move_ctrl(ctrl, rect, dpi, scroll_y, h_override);
+    let valid_moves: Vec<(HWND, i32, i32, i32, i32)> = moves
+        .into_iter()
+        .filter(|(ctrl, _, _)| !ctrl.is_null())
+        .map(|(ctrl, rect, h_override)| {
+            let h_dip = h_override.unwrap_or(rect.h);
+            (
+                ctrl,
+                scale(rect.x, dpi),
+                scale(rect.y, dpi) - scroll_y,
+                scale(rect.w, dpi),
+                scale(h_dip, dpi),
+            )
+        })
+        .collect();
+
+    if valid_moves.is_empty() {
+        return;
+    }
+
+    let mut hdwp = BeginDeferWindowPos(valid_moves.len() as i32);
+    let mut fallback_idx = if hdwp.is_null() { Some(0) } else { None };
+
+    if !hdwp.is_null() {
+        for (idx, &(ctrl, x, y, w, h)) in valid_moves.iter().enumerate() {
+            let next = DeferWindowPos(
+                hdwp,
+                ctrl,
+                null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if next.is_null() {
+                hdwp = null_mut();
+                fallback_idx = Some(idx);
+                break;
+            }
+            hdwp = next;
+        }
+        if !hdwp.is_null() && EndDeferWindowPos(hdwp) == 0 {
+            fallback_idx = Some(0);
+        }
+    }
+
+    if let Some(start) = fallback_idx {
+        for &(ctrl, x, y, w, h) in &valid_moves[start..] {
+            MoveWindow(ctrl, x, y, w, h, TRUE);
+        }
     }
 }
 
@@ -2381,8 +2589,12 @@ unsafe fn apply_scroll_position(hwnd: HWND, desired_y: i32) {
         si.nPos = pos;
         SetScrollInfo(hwnd, SB_VERT, &si, TRUE);
         apply_layout(hwnd);
-        InvalidateRect(hwnd, null(), TRUE);
-        UpdateWindow(hwnd);
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
     }
 }
 
@@ -2390,17 +2602,8 @@ unsafe fn resize_main_window_for_mode(hwnd: HWND) {
     let Some((dpi, expanded)) = with_state(hwnd, |s| (s.dpi, s.advanced_expanded)) else {
         return;
     };
-    let layout = compute_main_layout(expanded);
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: scale(layout.client_w, dpi),
-        bottom: scale(layout.client_h, dpi),
-    };
-    AdjustWindowRectExForDpi(&mut rc, MAIN_WND_STYLE, FALSE, 0, dpi);
     let work = get_monitor_work_area(hwnd);
-    let new_w = (rc.right - rc.left).min((work.right - work.left).max(360));
-    let new_h = (rc.bottom - rc.top).min((work.bottom - work.top).max(320));
+    let (new_w, new_h, _) = outer_window_size_for_mode(expanded, dpi, work);
 
     let mut cur_rc: RECT = zeroed();
     GetWindowRect(hwnd, &mut cur_rc);
@@ -2448,8 +2651,12 @@ unsafe fn toggle_advanced_mode(hwnd: HWND) {
     set_advanced_visibility(hwnd, expanded);
     apply_layout(hwnd);
     update_selected_drive_status(hwnd);
-    InvalidateRect(hwnd, null(), TRUE);
-    UpdateWindow(hwnd);
+    RedrawWindow(
+        hwnd,
+        null(),
+        null_mut(),
+        RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+    );
 }
 
 unsafe fn set_controls_busy(hwnd: HWND, busy: bool) {
@@ -2525,10 +2732,11 @@ unsafe fn set_controls_busy(hwnd: HWND, busy: bool) {
 }
 
 unsafe fn refresh_drives(hwnd: HWND, preferred_drive_letter: Option<char>) -> Vec<DriveInfo> {
-    let Some((combo_drive, chk_fixed_usb, prev_known)) = with_state(hwnd, |s| {
+    let Some((combo_drive, chk_fixed_usb, chk_auto_guard, prev_known)) = with_state(hwnd, |s| {
         (
             s.combo_drive,
             s.chk_fixed_usb,
+            s.chk_auto_guard,
             s.known_drive_identities.clone(),
         )
     }) else {
@@ -2554,6 +2762,8 @@ unsafe fn refresh_drives(hwnd: HWND, preferred_drive_letter: Option<char>) -> Ve
 
     let backend = default_backend();
     let allow_fixed = is_checked(chk_fixed_usb);
+    let auto_guard_enabled = is_checked(chk_auto_guard);
+    let excluded_letter = preferred_drive_letter.map(|c| c.to_ascii_uppercase());
     let policy = SafetyPolicy {
         allow_fixed_usb_override: allow_fixed,
         ..Default::default()
@@ -2591,6 +2801,21 @@ unsafe fn refresh_drives(hwnd: HWND, preferred_drive_letter: Option<char>) -> Ve
                     .map(|(d, _)| usb_drive_identity(d))
                     .collect();
                 s.drives = usb_drives;
+                if !auto_guard_enabled {
+                    s.pending_autoguard_queue.clear();
+                } else if s.pending_device_arrival
+                    || s.busy
+                    || !s.pending_autoguard_queue.is_empty()
+                {
+                    for d in &newly_arrived {
+                        let ch = d.drive_letter.to_ascii_uppercase();
+                        if Some(ch) != excluded_letter
+                            && !s.pending_autoguard_queue.contains(&ch)
+                        {
+                            s.pending_autoguard_queue.push_back(ch);
+                        }
+                    }
+                }
             });
 
             if has_drive {
@@ -2944,7 +3169,11 @@ unsafe fn start_oneclick_clean_flow(hwnd: HWND) {
     });
 }
 
-unsafe fn start_autoguard_clean_on_mount(hwnd: HWND, mount_path: PathBuf) {
+unsafe fn start_autoguard_clean_on_mount(
+    hwnd: HWND,
+    mount_path: PathBuf,
+    expected_identity: UsbDriveIdentity,
+) {
     let is_busy = with_state(hwnd, |s| s.busy).unwrap_or(true);
     if is_busy {
         return;
@@ -2968,13 +3197,22 @@ unsafe fn start_autoguard_clean_on_mount(hwnd: HWND, mount_path: PathBuf) {
     begin_progress_ui(
         hwnd,
         40,
-        &format!("Đang cách ly mã độc trên USB {mount_display}..."),
-        &format!("[AUTO-GUARD] Thực hiện Clean trực tiếp trên {mount_display}..."),
+        &format!("Đang xác minh & cách ly mã độc trên USB {mount_display}..."),
+        &format!("[AUTO-GUARD] Xác minh lại danh tính USB trước khi Clean {mount_display}..."),
     );
 
     let target_hwnd = SendHwnd::from_hwnd(hwnd);
     thread::spawn(move || {
-        let outcome = clean_usb(&mount_path, verifying_key.as_deref());
+        let outcome = match default_backend().enumerate_drives() {
+            Ok(live_drives) => match verify_live_usb_drive_identity(&expected_identity, &live_drives) {
+                Ok(_) => clean_usb(&mount_path, verifying_key.as_deref()),
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(format!(
+                "Không thể xác minh lại danh tính USB [{}:] trước khi làm sạch: {err}",
+                expected_identity.0.to_ascii_uppercase()
+            )),
+        };
         post_ui_event(
             &queue,
             target_hwnd,
@@ -3563,6 +3801,7 @@ unsafe fn maybe_start_next_autoguard(hwnd: HWND) {
     update_selected_drive_status(hwnd);
 
     let arrived_letter = drive.drive_letter.to_ascii_uppercase();
+    let expected_identity = usb_drive_identity(&drive);
     let key_input = if advanced_expanded {
         get_text(edit_verify_key)
     } else {
@@ -3596,7 +3835,10 @@ unsafe fn maybe_start_next_autoguard(hwnd: HWND) {
         post_ui_event(
             &queue,
             target_hwnd,
-            UiEvent::AutoGuardScanDone(Box::new(outcome)),
+            UiEvent::AutoGuardScanDone {
+                expected_identity,
+                outcome: Box::new(outcome),
+            },
         );
     });
 }
@@ -3966,7 +4208,8 @@ unsafe extern "system" fn confirm_dlg_proc(
             if !ptr.is_null() {
                 let brush_bg = (*ptr).brush_bg;
                 let hdc = wparam as HDC;
-                SetBkMode(hdc, TRANSPARENT as i32);
+                SetBkMode(hdc, OPAQUE as i32);
+                SetBkColor(hdc, CLR_BG_MAIN);
                 SetTextColor(hdc, CLR_TEXT_PRIMARY);
                 return brush_bg as LRESULT;
             }
@@ -4743,7 +4986,10 @@ unsafe fn dispatch_ui_event(hwnd: HWND, ev: UiEvent) {
                 }
             }
         }
-        UiEvent::AutoGuardScanDone(boxed_res) => {
+        UiEvent::AutoGuardScanDone {
+            expected_identity,
+            outcome,
+        } => {
             set_controls_busy(hwnd, false);
             let Some((progress_bar, advanced_expanded)) =
                 with_state(hwnd, |s| (s.progress_bar, s.advanced_expanded))
@@ -4751,7 +4997,7 @@ unsafe fn dispatch_ui_event(hwnd: HWND, ev: UiEvent) {
                 return;
             };
             SendMessageW(progress_bar, PBM_SETPOS, 100, 0);
-            match *boxed_res {
+            match *outcome {
                 Ok(report) => {
                     if advanced_expanded || report.verdict != ScanVerdict::Clean {
                         append_log(hwnd, &format_scan_report_text(&report));
@@ -4797,7 +5043,7 @@ unsafe fn dispatch_ui_event(hwnd: HWND, ev: UiEvent) {
                             )
                         });
                         if do_clean {
-                            start_autoguard_clean_on_mount(hwnd, target_mount);
+                            start_autoguard_clean_on_mount(hwnd, target_mount, expected_identity);
                         }
                     }
                 }
@@ -5023,6 +5269,27 @@ unsafe fn dispatch_ui_event(hwnd: HWND, ev: UiEvent) {
 // Main Window Procedure
 // ============================================================================
 
+unsafe fn main_defid_for_focus(hwnd: HWND) -> LRESULT {
+    let focused = GetFocus();
+    if !focused.is_null() && IsChild(hwnd, focused) != 0 {
+        let mut cls_buf = [0u16; 32];
+        let len = GetClassNameW(focused, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+            if cls.eq_ignore_ascii_case("Button") {
+                let btn_type = GetWindowLongW(focused, GWL_STYLE) & BS_TYPEMASK;
+                if btn_type == BS_PUSHBUTTON || btn_type == BS_DEFPUSHBUTTON {
+                    let ctrl_id = GetDlgCtrlID(focused);
+                    if ctrl_id > 0 && ctrl_id <= u16::MAX as i32 {
+                        return ((DC_HASDEFID as LRESULT) << 16) | (ctrl_id as LRESULT);
+                    }
+                }
+            }
+        }
+    }
+    ((DC_HASDEFID as LRESULT) << 16) | (ID_BTN_SIMPLE_CLEAN as LRESULT)
+}
+
 unsafe extern "system" fn main_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -5030,6 +5297,7 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        DM_GETDEFID => main_defid_for_focus(hwnd),
         WM_CREATE => {
             let cs = lparam as *const CREATESTRUCTW;
             let init = if !cs.is_null() && !(*cs).lpCreateParams.is_null() {
@@ -5226,15 +5494,16 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_DPICHANGED => {
             let new_dpi = loword(wparam) as u32;
-            let need_rebuild = with_state_mut(hwnd, |s| {
-                if new_dpi >= 96 && new_dpi != s.dpi {
-                    s.dpi = new_dpi;
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
+            let state_info = with_state_mut(hwnd, |s| {
+                let target_dpi = if new_dpi >= 96 { new_dpi } else { s.dpi };
+                let changed = target_dpi != s.dpi;
+                s.dpi = target_dpi;
+                (changed, target_dpi, s.advanced_expanded)
+            });
+
+            let Some((need_rebuild, target_dpi, expanded)) = state_info else {
+                return 0;
+            };
 
             if need_rebuild {
                 rebuild_fonts(hwnd);
@@ -5243,14 +5512,14 @@ unsafe extern "system" fn main_wnd_proc(
             let suggested = lparam as *const RECT;
             if !suggested.is_null() {
                 let rc = &*suggested;
-                let work = get_monitor_work_area(hwnd);
-                let sw = (rc.right - rc.left).min((work.right - work.left).max(360));
-                let sh = (rc.bottom - rc.top).min((work.bottom - work.top).max(320));
+                let work = get_monitor_work_area_for_rect(rc, hwnd);
+                let (sw, sh, _) = outer_window_size_for_mode(expanded, target_dpi, work);
+                let (sx, sy) = clamp_to_work_area(rc.left, rc.top, sw, sh, work);
                 SetWindowPos(
                     hwnd,
                     null_mut(),
-                    rc.left,
-                    rc.top,
+                    sx,
+                    sy,
                     sw,
                     sh,
                     SWP_NOZORDER | SWP_NOACTIVATE,
@@ -5260,7 +5529,12 @@ unsafe extern "system" fn main_wnd_proc(
                 resize_main_window_for_mode(hwnd);
             }
             apply_layout(hwnd);
-            InvalidateRect(hwnd, null(), TRUE);
+            RedrawWindow(
+                hwnd,
+                null(),
+                null_mut(),
+                RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
             0
         }
         WM_COMMAND => {
@@ -5455,6 +5729,7 @@ unsafe fn handle_command(hwnd: HWND, id: u16, notif: u32) {
             let busy = with_state(hwnd, |s| s.busy).unwrap_or(true);
             if !busy {
                 let _ = refresh_drives(hwnd, None);
+                maybe_start_next_autoguard(hwnd);
             }
         }
         ID_CHK_AUTO_GUARD if notif == BN_CLICKED => {
@@ -5559,6 +5834,7 @@ unsafe fn handle_command(hwnd: HWND, id: u16, notif: u32) {
             let busy = with_state(hwnd, |s| s.busy).unwrap_or(true);
             if !busy {
                 let _ = refresh_drives(hwnd, None);
+                maybe_start_next_autoguard(hwnd);
             }
         }
         ID_BTN_PERSONAL_QUARANTINE if notif == BN_CLICKED => {
@@ -5655,5 +5931,105 @@ unsafe fn handle_command(hwnd: HWND, id: u16, notif: u32) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn compute_clamped_outer_window_size_accounts_for_vscroll_and_workarea() {
+        // 1920x1080 @ 100% (96 DPI): Advanced fits vertically without scrollbar.
+        let work_1080p_96 = rect(0, 0, 1920, 1040);
+        assert_eq!(
+            compute_clamped_outer_window_size(876, 779, 17, work_1080p_96),
+            (876, 779, false)
+        );
+        assert_eq!(
+            compute_clamped_outer_window_size(676, 509, 17, work_1080p_96),
+            (676, 509, false)
+        );
+
+        // Exact vertical fit does NOT trigger scrollbar or widen outer frame.
+        assert_eq!(
+            compute_clamped_outer_window_size(876, 779, 17, rect(0, 0, 1366, 779)),
+            (876, 779, false)
+        );
+
+        // 1366x768 @ 100% (96 DPI): Advanced height clamps to 728 -> WS_VSCROLL active -> +17px width.
+        let work_768p_96 = rect(0, 0, 1366, 728);
+        assert_eq!(
+            compute_clamped_outer_window_size(876, 779, 17, work_768p_96),
+            (893, 728, true)
+        );
+
+        // 1920x1080 @ 150% (144 DPI): Advanced 1314x1169 clamps to 1008 -> +26px scrollbar width.
+        let work_1080p_144 = rect(0, 0, 1920, 1008);
+        assert_eq!(
+            compute_clamped_outer_window_size(1314, 1169, 26, work_1080p_144),
+            (1340, 1008, true)
+        );
+
+        // Multi-monitor negative workarea coordinates work identically.
+        let work_left_monitor = rect(-1920, 0, 0, 1008);
+        assert_eq!(
+            compute_clamped_outer_window_size(1314, 1169, 26, work_left_monitor),
+            (1340, 1008, true)
+        );
+
+        // Narrow display clamps width cleanly even after adding vscroll_w.
+        let narrow_work = rect(0, 0, 880, 700);
+        assert_eq!(
+            compute_clamped_outer_window_size(876, 779, 17, narrow_work),
+            (880, 700, true)
+        );
+    }
+
+    #[test]
+    fn clamp_to_work_area_keeps_window_inside_target_monitor_bounds() {
+        let work = rect(0, 0, 1920, 1008);
+        // Dragging bottom edge below taskbar clamps y up cleanly.
+        assert_eq!(clamp_to_work_area(120, 200, 1340, 1008, work), (120, 0));
+        // Dragging right edge off monitor clamps x left cleanly.
+        assert_eq!(clamp_to_work_area(800, 40, 1340, 700, work), (580, 40));
+        // Negative origin clamps to work.left / work.top.
+        assert_eq!(clamp_to_work_area(-50, -30, 876, 779, work), (0, 0));
+    }
+
+    #[test]
+    fn compute_scroll_for_child_visibility_scrolls_only_when_offscreen() {
+        // Control fully inside viewport -> None.
+        assert_eq!(
+            compute_scroll_for_child_visibility(100, 140, 600, 50, 200, 16),
+            None
+        );
+
+        // Bottom control off-screen below viewport -> scrolls down to show bottom + margin.
+        assert_eq!(
+            compute_scroll_for_child_visibility(610, 646, 600, 0, 200, 16),
+            Some(62)
+        );
+
+        // Top control scrolled off above viewport -> scrolls up to show top - margin.
+        assert_eq!(
+            compute_scroll_for_child_visibility(-30, 6, 600, 120, 200, 16),
+            Some(74)
+        );
+
+        // No scrollable overflow -> None.
+        assert_eq!(
+            compute_scroll_for_child_visibility(610, 646, 600, 0, 0, 16),
+            None
+        );
     }
 }

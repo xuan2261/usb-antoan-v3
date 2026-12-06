@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  USB An Toan v3.3.4 — Windows Event Forwarding (WEF) & SIEM Subscription Query
+  USB An Toan v3.3.5 — Windows Event Forwarding (WEF) & SIEM Subscription Query
   Captures:
     1. USBAnToan provisioning, verification, tamper, and baseline lifecycle events.
     2. Windows AppLocker block/audit events (EXE/DLL, MSI/Script, Packaged App).
@@ -17,7 +17,7 @@
 <Subscription xmlns="http://schemas.microsoft.com/2006/03/windows/events/subscription">
   <SubscriptionId>USBAnToan-v3-SecurityTelemetry</SubscriptionId>
   <SubscriptionType>SourceInitiated</SubscriptionType>
-  <Description>USB An Toan v3.3.4 — Provision/Verify Audit, AppLocker, WDAC, and Defender ASR USB/Macro Block Events</Description>
+  <Description>USB An Toan v3.3.5 — Provision/Verify Audit, AppLocker, WDAC, and Defender ASR USB/Macro Block Events</Description>
   <Enabled>true</Enabled>
   <Uri>http://schemas.microsoft.com/wbem/wsman/1/windows/EventLog</Uri>
   <ConfigurationMode>Custom</ConfigurationMode>
@@ -34,7 +34,7 @@
     <![CDATA[
 <QueryList>
   <Query Id="0" Path="Application">
-    <!-- 1. USB An Toan v3.3.4 Provisioning / Verify / Tamper / Baseline Events -->
+    <!-- 1. USB An Toan v3.3.5 Provisioning / Verify / Tamper / Baseline Events -->
     <Select Path="Application">*[System[Provider[@Name='USBAnToan']]]</Select>
 
     <!-- 2. Windows AppLocker: EXE & DLL Audit (8003) and Enforce Block (8004) -->

@@ -1,5 +1,7 @@
 //! Platform storage, NTFS ACL, Restart Manager, BitLocker, and Event Log backend abstraction.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use crate::acl::AclTargetSpec;
@@ -25,6 +27,8 @@ pub struct EffectiveAccessProbe {
     pub data_everyone_can_execute: bool,
     pub recycle_bin_everyone_blocked: bool,
     pub svi_everyone_blocked: bool,
+    #[serde(default)]
+    pub volume_readonly: bool,
 }
 
 pub trait SystemBackend: Send + Sync {
@@ -50,6 +54,9 @@ pub trait SystemBackend: Send + Sync {
         drive_letter: char,
         data_dir: &str,
     ) -> Result<EffectiveAccessProbe, String>;
+    fn is_non_reparse_directory(&self, _path: &Path) -> Result<bool, String> {
+        Ok(false)
+    }
     fn enable_bitlocker_to_go(
         &self,
         drive_letter: char,

@@ -551,6 +551,7 @@ pub(crate) fn evaluate_effective_access_from_sddls(
         data_everyone_can_execute,
         recycle_bin_everyone_blocked,
         svi_everyone_blocked,
+        volume_readonly,
     }
 }
 
