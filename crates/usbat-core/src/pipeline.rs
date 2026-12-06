@@ -38,7 +38,7 @@ const MINIMAL_ICON_BYTES: &[u8] = &[
 pub struct ProvisionPipeline;
 
 impl ProvisionPipeline {
-    /// Execute the atomic, fail-closed USB An Toàn v3.3.1 provisioning state machine.
+    /// Execute the atomic, fail-closed USB An Toàn v3.3.3 provisioning state machine.
     ///
     /// Guarantees:
     /// - Never executes destructive disk operations before privilege check, input validation,

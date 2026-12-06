@@ -1,10 +1,10 @@
-//! Cross-OS Pure-Rust Personal Anti-Virus Shield & OOXML Structural Disarmer (`USB An Toàn v3.3.1`).
+//! Cross-OS Pure-Rust Personal Anti-Virus Shield & OOXML Structural Disarmer (`USB An Toàn v3.3.3`).
 //!
 //! Zero external binaries required. Inspects filenames, executable magic bytes (Windows PE,
 //! Linux ELF, macOS Mach-O distinguishing Fat vs Java `.class`, Windows Shell Link `.lnk` with LOLBin escalation, Unix shebangs),
-//! `.url`/`.scf`/`desktop.ini`/`.webloc`/`.inetloc` UNC/NTLM/protocol-hijack vectors,
+//! `.url`/`.scf`/`desktop.ini`/`.webloc`/`.inetloc`/`.library-ms`/`.searchconnector-ms` UNC/NTLM/WebDAV/protocol-hijack vectors,
 //! modern MotW-bypass containers & macOS automation payloads (`.iso`, `.img`, `.vhd`, `.vhdx`,
-//! `.chm`, `.scpt`, `.applescript`, `.workflow`, `.action`), active `.svg` scripts,
+//! `.chm`, `.scpt`, `.applescript`, `.workflow`, `.action`, `.terminal`), active `.svg` scripts,
 //! legacy OLE2 CFBF VBA & RTF active payloads, non-OOXML `.zip` inner-archive & nested-ZIP payloads
 //! (up to `MAX_ZIP_ENTRIES`), OOXML Office archives (UTF-16/entities, XLM 4.0 macrosheets, VBA,
 //! ActiveX, OLE embeddings, external relationships, plain `DDE `/split `instrText`, zip bombs, encrypted archives),
@@ -97,11 +97,40 @@ pub struct OoxmlDisarmResult {
 
 const EXECUTABLE_EXTENSIONS: &[&str] = &[
     "exe", "dll", "sys", "scr", "com", "pif", "cpl", "msi", "msp", "ocx", "so", "dylib",
+    "appimage",
 ];
 
 const DANGEROUS_SCRIPT_EXTENSIONS: &[&str] = &[
-    "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "sh", "bash",
-    "zsh", "command", "desktop", "app", "pkg", "dmg", "reg", "inf",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "sh",
+    "bash",
+    "zsh",
+    "command",
+    "desktop",
+    "app",
+    "pkg",
+    "dmg",
+    "reg",
+    "inf",
+    "msc",
+    "diagcab",
+    "settingcontent-ms",
+    "application",
+    "appref-ms",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
 ];
 
 /// Modern MotW-bypass disk containers, Windows CHM help payloads, and macOS automation bundles.
@@ -115,10 +144,18 @@ const MOTW_AND_MACOS_PAYLOAD_EXTENSIONS: &[&str] = &[
     "applescript",
     "workflow",
     "action",
+    "terminal",
 ];
 
-/// Shortcut/internet-location files inspected for UNC/NTLM leaks and protocol hijacking.
-const SHORTCUT_VECTOR_EXTENSIONS: &[&str] = &["url", "scf", "webloc", "inetloc"];
+/// Shortcut/internet-location files inspected for UNC/NTLM leaks, WebDAV attacks, and protocol hijacking.
+const SHORTCUT_VECTOR_EXTENSIONS: &[&str] = &[
+    "url",
+    "scf",
+    "webloc",
+    "inetloc",
+    "library-ms",
+    "searchconnector-ms",
+];
 
 const DECOY_EXTENSIONS: &[&str] = &[
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "odt", "ods", "odp", "txt", "csv",
@@ -327,6 +364,24 @@ pub fn inspect_filename(rel_path: &str) -> Vec<ThreatFinding> {
                     "Phát hiện tệp lệnh vỏ Windows Explorer (.scf) — vector đánh cắp xác thực NTLM/UNC phổ biến trên USB."
                         .to_string(),
                 detected_magic: Some("SCF/Shortcut".to_string()),
+                quarantine_recommended: true,
+                disarmable_ooxml: false,
+            });
+        } else if last_ext == "library-ms" || last_ext == "searchconnector-ms" {
+            let magic_tag = if last_ext == "library-ms" {
+                "LibraryMs/Shortcut"
+            } else {
+                "SearchConnectorMs/Shortcut"
+            };
+            findings.push(ThreatFinding {
+                relative_path: norm.clone(),
+                kind: ThreatKind::MaliciousShortcutLnk,
+                severity: ThreatSeverity::High,
+                detail_vi: format!(
+                    "Phát hiện tệp thư viện/trình kết nối tìm kiếm Windows (.{}) — vector tấn công WebDAV/UNC đánh cắp xác thực NTLM phổ biến.",
+                    last_ext
+                ),
+                detected_magic: Some(magic_tag.to_string()),
                 quarantine_recommended: true,
                 disarmable_ooxml: false,
             });
@@ -1286,10 +1341,44 @@ fn has_unc_or_remote_file_uri(lower: &str) -> bool {
     false
 }
 
-/// Inspect `.url`, `.scf`, `desktop.ini`, `.webloc`, and `.inetloc` payloads for UNC/NTLM
-/// credential-theft leaks, dangerous protocol handlers (`ms-msdt:`, `search-ms:`, `javascript:`,
-/// `vbscript:`, `file:///`), and suspicious shortcut directives (supports both UTF-8 and UTF-16LE,
-/// spaces around `=`, and `\\?\UNC\` paths).
+fn has_non_schema_http_url(lower: &str) -> bool {
+    for scheme in ["http://", "https://"] {
+        let mut offset = 0usize;
+        while let Some(rel) = lower[offset..].find(scheme) {
+            let pos = offset + rel;
+            let after = &lower[pos + scheme.len()..];
+            let before = lower[..pos].trim_end();
+            let before_attr = before
+                .strip_suffix('"')
+                .or_else(|| before.strip_suffix('\''))
+                .unwrap_or("")
+                .trim_end();
+            let is_xmlns_attr = before_attr
+                .strip_suffix('=')
+                .map(|lhs| {
+                    let attr = lhs
+                        .trim_end()
+                        .rsplit(|c: char| c.is_ascii_whitespace())
+                        .next()
+                        .unwrap_or("");
+                    attr == "xmlns" || attr.starts_with("xmlns:")
+                })
+                .unwrap_or(false);
+            let is_known_schema_host =
+                after.starts_with("schemas.microsoft.com/") || after.starts_with("www.w3.org/");
+            if !(is_xmlns_attr && is_known_schema_host) {
+                return true;
+            }
+            offset = pos + scheme.len();
+        }
+    }
+    false
+}
+
+/// Inspect `.url`, `.scf`, `desktop.ini`, `.webloc`, `.inetloc`, `.library-ms`, and `.searchconnector-ms`
+/// payloads for UNC/NTLM credential-theft leaks, WebDAV attacks, dangerous protocol handlers (`ms-msdt:`,
+/// `search-ms:`, `javascript:`, `vbscript:`, `file:///`), and suspicious shortcut directives (supports
+/// UTF-8, UTF-16LE, UTF-16BE, XML entities, spaces around `=`, and `\\?\UNC\` paths).
 fn inspect_shortcut_vector_bytes(
     norm_path: &str,
     bytes: &[u8],
@@ -1303,8 +1392,9 @@ fn inspect_shortcut_vector_bytes(
     let is_url = ext == "url";
     let is_scf = ext == "scf";
     let is_mac_loc = ext == "webloc" || ext == "inetloc";
+    let is_win_lib = ext == "library-ms" || ext == "searchconnector-ms";
 
-    if !is_desktop_ini && !is_url && !is_scf && !is_mac_loc {
+    if !is_desktop_ini && !is_url && !is_scf && !is_mac_loc && !is_win_lib {
         return None;
     }
 
@@ -1316,8 +1406,12 @@ fn inspect_shortcut_vector_bytes(
         "URL"
     } else if ext == "webloc" {
         "WEBLOC"
-    } else {
+    } else if ext == "inetloc" {
         "INETLOC"
+    } else if ext == "library-ms" {
+        "LIBRARY-MS"
+    } else {
+        "SEARCHCONNECTOR-MS"
     };
 
     let slice = &bytes[..bytes.len().min(64 * 1024)];
@@ -1333,8 +1427,15 @@ fn inspect_shortcut_vector_bytes(
     } else {
         String::new()
     };
+    let xml_decoded_lower = if is_win_lib || is_mac_loc {
+        decode_xml_text(slice)
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
-    let streams = [&utf8_lower, &utf16_even, &utf16_odd];
+    let streams = [&utf8_lower, &utf16_even, &utf16_odd, &xml_decoded_lower];
     let contains_any = |needle: &str| streams.iter().any(|s| s.contains(needle));
 
     let mut critical_hits: Vec<&'static str> = Vec::new();
@@ -1354,6 +1455,20 @@ fn inspect_shortcut_vector_bytes(
     }
     if contains_any("vbscript:") {
         critical_hits.push("vbscript:");
+    }
+    if is_win_lib {
+        if contains_any(r"\\") && !critical_hits.contains(&r"UNC/NTLM (\\ hoặc \\?\UNC\ hoặc file://host)") {
+            critical_hits.push(r"UNC (\\)");
+        }
+        if contains_any("davwwwroot") {
+            critical_hits.push("DavWWWRoot");
+        }
+        if contains_any("webdav") {
+            critical_hits.push("WebDAV");
+        }
+        if streams.iter().any(|s| has_non_schema_http_url(s)) {
+            critical_hits.push("http(s):// WebDAV/NTLM");
+        }
     }
 
     if contains_any("file:///") {
@@ -1424,7 +1539,7 @@ fn inspect_shortcut_vector_bytes(
             ThreatSeverity::Critical,
             format!("{}/UNC-Hijack", tag),
             format!(
-                "Phát hiện tệp lối tắt/cấu hình {} chứa vector rò rỉ NTLM/UNC hoặc chiếm quyền giao thức nguy hiểm ({}).",
+                "Phát hiện tệp lối tắt/cấu hình {} chứa vector rò rỉ NTLM/UNC/WebDAV hoặc chiếm quyền giao thức nguy hiểm ({}).",
                 tag,
                 critical_hits.join(", ")
             ),

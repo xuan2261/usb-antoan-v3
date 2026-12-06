@@ -354,17 +354,18 @@ pub fn render_entry_content(
             }
             // Escape '%' as '%%' inside .cmd batch files so env-var expansion cannot trigger.
             let escaped = trimmed.replace('%', "%%");
-            let is_gui_binary = exe_path
-                .file_name()
-                .and_then(|n| n.to_str())
+            let is_gui_binary = trimmed
+                .trim_end_matches(['\\', '/'])
+                .rsplit(['\\', '/'])
+                .next()
                 .is_some_and(|n| n.eq_ignore_ascii_case("USBAnToan_v3.exe"));
             let launch_line = if is_gui_binary {
-                format!("start \"\" \"{escaped}\" --watch-bg\r\n")
+                format!("if exist \"{escaped}\" start \"\" \"{escaped}\" --watch-bg\r\n")
             } else {
-                format!("start \"\" /min \"{escaped}\" watch\r\n")
+                format!("if exist \"{escaped}\" start \"\" /min \"{escaped}\" watch\r\n")
             };
             Ok(format!(
-                "@echo off\r\nchcp 65001 >nul\r\nREM USB An Toan v3.3 - Auto-Guard user-level startup (zero-admin)\r\n{launch_line}"
+                "@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\nREM USB An Toan v3.3 - Auto-Guard user-level startup (zero-admin)\r\n{launch_line}"
             ))
         }
         AutostartPlatform::MacOs => {
@@ -465,9 +466,9 @@ mod tests {
             .ends_with(WINDOWS_STARTUP_FILENAME));
 
         let content = fs::read_to_string(&entry).expect("read cmd");
-        assert!(content.starts_with("@echo off\r\nchcp 65001 >nul\r\n"));
+        assert!(content.starts_with("@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\n"));
         assert!(content.contains(
-            "start \"\" /min \"C:\\Program Files\\USB An Toan\\100%%Clean\\usbat-cli.exe\" watch\r\n"
+            "if exist \"C:\\Program Files\\USB An Toan\\100%%Clean\\usbat-cli.exe\" start \"\" /min \"C:\\Program Files\\USB An Toan\\100%%Clean\\usbat-cli.exe\" watch\r\n"
         ));
 
         let checked = autostart_status_in(AutostartPlatform::Windows, dir.path());
@@ -501,10 +502,38 @@ mod tests {
 
         let content = render_entry_content(AutostartPlatform::Windows, &resolved)
             .expect("render gui autostart");
-        assert!(content.starts_with("@echo off\r\nchcp 65001 >nul\r\n"));
+        assert!(content.starts_with("@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\n"));
+        assert!(content.contains("if exist \""));
         assert!(content.contains("--watch-bg\r\n"));
         assert!(!content.contains(" /b "));
         assert!(!content.contains(" /min "));
+    }
+
+    #[test]
+    fn windows_autostart_preserves_exclamation_escapes_percent_and_guards_if_exist() {
+        let gui_exe = Path::new(r"C:\Users\Dev!\Tools\USBAnToan_v3.exe");
+        let gui_cmd = render_entry_content(AutostartPlatform::Windows, gui_exe)
+            .expect("render windows gui cmd with !");
+        assert_eq!(
+            gui_cmd,
+            "@echo off\r\n\
+             setlocal DisableDelayedExpansion\r\n\
+             chcp 65001 >nul\r\n\
+             REM USB An Toan v3.3 - Auto-Guard user-level startup (zero-admin)\r\n\
+             if exist \"C:\\Users\\Dev!\\Tools\\USBAnToan_v3.exe\" start \"\" \"C:\\Users\\Dev!\\Tools\\USBAnToan_v3.exe\" --watch-bg\r\n"
+        );
+
+        let cli_exe = Path::new(r"C:\Users\Dev!\100%Tools\usbat-cli.exe");
+        let cli_cmd = render_entry_content(AutostartPlatform::Windows, cli_exe)
+            .expect("render windows cli cmd with ! and %");
+        assert_eq!(
+            cli_cmd,
+            "@echo off\r\n\
+             setlocal DisableDelayedExpansion\r\n\
+             chcp 65001 >nul\r\n\
+             REM USB An Toan v3.3 - Auto-Guard user-level startup (zero-admin)\r\n\
+             if exist \"C:\\Users\\Dev!\\100%%Tools\\usbat-cli.exe\" start \"\" /min \"C:\\Users\\Dev!\\100%%Tools\\usbat-cli.exe\" watch\r\n"
+        );
     }
 
     #[test]

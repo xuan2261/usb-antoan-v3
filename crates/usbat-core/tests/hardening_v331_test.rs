@@ -43,11 +43,12 @@ use usbat_core::shield::{
     ThreatKind, ThreatSeverity,
 };
 use usbat_core::vault::{
-    clean_usb, default_personal_key_dir, ensure_personal_keypair, oneclick_protect,
-    safe_copy_from_usb, scan_usb, seal_usb, SafeCopyOptions, ScanVerdict,
+    clean_usb, default_personal_key_dir, ensure_personal_keypair, list_quarantine,
+    oneclick_protect, restore_from_quarantine, safe_copy_from_usb, scan_usb, seal_usb,
+    SafeCopyOptions, ScanVerdict,
 };
 #[cfg(unix)]
-use usbat_core::vault::{oneclick_scan_and_clean, restore_from_quarantine};
+use usbat_core::vault::oneclick_scan_and_clean;
 use usbat_core::MANIFEST_FILENAME;
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());
@@ -707,3 +708,319 @@ fn audit_logger_locking_concurrent_appends_bitlocker_and_mount_hardening() {
         &mut visited2
     ));
 }
+
+#[test]
+fn v333_bug01_quarantined_macos_bundle_dirs_listed_and_restored_safely() {
+    let usb = tempdir().unwrap();
+
+    // 1. Quarantine EvilApp.app directory bundle + Helper.workflow bundle
+    let app_macos = usb.path().join("EvilApp.app/Contents/MacOS");
+    fs::create_dir_all(&app_macos).unwrap();
+    fs::write(app_macos.join("run"), b"#!/bin/sh\necho payload\n").unwrap();
+    fs::write(
+        usb.path().join("EvilApp.app/Contents/Info.plist"),
+        b"<plist><dict><key>CFBundleName</key><string>EvilApp</string></dict></plist>",
+    )
+    .unwrap();
+
+    let wf_dir = usb.path().join("Helper.workflow/Contents");
+    fs::create_dir_all(&wf_dir).unwrap();
+    fs::write(wf_dir.join("document.wflow"), b"<plist/>").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(app_macos.join("run"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let clean = clean_usb(usb.path(), None).unwrap();
+    assert_eq!(clean.quarantined_count, 2);
+    assert!(!usb.path().join("EvilApp.app").exists());
+    assert!(!usb.path().join("Helper.workflow").exists());
+
+    // 2. list_quarantine MUST list both bundle directories with deterministic SHA-256 and byte sums
+    let listed = list_quarantine(usb.path()).unwrap();
+    assert_eq!(listed.len(), 2);
+    let app_item = listed
+        .iter()
+        .find(|i| i.quarantine_name.contains("EvilApp"))
+        .expect("EvilApp.app bundle must appear in list_quarantine");
+    let expected_app_bytes = b"#!/bin/sh\necho payload\n".len()
+        + b"<plist><dict><key>CFBundleName</key><string>EvilApp</string></dict></plist>".len();
+    assert_eq!(app_item.size_bytes, expected_app_bytes as u64);
+    assert_eq!(app_item.sha256.len(), 64);
+
+    let wf_item = listed
+        .iter()
+        .find(|i| i.quarantine_name.contains("Helper"))
+        .expect("Helper.workflow bundle must appear in list_quarantine");
+    assert_eq!(wf_item.size_bytes, b"<plist/>".len() as u64);
+
+    // 3. restore_from_quarantine restores full directory tree without losing files or keeping +x bits
+    let rep_app =
+        restore_from_quarantine(usb.path(), &app_item.quarantine_name, Some("EvilApp.app"))
+            .unwrap();
+    assert_eq!(rep_app.restored_to, "EvilApp.app");
+    let restored_run = usb.path().join("EvilApp.app/Contents/MacOS/run");
+    let restored_plist = usb.path().join("EvilApp.app/Contents/Info.plist");
+    assert_eq!(fs::read(&restored_run).unwrap(), b"#!/bin/sh\necho payload\n");
+    assert!(restored_plist.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&restored_run).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o111, 0, "Restored bundle file must have zero execute bits");
+    }
+
+    // 4. Collision-safe restore when target directory already exists
+    fs::create_dir_all(usb.path().join("Restored.workflow")).unwrap();
+    let rep_wf = restore_from_quarantine(
+        usb.path(),
+        &wf_item.quarantine_name,
+        Some("Restored.workflow"),
+    )
+    .unwrap();
+    assert_eq!(rep_wf.restored_to, "Restored_restored_1.workflow");
+    assert!(usb
+        .path()
+        .join("Restored_restored_1.workflow/Contents/document.wflow")
+        .is_file());
+    assert!(list_quarantine(usb.path()).unwrap().is_empty());
+
+    // 5. Reject quarantined bundle containing an internal symlink (fail-closed, zero partial output)
+    #[cfg(unix)]
+    {
+        let external = tempdir().unwrap();
+        let secret = external.path().join("host_secret.txt");
+        fs::write(&secret, b"TOP_SECRET").unwrap();
+
+        let q_bundle = usb.path().join(".usbat_quarantine/sneaky_bundle.quarantined/Contents");
+        fs::create_dir_all(&q_bundle).unwrap();
+        fs::write(q_bundle.join("ok.txt"), b"ok").unwrap();
+        std::os::unix::fs::symlink(&secret, q_bundle.join("escape_link")).unwrap();
+
+        let err = restore_from_quarantine(
+            usb.path(),
+            "sneaky_bundle.quarantined",
+            Some("Sneaky.app"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Err02InvalidInput);
+        assert!(!usb.path().join("Sneaky.app").exists());
+        assert!(usb
+            .path()
+            .join(".usbat_quarantine/sneaky_bundle.quarantined")
+            .exists());
+    }
+}
+
+#[test]
+fn v333_bug02_safe_copy_collision_and_windows_reserved_path_hardening() {
+    let usb = tempdir().unwrap();
+    let dest = tempdir().unwrap();
+
+    // Clean BaoCao.docx + weaponized BaoCao.docm + internal-space doc "Bao Cao 2026.docx"
+    let clean_docx = build_zip_bytes(&[
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        (
+            "word/document.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Clean DOCX</w:t></w:r></w:p></w:body></w:document>"#,
+        ),
+    ]);
+    let weaponized_docm = build_zip_bytes(&[
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/><Override PartName="/word/document.xml" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/><Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/></Relationships>"#,
+        ),
+        (
+            "word/document.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Disarmed DOCM</w:t></w:r></w:p></w:body></w:document>"#,
+        ),
+        ("word/vbaProject.bin", b"\xD0\xCF\x11\xE0FAKE_VBA_MACRO"),
+    ]);
+
+    fs::write(usb.path().join("BaoCao.docx"), &clean_docx).unwrap();
+    fs::write(usb.path().join("BaoCao.docm"), &weaponized_docm).unwrap();
+    fs::write(usb.path().join("Bao Cao 2026.docx"), &clean_docx).unwrap();
+
+    // On Unix/macOS hosts, attackers/users can also plant Windows-illegal filenames on USB
+    #[cfg(unix)]
+    {
+        fs::write(usb.path().join("CON.txt"), b"dos device").unwrap();
+        fs::write(usb.path().join("NUL.pdf"), b"%PDF-1.7\n").unwrap();
+        fs::write(usb.path().join("trailing_dot."), b"bad trailing dot").unwrap();
+        fs::write(usb.path().join("trailing_space "), b"bad trailing space").unwrap();
+        fs::write(usb.path().join("ads:stream.txt"), b"ntfs ads colon").unwrap();
+        fs::write(usb.path().join("COM\u{00B9}.txt"), b"superscript com1").unwrap();
+    }
+
+    let report = safe_copy_from_usb(usb.path(), dest.path(), &SafeCopyOptions::default()).unwrap();
+    assert_eq!(report.disarmed_count, 1);
+    assert_eq!(report.copied_count, 2); // BaoCao.docx + "Bao Cao 2026.docx"
+
+    assert!(dest.path().join("BaoCao.docx").is_file());
+    assert!(dest.path().join("BaoCao_2.docx").is_file());
+    assert!(dest.path().join("Bao Cao 2026.docx").is_file());
+    assert!(inspect_file_bytes("BaoCao.docx", &fs::read(dest.path().join("BaoCao.docx")).unwrap()).is_empty());
+    assert!(inspect_file_bytes("BaoCao_2.docx", &fs::read(dest.path().join("BaoCao_2.docx")).unwrap()).is_empty());
+
+    let dest_rels: Vec<&str> = report
+        .items
+        .iter()
+        .filter_map(|i| i.dest_rel.as_deref())
+        .collect();
+    assert!(dest_rels.contains(&"BaoCao.docx"));
+    assert!(dest_rels.contains(&"BaoCao_2.docx"));
+    assert!(dest_rels.contains(&"Bao Cao 2026.docx"));
+
+    #[cfg(unix)]
+    {
+        assert_eq!(report.blocked_count, 6);
+        for blocked_name in [
+            "CON.txt",
+            "NUL.pdf",
+            "trailing_dot.",
+            "trailing_space ",
+            "ads:stream.txt",
+            "COM\u{00B9}.txt",
+        ] {
+            assert!(
+                report
+                    .items
+                    .iter()
+                    .any(|i| i.source_rel == blocked_name && i.status == "BLOCKED" && i.dest_rel.is_none()),
+                "Expected '{}' to be BLOCKED gracefully in safe_copy_from_usb",
+                blocked_name
+            );
+        }
+    }
+
+    // Verify restore_from_quarantine also rejects Windows reserved/trailing/ADS dest_rel on all OSes
+    let q_dir = usb.path().join(".usbat_quarantine");
+    fs::create_dir_all(&q_dir).unwrap();
+    fs::write(q_dir.join("ok.quarantined"), b"data").unwrap();
+    for bad_dest in [
+        "CON.txt",
+        "NUL.pdf",
+        "CLOCK$.bin",
+        "COM\u{00B9}.txt",
+        "LPT\u{00B2}.docx",
+        "trailing_dot.",
+        "bad_dir /file.txt",
+        "ads:stream.txt",
+    ] {
+        let err = restore_from_quarantine(usb.path(), "ok.quarantined", Some(bad_dest))
+            .expect_err(&format!("Expected restore dest '{}' to be rejected", bad_dest));
+        assert_eq!(err.code, ErrorCode::Err02InvalidInput);
+    }
+}
+
+#[test]
+fn v333_bug05a_shield_catches_new_vectors_on_disk_and_in_zip() {
+    // 1. .library-ms & .searchconnector-ms: plain XML -> High, WebDAV/UNC/http/https/DavWWWRoot -> Critical
+    let plain_lib = br#"<?xml version="1.0" encoding="UTF-8"?>
+<libraryDescription xmlns="http://schemas.microsoft.com/windows/2009/library">
+  <searchConnectorDescriptionList><searchConnectorDescription><simpleLocation><url>knownfolder:{FDD39AD0-238F-46AF-ADB4-6C85480369C7}</url></simpleLocation></searchConnectorDescription></searchConnectorDescriptionList>
+</libraryDescription>"#;
+    let f_lib_plain = inspect_file_bytes("Docs.library-ms", plain_lib);
+    assert!(f_lib_plain.iter().any(|f| {
+        f.kind == ThreatKind::MaliciousShortcutLnk
+            && f.severity == ThreatSeverity::High
+            && f.quarantine_recommended
+    }));
+
+    for evil_lib in [
+        br#"<libraryDescription><searchConnectorDescriptionList><searchConnectorDescription><simpleLocation><url>http://attacker.example/webdav/payload</url></simpleLocation></searchConnectorDescription></searchConnectorDescriptionList></libraryDescription>"#.as_slice(),
+        br#"<libraryDescription><searchConnectorDescriptionList><searchConnectorDescription><simpleLocation><url>https://evil.example/share</url></simpleLocation></searchConnectorDescription></searchConnectorDescriptionList></libraryDescription>"#.as_slice(),
+        br#"<libraryDescription><searchConnectorDescriptionList><searchConnectorDescription><simpleLocation><url>\\10.0.0.5\DavWWWRoot\share</url></simpleLocation></searchConnectorDescription></searchConnectorDescriptionList></libraryDescription>"#.as_slice(),
+        br#"<libraryDescription><searchConnectorDescriptionList><searchConnectorDescription><simpleLocation><url>\\?\UNC\evil.local\share</url></simpleLocation></searchConnectorDescription></searchConnectorDescriptionList></libraryDescription>"#.as_slice(),
+        br#"<libraryDescription><searchConnectorDescriptionList><searchConnectorDescription><simpleLocation><url>file://192.168.1.50/share</url></simpleLocation></searchConnectorDescription></searchConnectorDescriptionList></libraryDescription>"#.as_slice(),
+    ] {
+        let f_lib_crit = inspect_file_bytes("Trap.library-ms", evil_lib);
+        assert!(
+            f_lib_crit.iter().any(|f| {
+                f.kind == ThreatKind::MaliciousShortcutLnk
+                    && f.severity == ThreatSeverity::Critical
+                    && f.quarantine_recommended
+            }),
+            "Expected Critical WebDAV/UNC .library-ms finding for {:?}",
+            String::from_utf8_lossy(evil_lib)
+        );
+    }
+
+    let evil_sc = br#"<searchConnectorDescription xmlns="http://schemas.microsoft.com/windows/2009/searchConnector"><simpleLocation><url>\\attacker.local\share</url></simpleLocation></searchConnectorDescription>"#;
+    assert!(inspect_file_bytes("Search.searchconnector-ms", evil_sc)
+        .iter()
+        .any(|f| {
+            f.kind == ThreatKind::MaliciousShortcutLnk
+                && f.severity == ThreatSeverity::Critical
+                && f.quarantine_recommended
+        }));
+
+    // 2. All newly covered executable/script/MotW/macOS extensions directly on disk AND inside .zip
+    let expected_cases: &[(&str, ThreatKind, ThreatSeverity)] = &[
+        ("App.appimage", ThreatKind::ExecutableBinary, ThreatSeverity::Critical),
+        ("Admin.msc", ThreatKind::DangerousScript, ThreatSeverity::High),
+        ("Fix.diagcab", ThreatKind::DangerousScript, ThreatSeverity::High),
+        ("Settings.settingcontent-ms", ThreatKind::DangerousScript, ThreatSeverity::High),
+        ("ClickOnce.application", ThreatKind::DangerousScript, ThreatSeverity::High),
+        ("Ref.appref-ms", ThreatKind::DangerousScript, ThreatSeverity::High),
+        ("Pkg.msix", ThreatKind::DangerousScript, ThreatSeverity::High),
+        ("Bundle.msixbundle", ThreatKind::DangerousScript, ThreatSeverity::High),
+        ("Store.appx", ThreatKind::DangerousScript, ThreatSeverity::High),
+        ("Store.appxbundle", ThreatKind::DangerousScript, ThreatSeverity::High),
+        ("Shell.terminal", ThreatKind::DangerousScript, ThreatSeverity::High),
+        ("Docs.library-ms", ThreatKind::MaliciousShortcutLnk, ThreatSeverity::High),
+        ("Find.searchconnector-ms", ThreatKind::MaliciousShortcutLnk, ThreatSeverity::High),
+    ];
+
+    for &(fname, expected_kind, expected_sev) in expected_cases {
+        let direct = inspect_file_bytes(fname, b"<payload/>");
+        assert!(
+            direct.iter().any(|f| {
+                f.kind == expected_kind && f.severity == expected_sev && f.quarantine_recommended
+            }),
+            "Direct scan must catch '{}': {:?}",
+            fname,
+            direct
+        );
+
+        let zip_bytes = build_zip_bytes(&[(fname, b"<payload/>")]);
+        let zipped = inspect_file_bytes("pack.zip", &zip_bytes);
+        let expected_zip_kind = if expected_kind == ThreatKind::ExecutableBinary {
+            ThreatKind::ExecutableBinary
+        } else {
+            ThreatKind::DangerousScript
+        };
+        assert!(
+            zipped.iter().any(|f| f.kind == expected_zip_kind && f.quarantine_recommended),
+            "ZIP inner scan must catch '{}': {:?}",
+            fname,
+            zipped
+        );
+    }
+
+    // 3. Double-extension spoof using new extensions (e.g. .pdf.library-ms, .pdf.appimage)
+    assert!(inspect_file_bytes("Invoice.pdf.library-ms", b"<x/>")
+        .iter()
+        .any(|f| f.kind == ThreatKind::DoubleExtensionSpoof && f.severity == ThreatSeverity::Critical));
+    assert!(inspect_file_bytes("Report.pdf.appimage", b"ELF")
+        .iter()
+        .any(|f| f.kind == ThreatKind::DoubleExtensionSpoof && f.severity == ThreatSeverity::Critical));
+}
+

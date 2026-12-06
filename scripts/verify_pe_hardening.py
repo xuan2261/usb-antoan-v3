@@ -11,7 +11,7 @@ Inspects Windows PE (.exe) binaries using `pefile` and enforces release hardenin
   6. Zero RWX sections (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)
   7. Embedded RT_MANIFEST with requestedExecutionLevel (optionally matching --expected-uac),
      PerMonitorV2, and Win10/11 supportedOS
-  8. Embedded VS_VERSIONINFO matching --expected-version (default 3.3.2.0),
+  8. Embedded VS_VERSIONINFO matching --expected-version (default 3.3.3.0),
      --expected-company (default USBAnToan), and --expected-product (default "USB An Toan v3.3")
   9. Import table hygiene: 0 non-Windows runtime DLLs (fails on MSVBVM60, libgcc_s_*,
      libwinpthread-*, libstdc++-*, or any non-inbox DLL)
@@ -810,8 +810,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--expected-version",
-        default="3.3.2.0",
-        help="Expected VS_VERSIONINFO 4-part version (default: 3.3.2.0)",
+        default="3.3.3.0",
+        help="Expected VS_VERSIONINFO 4-part version (default: 3.3.3.0)",
     )
     parser.add_argument(
         "--expected-company",

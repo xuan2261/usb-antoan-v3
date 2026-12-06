@@ -1,4 +1,4 @@
-//! 100% Offline Embedded Ultra-Simple 1-Click Local Web UI for **USB An Toàn v3.3.2**.
+//! 100% Offline Embedded Ultra-Simple 1-Click Local Web UI for **USB An Toàn v3.3.3**.
 //!
 //! Design goals:
 //! - Single centered column (`max-width: 680px`), calm light/dark neutral slate palette, WCAG AA contrast (>= 4.5:1 everywhere).

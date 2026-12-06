@@ -17,14 +17,14 @@ use usbat_core::vault::{
 };
 use usbat_core::TOOL_VERSION;
 
-pub const HEADER_TITLE_SIMPLE_VI: &str = "USB An Toàn v3.3.2 — Đơn giản, An toàn, 1 Chạm";
+pub const HEADER_TITLE_SIMPLE_VI: &str = "USB An Toàn v3.3.3 — Đơn giản, An toàn, 1 Chạm";
 pub const HEADER_SUBTITLE_SIMPLE_VI: &str =
     "Cắm USB → Chọn ổ → Bấm 1 nút là xong  •  Tự quét an toàn khi cắm USB";
 pub const HEADER_SUBTITLE_ADVANCED_VI: &str =
     "Chế độ Nâng cao  •  Kho Cách Ly • NTFS ACL • BitLocker • Ed25519";
 
 pub const SECURITY_BOUNDARY_BANNER_VI: &str =
-    "USB AN TOÀN v3.3.2 (ĐƠN GIẢN 1-CHẠM & NÂNG CAO): Auto-Guard tự quét khi cắm USB + Bảo vệ chống giả mạo + Kho Cách Ly/Khôi phục + Lấy tài liệu sạch + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
+    "USB AN TOÀN v3.3.3 (ĐƠN GIẢN 1-CHẠM & NÂNG CAO): Auto-Guard tự quét khi cắm USB + Bảo vệ chống giả mạo + Kho Cách Ly/Khôi phục + Lấy tài liệu sạch + Cấp phát NTFS ACL. Chỉ khóa chống ghi phần cứng mới chặn tuyệt đối máy lạ ghi lên USB.";
 
 #[allow(dead_code)]
 pub fn format_header_title_simple() -> String {
@@ -36,7 +36,7 @@ pub fn format_window_title() -> String {
 }
 
 // ============================================================================
-// v3.3.2 Shared Simple (660x470) & Expanded Advanced (860x740) DIP Layout
+// v3.3.3 Shared Simple (660x470) & Expanded Advanced (860x740) DIP Layout
 // ============================================================================
 
 pub const SIMPLE_CLIENT_W: i32 = 660;
@@ -974,7 +974,7 @@ pub fn render_windows_autostart_cmd(gui_exe: &Path) -> Result<String, String> {
     }
     let escaped = trimmed.replace('%', "%%");
     Ok(format!(
-        "@echo off\r\nchcp 65001 >nul\r\nstart \"\" \"{escaped}\" --watch-bg\r\n"
+        "@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\nif exist \"{escaped}\" start \"\" \"{escaped}\" --watch-bg\r\n"
     ))
 }
 
@@ -1245,7 +1245,7 @@ pub fn format_auto_guard_notification(report: &ScanReport) -> (String, String) {
 }
 
 // ============================================================================
-// v3.3.2 Simple 1-Click Mode Plain-Vietnamese Formatters & Provision Defaults
+// v3.3.3 Simple 1-Click Mode Plain-Vietnamese Formatters & Provision Defaults
 // ============================================================================
 
 pub const EMPTY_DRIVE_VERDICT_VI: &str =
@@ -1824,13 +1824,14 @@ mod tests {
     }
 
     #[test]
-    fn window_title_and_banner_reference_v332() {
-        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.3.2"));
+    fn window_title_and_banner_reference_v333() {
+        assert_eq!(TOOL_VERSION, "3.3.3");
+        assert!(SECURITY_BOUNDARY_BANNER_VI.contains("v3.3.3"));
         assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Auto-Guard"));
         assert!(SECURITY_BOUNDARY_BANNER_VI.contains("Kho Cách Ly"));
         assert_eq!(
             HEADER_TITLE_SIMPLE_VI,
-            "USB An Toàn v3.3.2 — Đơn giản, An toàn, 1 Chạm"
+            "USB An Toàn v3.3.3 — Đơn giản, An toàn, 1 Chạm"
         );
         assert_eq!(format_header_title_simple(), HEADER_TITLE_SIMPLE_VI);
         assert_eq!(
@@ -2465,7 +2466,7 @@ mod tests {
         let content = fs::read_to_string(&expected_path).expect("read startup cmd");
         assert_eq!(
             content,
-            "@echo off\r\nchcp 65001 >nul\r\nstart \"\" \"C:\\Program Files\\USB An Toan\\100%%Clean\\USBAnToan_v3.exe\" --watch-bg\r\n"
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\nif exist \"C:\\Program Files\\USB An Toan\\100%%Clean\\USBAnToan_v3.exe\" start \"\" \"C:\\Program Files\\USB An Toan\\100%%Clean\\USBAnToan_v3.exe\" --watch-bg\r\n"
         );
 
         let disabled = set_windows_autostart_in(&appdata, gui_exe, false)
@@ -2479,6 +2480,17 @@ mod tests {
             .expect("idempotent disable"));
 
         let _ = fs::remove_dir_all(&appdata);
+    }
+
+    #[test]
+    fn windows_autostart_preserves_exclamation_and_guards_missing_exe() {
+        let exe = Path::new(r"C:\Users\Dev!\Tools\100%Safe!App\USBAnToan_v3.exe");
+        let cmd = render_windows_autostart_cmd(exe).expect("render cmd with ! and %");
+        assert!(cmd.contains("setlocal DisableDelayedExpansion\r\n"));
+        assert!(cmd.contains("chcp 65001 >nul\r\n"));
+        assert!(cmd.contains(
+            "if exist \"C:\\Users\\Dev!\\Tools\\100%%Safe!App\\USBAnToan_v3.exe\" start \"\" \"C:\\Users\\Dev!\\Tools\\100%%Safe!App\\USBAnToan_v3.exe\" --watch-bg\r\n"
+        ));
     }
 
     #[test]

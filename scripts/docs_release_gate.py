@@ -17,7 +17,7 @@ Rules enforced:
   - OPSEC-DOCX-META    : DOCX metadata leaks (dc:creator / cp:lastModifiedBy / Office 2010 EOL AppVersion 14.x)
   - LEGACY-WIN7-32BIT  : Banned provisioner claim requiring Windows 7 32-bit
   - LEGACY-RECYCLER    : Banned recommendation of WinXP RECYCLER folder instead of $RECYCLE.BIN
-  - VERSION-DRIFT      : Mismatched product version strings vs Single Source of Truth (default: 3.3.2)
+  - VERSION-DRIFT      : Mismatched product version strings vs Single Source of Truth (default: 3.3.3)
 
 Exit codes:
   0 = PASS (0 violations)
@@ -217,6 +217,7 @@ def _is_historical_doc(fpath: Path) -> bool:
             "contract_v33.md",
             "contract_v331.md",
             "contract_v332.md",
+            "contract_v333.md",
         }:
             return True
     return False
@@ -239,7 +240,7 @@ def _is_deploy_or_ops_file(fpath: Path) -> bool:
 
 
 def _matches_canonical_version(text: str, expected_version: str) -> bool:
-    """Return True if text contains exact expected_version (e.g. 3.3.2) or canonical product major.minor (e.g. v3.3)."""
+    """Return True if text contains exact expected_version (e.g. 3.3.3) or canonical product major.minor (e.g. v3.3)."""
     if expected_version in text:
         return True
     parts = expected_version.split(".")
@@ -526,7 +527,7 @@ def _scan_line(
                 )
             )
 
-    # 8. Version drift against Single Source of Truth (default 3.3.2)
+    # 8. Version drift against Single Source of Truth (default 3.3.3)
     for m in RE_V24_BUILD.finditer(line):
         violations.append(
             Violation(
@@ -767,7 +768,7 @@ def _scan_docx_file(
 
 def run_gate(
     paths: List[str],
-    expected_version: str = "3.3.2",
+    expected_version: str = "3.3.3",
     strict: bool = False,
     include_code: bool = False,
 ) -> Tuple[List[Path], List[Violation]]:
@@ -893,8 +894,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--expected-version",
-        default="3.3.2",
-        help="Single Source of Truth version string (default: 3.3.2)",
+        default="3.3.3",
+        help="Single Source of Truth version string (default: 3.3.3)",
     )
     parser.add_argument(
         "--strict",

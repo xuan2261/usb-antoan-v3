@@ -142,6 +142,37 @@ impl Drop for WatchInstanceLock {
 }
 
 fn default_watch_lock_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(dir) = env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .or_else(|| env::var_os("APPDATA").filter(|v| !v.is_empty()))
+        {
+            return PathBuf::from(dir).join("USBAnToan").join("watch.lock");
+        }
+        if let Some(profile) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return PathBuf::from(profile).join(".usbat").join("watch.lock");
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            if let Ok(meta) = fs::symlink_metadata(&runtime_dir) {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    return runtime_dir.join("usbat_watch.lock");
+                }
+            }
+        }
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join(".usbat").join("watch.lock");
+        }
+    }
+
     let raw_user = env::var("USERNAME")
         .or_else(|_| env::var("USER"))
         .unwrap_or_else(|_| "user".to_string());
@@ -199,8 +230,29 @@ fn is_unix_pid_alive(pid: u32) -> bool {
 }
 
 fn acquire_watch_lock_at(lock_path: &Path) -> Result<WatchInstanceLock, String> {
-    if let Some(parent) = lock_path.parent() {
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(meta) = fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Từ chối khóa phiên Auto-Guard vì thư mục chứa '{}' là liên kết tượng trưng (symlink).",
+                    parent.display()
+                ));
+            }
+        }
         let _ = fs::create_dir_all(parent);
+        if let Ok(meta) = fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "Thư mục chứa khóa phiên Auto-Guard '{}' không hợp lệ.",
+                    parent.display()
+                ));
+            }
+        }
+        #[cfg(not(windows))]
+        if parent.file_name().and_then(|s| s.to_str()) == Some(".usbat") {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
 
     #[cfg(windows)]
@@ -1122,6 +1174,30 @@ mod tests {
             fs::write(&lock_path, "99999999\n").expect("write stale pid");
             let guard2 = acquire_watch_lock_at(&lock_path).expect("stale lock recovers");
             drop(guard2);
+        }
+    }
+
+    #[test]
+    fn default_watch_lock_path_prefers_user_private_dir_and_rejects_symlink_parent() {
+        let p = default_watch_lock_path();
+        assert!(p.is_absolute());
+        assert_ne!(
+            p.parent().map(|d| d.to_path_buf()),
+            Some(env::temp_dir()),
+            "lockfile must prefer user-private directory over shared temp_dir when HOME/LOCALAPPDATA is available: {}",
+            p.display()
+        );
+
+        #[cfg(unix)]
+        {
+            let dir = tempdir().expect("symlink parent tempdir");
+            let real_dir = dir.path().join("real");
+            let link_dir = dir.path().join("link_parent");
+            fs::create_dir_all(&real_dir).expect("mkdir real");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink parent");
+            let err = acquire_watch_lock_at(&link_dir.join("watch.lock"))
+                .expect_err("must reject symlink parent");
+            assert!(err.contains("symlink"));
         }
     }
 }

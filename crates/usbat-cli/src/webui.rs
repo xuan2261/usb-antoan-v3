@@ -1568,7 +1568,20 @@ fn is_dangerous_system_root(raw: &str) -> bool {
     let norm = normalize_slash_path(raw);
     let lower = norm.to_ascii_lowercase();
 
-    if lower == "/" || lower == "c:/" {
+    if matches!(
+        lower.as_str(),
+        "/"
+            | "c:/"
+            | "/home"
+            | "/users"
+            | "c:/users"
+            | "/tmp"
+            | "/var/tmp"
+            | "/private/tmp"
+            | "/var"
+            | "/private"
+            | "/private/var"
+    ) {
         return true;
     }
 
@@ -1581,12 +1594,16 @@ fn is_dangerous_system_root(raw: &str) -> bool {
         "/lib",
         "/lib64",
         "/boot",
+        "/proc",
+        "/sys",
+        "/dev",
         "/system",
         "/library",
         "/applications",
         "c:/windows",
         "c:/program files",
         "c:/program files (x86)",
+        "c:/programdata",
     ];
 
     if OS_PREFIXES
@@ -1597,7 +1614,13 @@ fn is_dangerous_system_root(raw: &str) -> bool {
     }
 
     // Also block active Windows OS system directories if OS is installed on a non-C: drive.
-    for env_key in ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"] {
+    for env_key in [
+        "SystemRoot",
+        "WINDIR",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ] {
         if let Some(val) = env::var_os(env_key).filter(|v| !v.is_empty()) {
             let env_norm = normalize_slash_path(&val.to_string_lossy()).to_ascii_lowercase();
             if path_matches_exact_or_prefix(&lower, &env_norm, false) {
@@ -2953,9 +2976,19 @@ mod tests {
         assert!(is_dangerous_system_root("/etc"));
         assert!(is_dangerous_system_root("/etc/."));
         assert!(is_dangerous_system_root("/usr/local"));
+        assert!(is_dangerous_system_root("/proc"));
+        assert!(is_dangerous_system_root("/sys/kernel"));
+        assert!(is_dangerous_system_root("/dev/shm"));
+        assert!(is_dangerous_system_root("/home"));
+        assert!(is_dangerous_system_root("/Users"));
+        assert!(is_dangerous_system_root("/tmp"));
+        assert!(is_dangerous_system_root("/var"));
+        assert!(is_dangerous_system_root("/private/var"));
         assert!(is_dangerous_system_root("/System/Library"));
         assert!(is_dangerous_system_root("/Applications"));
         assert!(is_dangerous_system_root("C:\\"));
+        assert!(is_dangerous_system_root("C:\\Users"));
+        assert!(is_dangerous_system_root("C:\\ProgramData\\App"));
         assert!(is_dangerous_system_root("C:\\Windows\\System32"));
         assert!(is_dangerous_system_root("\\\\?\\C:\\Windows"));
         assert!(is_dangerous_system_root("C:\\Program Files (x86)\\App"));
@@ -2963,6 +2996,8 @@ mod tests {
         assert!(!is_dangerous_system_root("/Volumes/MYUSB"));
         assert!(!is_dangerous_system_root("/media/user/USB"));
         assert!(!is_dangerous_system_root("/tmp/usbat_test"));
+        assert!(!is_dangerous_system_root("/home/alice/usbat_sandbox"));
+        assert!(!is_dangerous_system_root("/private/var/folders/ab/cd/T/usbat_sandbox"));
     }
 
     #[test]

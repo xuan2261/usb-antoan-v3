@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  USB An Toan v3.3.2 — Windows Defender Application Control (WDAC / App Control for Business)
+  USB An Toan v3.3.3 — Windows Defender Application Control (WDAC / App Control for Business)
   Removable Media & Unsigned Execution Block Baseline Policy Template.
 
   Security Objective (Closes STR-T2):
@@ -26,7 +26,7 @@
        Internal PKI Code Signing certificate and remove Option 6 (Enabled:Unsigned System Integrity Policy).
 -->
 <SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy" PolicyType="Base Policy">
-  <VersionEx>3.3.2.0</VersionEx>
+  <VersionEx>3.3.3.0</VersionEx>
   <BasePolicyID>{AAF2919F-E65F-4D20-92CA-D154ECACC65C}</BasePolicyID>
   <PolicyID>{AAF2919F-E65F-4D20-92CA-D154ECACC65C}</PolicyID>
   <PlatformID>{2E07F7E4-194C-4D20-B7C9-6F44A6C5A234}</PlatformID>
@@ -189,7 +189,7 @@
     </Setting>
     <Setting Provider="PolicyInfo" Key="Information" ValueName="Id">
       <Value>
-        <String>3.3.2</String>
+        <String>3.3.3</String>
       </Value>
     </Setting>
   </Settings>

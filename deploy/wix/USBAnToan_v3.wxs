@@ -26,11 +26,11 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
 
   <?ifndef ProductVersion ?>
-    <?define ProductVersion = "3.3.2.0" ?>
+    <?define ProductVersion = "3.3.3.0" ?>
   <?endif?>
 
   <?ifndef DisplayVersion ?>
-    <?define DisplayVersion = "3.3.2" ?>
+    <?define DisplayVersion = "3.3.3" ?>
   <?endif?>
 
   <?ifndef BinDir ?>

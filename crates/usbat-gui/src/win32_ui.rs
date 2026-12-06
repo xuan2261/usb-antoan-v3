@@ -60,14 +60,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_VOLUME, DC_HASDEFID, DEV_BROADCAST_HDR,
     DEV_BROADCAST_VOLUME, DM_GETDEFID, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
     ES_UPPERCASE, GWLP_USERDATA, HICON, HMENU, IDCANCEL, IDC_ARROW, IDOK, IDYES, IMAGE_ICON,
-    LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL,
-    LR_DEFAULTSIZE, LR_SHARED, MB_DEFBUTTON1, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_PAINT,
-    WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL,
+    LB_SETHORIZONTALEXTENT, LB_SETCURSEL, LR_DEFAULTSIZE, LR_SHARED, MB_DEFBUTTON1,
+    MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DEVICECHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
+    WS_HSCROLL, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use usbat_core::backend::default_backend;
@@ -962,14 +963,19 @@ struct WatchBgState {
     alerts: Arc<Mutex<VecDeque<BgAlert>>>,
 }
 
-unsafe fn show_watch_bg_balloon(hwnd: HWND, st: &mut WatchBgState, alert: &BgAlert) {
+unsafe fn show_watch_bg_balloon(
+    hwnd: HWND,
+    app_icon: HICON,
+    was_added: bool,
+    alert: &BgAlert,
+) -> bool {
     let mut nid: NOTIFYICONDATAW = zeroed();
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO | NIF_MESSAGE;
     nid.uCallbackMessage = WM_APP_BG_TRAY;
-    nid.hIcon = st.app_icon;
+    nid.hIcon = app_icon;
     nid.dwInfoFlags = if alert.is_critical {
         NIIF_ERROR
     } else {
@@ -980,25 +986,27 @@ unsafe fn show_watch_bg_balloon(hwnd: HWND, st: &mut WatchBgState, alert: &BgAle
     copy_wide_truncated(&mut nid.szInfoTitle, &alert.title);
     copy_wide_truncated(&mut nid.szInfo, &alert.body);
 
-    if st.tray_added {
+    let now_added = if was_added {
         if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
-            st.tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+            Shell_NotifyIconW(NIM_ADD, &nid) != 0
+        } else {
+            true
         }
     } else {
-        st.tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+        Shell_NotifyIconW(NIM_ADD, &nid) != 0
+    };
+    if IsWindow(hwnd) != 0 {
+        SetTimer(hwnd, TIMER_WATCH_BG_HIDE, 12_000, None);
     }
-    SetTimer(hwnd, TIMER_WATCH_BG_HIDE, 12_000, None);
+    now_added
 }
 
-unsafe fn remove_watch_bg_tray(hwnd: HWND, st: &mut WatchBgState) {
-    if st.tray_added {
-        let mut nid: NOTIFYICONDATAW = zeroed();
-        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = 1;
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        st.tray_added = false;
-    }
+unsafe fn remove_watch_bg_tray_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = zeroed();
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
 unsafe extern "system" fn watch_bg_wnd_proc(
@@ -1007,26 +1015,56 @@ unsafe extern "system" fn watch_bg_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WatchBgState;
     match msg {
         WM_APP_BG_ALERT => {
-            if !ptr.is_null() {
-                let st = &mut *ptr;
-                let drained: Vec<BgAlert> = st
-                    .alerts
+            let meta = {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WatchBgState>;
+                ptr.as_ref().and_then(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .map(|st| (st.app_icon, Arc::clone(&st.alerts)))
+                })
+            };
+            if let Some((app_icon, alerts_arc)) = meta {
+                let drained: Vec<BgAlert> = alerts_arc
                     .lock()
                     .map(|mut q| q.drain(..).collect())
                     .unwrap_or_default();
                 for alert in drained {
-                    show_watch_bg_balloon(hwnd, st, &alert);
+                    let was_added = {
+                        let ptr =
+                            GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WatchBgState>;
+                        let Some(cell) = ptr.as_ref() else {
+                            break;
+                        };
+                        cell.try_borrow().map(|st| st.tray_added).unwrap_or(false)
+                    };
+                    let now_added = show_watch_bg_balloon(hwnd, app_icon, was_added, &alert);
+                    let ptr_after =
+                        GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WatchBgState>;
+                    let Some(cell_after) = ptr_after.as_ref() else {
+                        break;
+                    };
+                    if let Ok(mut st) = cell_after.try_borrow_mut() {
+                        st.tray_added = now_added;
+                    }
                 }
             }
             0
         }
         WM_APP_BG_TRAY => {
-            if (lparam as u32) == NIN_BALLOONUSERCLICK && !ptr.is_null() {
-                let st = &mut *ptr;
-                remove_watch_bg_tray(hwnd, st);
+            if (lparam as u32) == NIN_BALLOONUSERCLICK {
+                let had_tray = {
+                    let ptr =
+                        GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WatchBgState>;
+                    ptr.as_ref()
+                        .and_then(|cell| cell.try_borrow_mut().ok())
+                        .map(|mut st| std::mem::replace(&mut st.tray_added, false))
+                        .unwrap_or(false)
+                };
+                if had_tray {
+                    remove_watch_bg_tray_icon(hwnd);
+                }
                 if let Some(exe_w) = current_exe_wide_path() {
                     let _ = ShellExecuteW(
                         null_mut(),
@@ -1043,9 +1081,16 @@ unsafe extern "system" fn watch_bg_wnd_proc(
         WM_TIMER => {
             if wparam == TIMER_WATCH_BG_HIDE {
                 let _ = KillTimer(hwnd, TIMER_WATCH_BG_HIDE);
-                if !ptr.is_null() {
-                    let st = &mut *ptr;
-                    remove_watch_bg_tray(hwnd, st);
+                let had_tray = {
+                    let ptr =
+                        GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WatchBgState>;
+                    ptr.as_ref()
+                        .and_then(|cell| cell.try_borrow_mut().ok())
+                        .map(|mut st| std::mem::replace(&mut st.tray_added, false))
+                        .unwrap_or(false)
+                };
+                if had_tray {
+                    remove_watch_bg_tray_icon(hwnd);
                 }
             }
             0
@@ -1056,11 +1101,21 @@ unsafe extern "system" fn watch_bg_wnd_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_WATCH_BG_HIDE);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WatchBgState>;
             if !ptr.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let mut st = Box::from_raw(ptr);
-                st.stop_flag.store(true, Ordering::SeqCst);
-                remove_watch_bg_tray(hwnd, &mut st);
+                let cell_box = Box::from_raw(ptr);
+                let had_tray = match cell_box.try_borrow_mut() {
+                    Ok(mut st) => {
+                        st.stop_flag.store(true, Ordering::SeqCst);
+                        std::mem::replace(&mut st.tray_added, false)
+                    }
+                    Err(_) => true,
+                };
+                drop(cell_box);
+                if had_tray {
+                    remove_watch_bg_tray_icon(hwnd);
+                }
             }
             PostQuitMessage(0);
             0
@@ -1138,12 +1193,12 @@ pub fn run_watch_bg() {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let alerts = Arc::new(Mutex::new(VecDeque::new()));
-        let bg_state = Box::new(WatchBgState {
+        let bg_state = Box::new(RefCell::new(WatchBgState {
             app_icon,
             tray_added: false,
             stop_flag: Arc::clone(&stop_flag),
             alerts: Arc::clone(&alerts),
-        });
+        }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(bg_state) as isize);
 
         let target_hwnd = SendHwnd::from_hwnd(hwnd);
@@ -3508,6 +3563,7 @@ unsafe fn start_personal_restore_flow(
 // ============================================================================
 
 struct ConfirmDialogState {
+    parent: HWND,
     target_drive: char,
     confirmed: Option<char>,
     closed: bool,
@@ -3671,6 +3727,7 @@ unsafe fn show_destructive_confirm_dialog(
         );
 
         let mut dlg_state = ConfirmDialogState {
+            parent,
             target_drive,
             confirmed: None,
             closed: false,
@@ -3681,11 +3738,8 @@ unsafe fn show_destructive_confirm_dialog(
             edit_input,
         };
 
-        SetWindowLongPtrW(
-            dlg_hwnd,
-            GWLP_USERDATA,
-            &mut dlg_state as *mut ConfirmDialogState as isize,
-        );
+        let state_ptr: *mut ConfirmDialogState = &mut dlg_state;
+        SetWindowLongPtrW(dlg_hwnd, GWLP_USERDATA, state_ptr as isize);
 
         EnableWindow(parent, FALSE);
         ShowWindow(dlg_hwnd, SW_SHOW);
@@ -3693,20 +3747,34 @@ unsafe fn show_destructive_confirm_dialog(
         SetFocus(edit_input);
 
         let mut msg: MSG = zeroed();
-        while !dlg_state.closed && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        let mut quit_wparam: Option<WPARAM> = None;
+        loop {
+            if (*state_ptr).closed {
+                break;
+            }
+            let gm = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if gm <= 0 {
+                if gm == 0 {
+                    quit_wparam = Some(msg.wParam);
+                }
+                break;
+            }
             if IsDialogMessageW(dlg_hwnd, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
 
+        EnableWindow(parent, TRUE);
         if IsWindow(dlg_hwnd) != 0 {
             DestroyWindow(dlg_hwnd);
         }
-        EnableWindow(parent, TRUE);
         SetFocus(parent);
+        if let Some(wp) = quit_wparam {
+            PostQuitMessage(wp as i32);
+        }
 
-        dlg_state.confirmed
+        (*state_ptr).confirmed
     })
 }
 
@@ -3785,6 +3853,9 @@ unsafe extern "system" fn confirm_dlg_proc(
                         Some(ch) if validate_confirmation_drive(target_drive, ch).is_ok() => {
                             (*ptr).confirmed = Some(ch);
                             (*ptr).closed = true;
+                            if !ptr.is_null() && !(*ptr).parent.is_null() {
+                                EnableWindow((*ptr).parent, TRUE);
+                            }
                             DestroyWindow(hwnd);
                         }
                         _ => {
@@ -3806,6 +3877,9 @@ unsafe extern "system" fn confirm_dlg_proc(
                 } else if (id == ID_DLG_CANCEL && code == BN_CLICKED) || id == IDCANCEL as u16 {
                     (*ptr).confirmed = None;
                     (*ptr).closed = true;
+                    if !ptr.is_null() && !(*ptr).parent.is_null() {
+                        EnableWindow((*ptr).parent, TRUE);
+                    }
                     DestroyWindow(hwnd);
                     return 0;
                 }
@@ -3816,11 +3890,17 @@ unsafe extern "system" fn confirm_dlg_proc(
             if !ptr.is_null() {
                 (*ptr).confirmed = None;
                 (*ptr).closed = true;
+                if !(*ptr).parent.is_null() {
+                    EnableWindow((*ptr).parent, TRUE);
+                }
             }
             DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
+            if !ptr.is_null() {
+                (*ptr).closed = true;
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             0
         }
@@ -3833,6 +3913,7 @@ unsafe extern "system" fn confirm_dlg_proc(
 // ============================================================================
 
 struct QuarantineDialogState {
+    parent: HWND,
     selected_index: Option<usize>,
     item_count: usize,
     closed: bool,
@@ -3934,6 +4015,7 @@ unsafe fn show_quarantine_picker_dialog(
                 | WS_VISIBLE
                 | WS_TABSTOP
                 | WS_VSCROLL
+                | WS_HSCROLL
                 | WS_BORDER
                 | (LBS_NOTIFY as u32)
                 | (LBS_NOINTEGRALHEIGHT as u32),
@@ -3946,11 +4028,19 @@ unsafe fn show_quarantine_picker_dialog(
             font_ui,
         );
 
+        let mut max_row_chars: usize = 0;
         for item in items {
             let row = format_quarantine_picker_row(item);
+            max_row_chars = max_row_chars.max(row.chars().count());
             let row_w = to_wide(&row);
             SendMessageW(listbox, LB_ADDSTRING, 0, row_w.as_ptr() as LPARAM);
         }
+        SendMessageW(
+            listbox,
+            LB_SETHORIZONTALEXTENT,
+            scale(((max_row_chars.min(4096) as i32) * 8).max(580), dpi) as WPARAM,
+            0,
+        );
         SendMessageW(listbox, LB_SETCURSEL, 0, 0);
 
         let lbl_note = make_control(
@@ -3996,6 +4086,7 @@ unsafe fn show_quarantine_picker_dialog(
         );
 
         let mut dlg_state = QuarantineDialogState {
+            parent,
             selected_index: None,
             item_count: items.len(),
             closed: false,
@@ -4008,11 +4099,8 @@ unsafe fn show_quarantine_picker_dialog(
             lbl_note,
         };
 
-        SetWindowLongPtrW(
-            dlg_hwnd,
-            GWLP_USERDATA,
-            &mut dlg_state as *mut QuarantineDialogState as isize,
-        );
+        let state_ptr: *mut QuarantineDialogState = &mut dlg_state;
+        SetWindowLongPtrW(dlg_hwnd, GWLP_USERDATA, state_ptr as isize);
 
         EnableWindow(parent, FALSE);
         ShowWindow(dlg_hwnd, SW_SHOW);
@@ -4020,20 +4108,36 @@ unsafe fn show_quarantine_picker_dialog(
         SetFocus(listbox);
 
         let mut msg: MSG = zeroed();
-        while !dlg_state.closed && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        let mut quit_wparam: Option<WPARAM> = None;
+        loop {
+            if (*state_ptr).closed {
+                break;
+            }
+            let gm = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if gm <= 0 {
+                if gm == 0 {
+                    quit_wparam = Some(msg.wParam);
+                }
+                break;
+            }
             if IsDialogMessageW(dlg_hwnd, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
 
+        EnableWindow(parent, TRUE);
         if IsWindow(dlg_hwnd) != 0 {
             DestroyWindow(dlg_hwnd);
         }
-        EnableWindow(parent, TRUE);
         SetFocus(parent);
+        if let Some(wp) = quit_wparam {
+            PostQuitMessage(wp as i32);
+        }
 
-        dlg_state.selected_index.and_then(|idx| items.get(idx).cloned())
+        (*state_ptr)
+            .selected_index
+            .and_then(|idx| items.get(idx).cloned())
     })
 }
 
@@ -4131,6 +4235,9 @@ unsafe extern "system" fn quarantine_dlg_proc(
                     if sel >= 0 && (sel as usize) < item_count {
                         (*ptr).selected_index = Some(sel as usize);
                         (*ptr).closed = true;
+                        if !ptr.is_null() && !(*ptr).parent.is_null() {
+                            EnableWindow((*ptr).parent, TRUE);
+                        }
                         DestroyWindow(hwnd);
                     } else {
                         SetFocus(listbox);
@@ -4139,6 +4246,9 @@ unsafe extern "system" fn quarantine_dlg_proc(
                 } else if (id == ID_DLG_CANCEL && code == BN_CLICKED) || id == IDCANCEL as u16 {
                     (*ptr).selected_index = None;
                     (*ptr).closed = true;
+                    if !ptr.is_null() && !(*ptr).parent.is_null() {
+                        EnableWindow((*ptr).parent, TRUE);
+                    }
                     DestroyWindow(hwnd);
                     return 0;
                 }
@@ -4149,11 +4259,17 @@ unsafe extern "system" fn quarantine_dlg_proc(
             if !ptr.is_null() {
                 (*ptr).selected_index = None;
                 (*ptr).closed = true;
+                if !(*ptr).parent.is_null() {
+                    EnableWindow((*ptr).parent, TRUE);
+                }
             }
             DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
+            if !ptr.is_null() {
+                (*ptr).closed = true;
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             0
         }

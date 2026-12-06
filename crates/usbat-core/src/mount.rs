@@ -1,5 +1,5 @@
 //! Cross-OS Zero-Admin Removable USB Auto-Discovery & Mount Diffing
-//! for **USB An Toàn v3.3.1**.
+//! for **USB An Toàn v3.3.3**.
 //!
 //! Discovers currently mounted removable/external USB volumes across Windows, macOS,
 //! and Linux without requiring administrator/root privileges. Never returns OS root

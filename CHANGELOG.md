@@ -4,6 +4,35 @@ All notable changes to **USB An Toàn** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.3.3] - 2026-12-05
+
+**Reliability, Quarantine Bundle Recovery, Collision-Safe Copy, Win32 Soundness/Modal/Startup Fixes, WebUI/Watch Scope Hardening & Modern Deep Shield Vectors** — resolves all audit findings (`BUG-01` through `BUG-09`) across `usbat-core`, `usbat-cli`, `usbat-gui`, CI/CD, deployment policies, pilot validation, and documentation (`v3.3.3` / `3.3.3.0`).
+
+### Fixed & Changed
+
+- **Quarantined macOS Bundle Directory Listing & Safe Restore (`BUG-01` — `crates/usbat-core/src/vault.rs`):**
+  - Added deterministic `hash_dir_bundle_streaming` (sorted relative walk skipping symlinks and hashing directory structure + regular file digests/byte totals) so `list_quarantine` surfaces quarantined `.app` / `.workflow` / `.action` bundle directories alongside single files.
+  - Extended `restore_from_quarantine` to restore quarantined directory bundles recursively without symlinks using collision-safe target naming, atomic `fs::create_dir`, `open_file_no_follow` (`O_NOFOLLOW` + `create_new(true)`), rollback `fs::remove_dir_all` on copy failure, and recursive attribute/permission reset before `fs::remove_dir_all` cleanup in `.usbat_quarantine`.
+- **Collision-Safe `safe-copy` & Strict Windows Path/Device-Name Guard (`BUG-02` — `crates/usbat-core/src/vault.rs`):**
+  - Hardened `validate_safe_rel_path` to reject invalid UTF-8, control characters, Windows forbidden characters (`< > : " | ? * \ /`), trailing dots or spaces, and Windows DOS reserved device stems (`CON`, `PRN`, `AUX`, `NUL`, `CLOCK$`, `COM1`–`COM9`, `LPT1`–`LPT9`, and superscript `¹`/`²`/`³` variants) while emitting graceful `SafeCopyItem { status: "BLOCKED" }` entries instead of aborting batches.
+  - Added `append_copy_collision_suffix` (`_2`, `_3`, ...) across `write_clean_output_bytes`, `copy_clean_file_streaming`, and `CdrMode::DangerzoneSubprocess` with `reject_symlink_path` + `create_new(true)` checks so same-stem files (e.g., `BaoCao.docx` alongside macro-disarmed `BaoCao.docm`) coexist cleanly as `BaoCao.docx` and `BaoCao_2.docx`.
+- **Win32 Modal Z-Order, `WM_QUIT` Preservation, Quarantine Horizontal Scroll & `WatchBgState` Soundness (`BUG-03`, `BUG-07` — `crates/usbat-gui/src/win32_ui.rs`):**
+  - Added `parent: HWND` to `ConfirmDialogState` and `QuarantineDialogState` and called `EnableWindow((*ptr).parent, TRUE)` **before** `DestroyWindow(hwnd)` across OK, Cancel, double-click, and `WM_CLOSE` paths so closing dialogs keeps `USBAnToan_v3.exe` in the foreground instead of dropping behind background windows.
+  - Fixed modal message loops in `show_destructive_confirm_dialog` and `show_quarantine_picker_dialog` to preserve `WM_QUIT` (`PostQuitMessage`) instead of swallowing quit messages.
+  - Added `WS_HSCROLL` and DPI-scaled `LB_SETHORIZONTALEXTENT` to `QUARANTINE_DLG_CLASS`'s `LISTBOX` so long quarantine filenames scroll horizontally without truncation.
+  - Wrapped `--watch-bg` tray state in `RefCell<WatchBgState>`, eliminated mutable borrows across `Shell_NotifyIconW` / `ShellExecuteW`, and re-checked `GWLP_USERDATA` after shell RPCs to prevent re-entrancy aliasing or use-after-free.
+- **Uninstall-Safe & `!`-Safe Windows Startup `.cmd` (`BUG-04a` / `BUG-04b` — `crates/usbat-cli/src/autostart.rs`, `crates/usbat-gui/src/formatters.rs`):**
+  - Updated `render_entry_content` (`AutostartPlatform::Windows`) and `render_windows_autostart_cmd` to emit `setlocal DisableDelayedExpansion` (preventing `!` in install paths from corrupting batch variables) and an `if exist "<escaped>"` check before `start "" ...` (preventing `"Windows cannot find ..."` logon popups after uninstall or binary relocation).
+- **Web UI Multi-User/System Scope Hardening & User-Private Auto-Guard Lockfile (`BUG-08` / `BUG-09` — `crates/usbat-cli/src/webui.rs`, `crates/usbat-cli/src/watch.rs`):**
+  - Extended `is_dangerous_system_root` (`webui.rs`) to block exact multi-user/temp container roots (`/home`, `/Users`, `C:\Users`, `/tmp`, `/var`, `/private/var`) and `/proc`, `/sys`, `/dev`, `C:\ProgramData` (`%ProgramData%`) prefixes while keeping user subdirectories and temp sandboxes functional.
+  - Moved `default_watch_lock_path` (`watch.rs`) from shared world-writable `/tmp` to user-private directories (`%LOCALAPPDATA%\USBAnToan\watch.lock` on Windows; `$XDG_RUNTIME_DIR/usbat_watch.lock` or `~/.usbat/watch.lock` `0700` on Unix) with parent-symlink rejection in `acquire_watch_lock_at`, eliminating `/tmp` PID-1 pre-creation DoS.
+- **Modern Deep Shield Threat Vectors & Hidden Unsupported CLI Flag (`BUG-05a` / `BUG-05b` — `crates/usbat-core/src/shield.rs`, `crates/usbat-cli/src/main.rs`):**
+  - Expanded Deep Shield (`shield.rs`) to detect `.appimage` (`EXECUTABLE_EXTENSIONS`), `.msc`, `.diagcab`, `.settingcontent-ms`, `.application`, `.appref-ms`, `.msix`, `.msixbundle`, `.appx`, `.appxbundle` (`DANGEROUS_SCRIPT_EXTENSIONS`), macOS `.terminal` (`MOTW_AND_MACOS_PAYLOAD_EXTENSIONS`), and Windows `.library-ms` / `.searchconnector-ms` (`SHORTCUT_VECTOR_EXTENSIONS`, escalating to `Critical` on `\\`, `\\?\UNC\`, `file://host`, `http://`, `https://`, `davwwwroot`, or `webdav` WebDAV/NTLM vectors) both on disk and inside `.zip` archives.
+  - Hid unsupported `--bitlocker-passphrase` from `usbat-cli provision --help` (`#[arg(long, hide = true)]`) while preserving deterministic `ERR-13` rejection if explicitly passed.
+- **Cross-Repo Version Sync, Pilot `.library-ms` Probe & Documentation (`BUG-06`):**
+  - Synced version `3.3.3` / `3.3.3.0` across workspace `Cargo.toml`, `usbat-core` (`lib.rs`, module docstrings & tests), `usbat-cli` (`cli.rc`, `cli.manifest`, `webui_html.rs`, `main.rs`), `usbat-gui` (`app.rc`, `app.manifest`, `formatters.rs`), `.github/workflows/ci-release.yml` (preserving all 17 SHA-pinned Actions & live Chrome Playwright gate), `deploy/wix/USBAnToan_v3.wxs`, `deploy/gpo-wdac/*`, `scripts/*`, `docs/*`, `README.md`, and `plans/v3-upgrade/QA_CHECKLIST.md` (`SC-71`–`SC-74`).
+  - Added a live `.library-ms` UNC/WebDAV NTLM probe (`DocsShare.library-ms`) to Step `G5-08b` in [`scripts/Run-WindowsVHDX-Pilot.ps1`](scripts/Run-WindowsVHDX-Pilot.ps1).
+
 ## [3.3.2] - 2026-12-06
 
 **Full UI/UX Polish, WCAG AA Visual Accessibility & Real-Browser QA Release** — overhauls the Local Web UI for strict WCAG AA contrast, zero-emoji uniform 2px SVGs, mobile/reduced-motion ergonomics, multi-USB toast safety, and inline 2-step confirmations; adds native Windows Startup autostart, calm empty-USB button locking, and a selectable Win32 Quarantine Picker modal in `USBAnToan_v3.exe`; and enforces a live Headless Chrome Playwright QA gate in CI (`v3.3.2` / `3.3.2.0`).
@@ -192,6 +221,7 @@ Initial **3.0.0** release of **USB An Toàn** — a native 64-bit Rust Tier-2 co
 - **Automated OPSEC / Brand / Version-Drift Release Gate** (`scripts/docs_release_gate.py`): Enforces zero PII/phone patterns, zero hardcoded credentials, zero legacy org/brand leaks, and strict `3.0.0` version consistency across documentation and code.
 - **CI/CD & Reproducible Release Pipeline** (`.github/workflows/ci-release.yml`): Runs verified Linux gates, native Windows `x64` MSVC builds, WiX v4 MSI packaging, live VHDX Pilot execution, and tagged GitHub Releases with least-privilege workflow permissions.
 
+[3.3.3]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.3
 [3.3.2]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.2
 [3.3.1]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.1
 [3.3.0]: https://github.com/xuan2261/usb-antoan-v3/releases/tag/v3.3.0

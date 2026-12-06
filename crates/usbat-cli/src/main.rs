@@ -180,7 +180,7 @@ struct ProvisionArgs {
     bitlocker_full: bool,
 
     /// Mật khẩu BitLocker To Go tùy chọn
-    #[arg(long)]
+    #[arg(long, hide = true)]
     bitlocker_passphrase: Option<String>,
 
     /// Đường dẫn lưu phiếu khóa phục hồi BitLocker Recovery Key (bắt buộc khi dùng --bitlocker)
@@ -2406,7 +2406,7 @@ mod tests {
 
     #[test]
     fn verify_and_scan_exit_codes_match_contract() {
-        assert_eq!(TOOL_VERSION, "3.3.2");
+        assert_eq!(TOOL_VERSION, "3.3.3");
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Pass), 0);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Fail), 2);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Tampered), 3);
@@ -2416,6 +2416,44 @@ mod tests {
         assert_eq!(exit_code_for_scan_verdict(ScanVerdict::Tampered), 3);
         assert_eq!(exit_code_for_core_error(ErrorCode::Err07VolumeLockedByProcess), 5);
         assert_eq!(exit_code_for_core_error(ErrorCode::Err03UnsafeDriveBlocked), 4);
+    }
+
+    #[test]
+    fn provision_help_hides_bitlocker_passphrase_while_preserving_err13_parsing() {
+        use clap::CommandFactory;
+
+        let mut cmd = Cli::command();
+        let provision = cmd
+            .find_subcommand_mut("provision")
+            .expect("provision subcommand");
+        let short_help = provision.render_help().to_string();
+        let long_help = provision.render_long_help().to_string();
+        assert!(!short_help.contains("bitlocker-passphrase"));
+        assert!(!long_help.contains("bitlocker-passphrase"));
+
+        let parsed = Cli::try_parse_from([
+            "usbat-cli",
+            "provision",
+            "--drive",
+            "E",
+            "--confirm-drive",
+            "E",
+            "--bitlocker",
+            "--bitlocker-passphrase",
+            "secret",
+            "--recovery-key-path",
+            "C:\\Recovery\\key.txt",
+            "--confirm-recovery-last4",
+            "1234",
+        ])
+        .expect("hidden --bitlocker-passphrase still parses for ERR-13");
+        match parsed.command {
+            Some(Commands::Provision(p)) => {
+                assert!(p.bitlocker);
+                assert_eq!(p.bitlocker_passphrase.as_deref(), Some("secret"));
+            }
+            _ => panic!("expected provision"),
+        }
     }
 
     #[test]

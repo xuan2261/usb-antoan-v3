@@ -2,7 +2,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Offline Air-Gapped Endpoint Security Baseline Deployment Script for USB An Toan v3.3.2.
+    Offline Air-Gapped Endpoint Security Baseline Deployment Script for USB An Toan v3.3.3.
 
 .DESCRIPTION
     Closes STR-T2 (execution of malware, scripts, and Office macros from USB DATA_* folders) by
@@ -98,9 +98,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # ==============================================================================
-# Constants (Single Source of Truth — v3.3.2)
+# Constants (Single Source of Truth — v3.3.3)
 # ==============================================================================
-$Script:BaselineVersion = '3.3.2'
+$Script:BaselineVersion = '3.3.3'
 $Script:EventSourceName = 'USBAnToan'
 $Script:EventLogName    = 'Application'
 $Script:WdacPolicyGuid  = '{AAF2919F-E65F-4D20-92CA-D154ECACC65C}'
