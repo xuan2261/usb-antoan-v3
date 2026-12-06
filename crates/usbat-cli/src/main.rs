@@ -2406,7 +2406,7 @@ mod tests {
 
     #[test]
     fn verify_and_scan_exit_codes_match_contract() {
-        assert_eq!(TOOL_VERSION, "3.3.1");
+        assert_eq!(TOOL_VERSION, "3.3.2");
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Pass), 0);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Fail), 2);
         assert_eq!(exit_code_for_verify_status(&VerifyStatus::Tampered), 3);

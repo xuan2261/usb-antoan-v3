@@ -2924,6 +2924,27 @@ mod tests {
         assert!(html.contains("/api/autostart"));
         assert!(html.contains("<script nonce=\"__USBAT_CSP_NONCE__\">"));
         assert!(html.contains("<details id=\"advancedDrawer\" class=\"advanced-drawer\">"));
+        assert!(html.contains("@media (prefers-reduced-motion: reduce)"));
+        assert!(!html.contains("window.confirm("), "Must NEVER use window.confirm");
+        assert!(!html.contains("window.alert("), "Must NEVER use window.alert");
+        assert!(!html.contains("window.prompt("), "Must NEVER use window.prompt");
+        assert!(html.contains("createSvgIcon"));
+        assert!(html.contains("activeThreatAlert"));
+        assert!(html.contains("2. Chọn thao tác"));
+        assert!(html.contains("Cắm USB → Quét & Dọn → Chép sạch"));
+        assert!(html.contains("--accent: #2563eb;"));
+        assert!(!html.contains("--accent: #3b82f6;"), "Must NOT use low-contrast #3b82f6 dark accent");
+        for ch in html.chars() {
+            let cp = ch as u32;
+            let is_emoji = matches!(
+                cp,
+                0x2600..=0x27BF | 0x1F300..=0x1FAFF | 0xFE0F
+            );
+            assert!(
+                !is_emoji,
+                "Dashboard template must contain zero UI emojis (found U+{cp:04X})"
+            );
+        }
     }
 
     #[test]

@@ -3,8 +3,8 @@
 1 24 "cli.manifest"
 
 1 VERSIONINFO
- FILEVERSION 3,3,1,0
- PRODUCTVERSION 3,3,1,0
+ FILEVERSION 3,3,2,0
+ PRODUCTVERSION 3,3,2,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -17,12 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "USBAnToan\0"
             VALUE "FileDescription",  "Cong cu dong lenh, Web UI 1-Cham va Auto-Guard USB An Toan v3.3\0"
-            VALUE "FileVersion",      "3.3.1.0\0"
+            VALUE "FileVersion",      "3.3.2.0\0"
             VALUE "InternalName",     "usbat-cli\0"
             VALUE "LegalCopyright",   "Copyright (c) USBAnToan Project\0"
             VALUE "OriginalFilename", "usbat-cli.exe\0"
             VALUE "ProductName",      "USB An Toan v3.3\0"
-            VALUE "ProductVersion",   "3.3.1.0\0"
+            VALUE "ProductVersion",   "3.3.2.0\0"
         END
     END
     BLOCK "VarFileInfo"
